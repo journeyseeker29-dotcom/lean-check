@@ -70,12 +70,37 @@ jobs:
             echo "::error title=preflight::lint refused: vm.max_map_count is $now and could not be raised to $target; the lint loads every module of the package and would fail after the build"
             exit 1
           fi
-      - name: Free disk space (Mathlib cache needs ~6 GB unpacked)
+      # The clean-up took 63-154 s of every run, and the runner of run 49593289031 had 89 GB free
+      # before it (Mathlib unpacked is ~6 GB; 40 built modules were 61 MB). So a module build skips it
+      # when the runner has at least 20 GB free. It still runs for a whole-package build (no modules,
+      # a lint, or a root module: the same test as in "TauCeti cache (configure)"), when less is free
+      # or the free space cannot be read, and, in "Free disk space (large build)" after the pre-flight,
+      # when over 1000 modules will be compiled. "Disk after the build" reports what was left.
+      - name: Free disk space (whole package, or under 20 GB free)
+        id: disk
+        env:
+          MODULES_INPUT: ${{ inputs.modules }}
+          LINT_INPUT: ${{ inputs.lint }}
         run: |
-          df -h /
-          sudo rm -rf /usr/share/dotnet /usr/local/lib/android /opt/ghc /opt/hostedtoolcache/CodeQL /usr/local/share/boost
-          sudo docker image prune -af > /dev/null 2>&1 || true
-          df -h /
+          {
+            echo 'df -h / || true'
+            echo 'sudo rm -rf /usr/share/dotnet /usr/local/lib/android /opt/ghc /opt/hostedtoolcache/CodeQL /usr/local/share/boost'
+            echo 'sudo docker image prune -af > /dev/null 2>&1 || true'
+            echo 'df -h / || true'
+            echo 'echo "free disk space: clean-up done" > "$RUNNER_TEMP/disk-freed"'
+          } > "$RUNNER_TEMP/free-disk.sh"
+          whole=false
+          if [ -z "$MODULES_INPUT" ] || [ -n "$LINT_INPUT" ]; then whole=true; fi
+          for m in $MODULES_INPUT; do
+            case "$m" in *.*) ;; *) whole=true ;; esac
+          done
+          avail=$(df --output=avail -BG / 2>/dev/null | tail -1 | tr -dc 0-9)
+          echo "free disk: ${avail:-unknown} GB, whole-package build: $whole"
+          if [ "$whole" = true ] || [ -z "$avail" ] || [ "$avail" -lt 20 ]; then
+            bash -e "$RUNNER_TEMP/free-disk.sh"
+          else
+            echo "free disk space: clean-up skipped (module build, $avail GB free)"
+          fi
       - uses: actions/checkout@v4
         with:
           repository: ${{ inputs.repo }}
@@ -197,6 +222,18 @@ jobs:
               echo "::error title=preflight::$msg"
               exit 1 ;;
           esac
+      # Fail closed: an unknown count or unreadable free space means the clean-up runs.
+      - name: Free disk space (large build)
+        run: |
+          if [ -f "$RUNNER_TEMP/disk-freed" ]; then echo "clean-up already done"; exit 0; fi
+          P=$(sed -n 's/.*to_build=\([0-9]*\).*/\1/p' "$RUNNER_TEMP/preflight.txt" | head -1)
+          avail=$(df --output=avail -BG / 2>/dev/null | tail -1 | tr -dc 0-9)
+          echo "free disk: ${avail:-unknown} GB, modules to build: ${P:-unknown}"
+          if [ -z "$P" ] || [ "$P" -gt 1000 ] || [ -z "$avail" ] || [ "$avail" -lt 20 ]; then
+            bash -e "$RUNNER_TEMP/free-disk.sh"
+          else
+            echo "free disk space: clean-up skipped (to_build=$P, $avail GB free)"
+          fi
       - name: Build
         env:
           LINT_INPUT: ${{ inputs.lint }}
@@ -223,6 +260,13 @@ jobs:
           echo "build seconds: $(( $(date +%s) - start ))" | tee -a build.log
           progress "(build finished)"
           echo "build dir: $(du -sh .lake/build 2>/dev/null | cut -f1)"
+      - name: Disk after the build
+        if: ${{ always() }}
+        run: |
+          df -h / || true
+          avail=$(df --output=avail -BG / 2>/dev/null | tail -1 | tr -dc 0-9)
+          if [ -f "$RUNNER_TEMP/disk-freed" ]; then did=run; else did=skipped; fi
+          echo "::notice title=disk::disk: free after build ${avail:-unknown} GB (clean-up $did)"
       # Not after a whole-package build from the TauCeti cache: .lake/build then holds all 70,000
       # modules, and every later run would restore and save them again.
       - name: Save build cache
