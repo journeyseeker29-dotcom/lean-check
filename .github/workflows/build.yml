@@ -50,60 +50,63 @@ jobs:
       # oleans in 75-95 s on its own; with a cached copy it was 55 s restore + 25 s, plus 22 s to save
       # 2.2 GB per run out of the 10 GB of cache a repo may keep (measured 2026-12-15).
       - name: Restore build cache
-        id: restore
         uses: actions/cache/restore@v4
         with:
           path: .lake/build
           key: lake-build-${{ inputs.repo }}-${{ hashFiles('lake-manifest.json', 'lean-toolchain') }}-${{ github.run_id }}
           restore-keys: |
             lake-build-${{ inputs.repo }}-${{ hashFiles('lake-manifest.json', 'lean-toolchain') }}-
-      # TRANSITION, remove when no `lean-...` cache is left: caches saved before 2026-12-15 hold
-      # .lake/build + .lake/packages under the key prefix `lean-`. Used only when no new one exists.
-      - name: Restore build cache (old format)
-        if: ${{ steps.restore.outputs.cache-matched-key == '' }}
-        uses: actions/cache/restore@v4
-        with:
-          path: |
-            .lake/build
-            .lake/packages
-          key: lean-${{ inputs.repo }}-${{ hashFiles('lake-manifest.json', 'lean-toolchain') }}-${{ github.run_id }}
-          restore-keys: |
-            lean-${{ inputs.repo }}-${{ hashFiles('lake-manifest.json', 'lean-toolchain') }}-
       - name: Mathlib cache
         run: lake exe cache get
-      # Warm start: TauCeti publishes the compiled outputs of upstream main (public Lake artifact
-      # cache, the one its own CI builds from). Lake takes a module from it only when the module's
-      # input hash (source, imports, toolchain, options) is the published one, so only the modules
-      # this branch changed, and their importers, are compiled here. Another toolchain or manifest
-      # means no match and a cold build. Set up as in TauCeti's lint-full.yml.
+      # Whole-package builds (no modules, a lint, or a root module among the modules: a name without
+      # a dot, e.g. `TauCeti`, which is what `lk build --remote TauCeti` sends) start from TauCeti's
+      # published outputs of upstream main (public Lake artifact cache, the one its own CI builds
+      # from). Lake takes a module from it only when the module's input hash (source, imports,
+      # toolchain, options) is the published one, so only the modules this branch changed, and their
+      # importers, are compiled here; another toolchain or manifest means no match. Set up as in
+      # TauCeti's lint-full.yml.
+      # Without that cache a whole-package build is REFUSED: TauCeti has about 70,000 modules, and a
+      # cold build was cancelled after 118 minutes far from done (run 49471989439, 2026-12-15).
+      # Module builds do not fetch it: 2.8 GB in 70,000 requests, 114 s when it worked, 619 s and no
+      # cache when Cloudflare challenged the runner (HTTP 403); a small module build takes 3 minutes.
       - name: TauCeti cache (configure)
+        id: tc
+        env:
+          MODULES_INPUT: ${{ inputs.modules }}
+          LINT_INPUT: ${{ inputs.lint }}
         run: |
-          if [ -f scripts/lake-cache-get.sh ]; then
+          whole=false
+          if [ -z "$MODULES_INPUT" ] || [ -n "$LINT_INPUT" ]; then whole=true; fi
+          for m in $MODULES_INPUT; do
+            case "$m" in *.*) ;; *) whole=true ;; esac
+          done
+          echo "whole-package build: $whole"
+          if [ "$whole" = true ] && [ -f scripts/lake-cache-get.sh ]; then
+            echo "fetch=true" >> "$GITHUB_OUTPUT"
             {
               echo "LAKE_CACHE_DIR=$GITHUB_WORKSPACE/.lake/cache"
               echo "LAKE_ARTIFACT_CACHE=true"
               echo "LAKE_RESTORE_ARTIFACTS=true"
             } >> "$GITHUB_ENV"
           fi
-      # lake-cache-get.sh switches the cache off itself (the LAKE_* lines below) when it cannot
-      # fetch a complete one. Do the same when the script dies or times out: a half-fetched cache
-      # must not reach the build.
-      - name: TauCeti cache (fetch, best effort)
+      # lake-cache-get.sh exits 0 also when it could not fetch a complete cache: it then discards
+      # .lake/cache and appends LAKE_ARTIFACT_CACHE=false to $GITHUB_ENV (this step's own file).
+      # Clean = exit 0, no such line, artifacts on disk. Anything else, also a state this check
+      # does not understand, is a refusal, written to build.log so that `lk` prints it.
+      - name: TauCeti cache (fetch; a whole-package build needs it)
+        if: ${{ steps.tc.outputs.fetch == 'true' }}
         run: |
-          if [ -f scripts/lake-cache-get.sh ]; then
-            start=$(date +%s)
-            rc=0
-            timeout 900 bash scripts/lake-cache-get.sh . || rc=$?
-            if [ "$rc" != 0 ]; then
-              echo "::warning::lake-cache-get.sh exit=$rc: Lake cache switched off for this run"
-              rm -rf .lake/cache || true
-              {
-                echo "LAKE_ARTIFACT_CACHE=false"
-                echo "LAKE_RESTORE_ARTIFACTS=false"
-                echo "LAKE_CACHE_DIR="
-              } >> "$GITHUB_ENV"
-            fi
-            echo "TauCeti cache seconds: $(( $(date +%s) - start )), size: $(du -sh .lake/cache 2>/dev/null | cut -f1)"
+          start=$(date +%s)
+          rc=0
+          timeout 900 bash scripts/lake-cache-get.sh . || rc=$?
+          echo "TauCeti cache: exit=$rc, seconds=$(( $(date +%s) - start )), size=$(du -sh .lake/cache 2>/dev/null | cut -f1)"
+          if [ "$rc" = 0 ] && ! grep -q '^LAKE_ARTIFACT_CACHE=false' "$GITHUB_ENV" && [ -n "$(ls -A .lake/cache 2>/dev/null)" ]; then
+            echo "TauCeti cache: clean, whole-package build goes ahead"
+          else
+            msg="whole-package build refused: TauCeti's published cache of upstream main was not fetched cleanly (see the step 'TauCeti cache (fetch; ...)': Cloudflare 403 = rerun later; 'no outputs found' = no published commit within 100 commits of this branch, merge upstream main). A cold build of about 70,000 modules cannot finish on this runner. Module builds are not affected."
+            echo "error: $msg" | tee build.log
+            echo "::error::$msg"
+            exit 1
           fi
       - name: Build
         env:
@@ -121,8 +124,11 @@ jobs:
             lake build 2>&1 | tee -a build.log
           fi
           echo "build seconds: $(( $(date +%s) - start ))" | tee -a build.log
+          echo "build dir: $(du -sh .lake/build 2>/dev/null | cut -f1)"
+      # Not after a whole-package build from the TauCeti cache: .lake/build then holds all 70,000
+      # modules, and every later run would restore and save them again.
       - name: Save build cache
-        if: ${{ always() && !cancelled() }}
+        if: ${{ always() && !cancelled() && steps.tc.outputs.fetch != 'true' }}
         uses: actions/cache/save@v4
         with:
           path: .lake/build
