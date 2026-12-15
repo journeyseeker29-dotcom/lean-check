@@ -29,12 +29,18 @@ on:
       rate:
         description: modules per minute for the pre-flight estimate (lk passes its measured rate)
         default: "85"
+      audit:
+        description: "after the build: `lk audit` argument lists, `;` between two: <Module> <decl>... [--lint NS] [--allow-sorry]. Every audited module must be in `modules`. Empty = no audit"
+        default: ""
 # Guards (owner rule 12-15, after a cold whole-package build ran for hours):
 #   hard ceiling   timeout-minutes, 60 by default, never over 120
 #   pre-flight     cost.py counts the modules that will be compiled (import closure minus cache) and
 #                  refuses when the estimate is over 45 min, unless i_know
 #   no cold build  a whole-package build needs TauCeti's published outputs to cover >= 95 % of the tree
 #   progress       notices `preflight: ...` and `progress: built=N of P` (never lake's [x/y]: y grows)
+#   audit          audit.py (this repo, = the toolkit's tk/leancheck/audit.py, lk's own rules) runs in THIS job
+#                  after the build, on the same checkout and caches; a bad audit input is refused in the
+#                  first seconds; one `audit: PASS|FAIL <Module> <decl> ...` line per declaration in audit.log
 jobs:
   build:
     runs-on: ubuntu-24.04
@@ -42,6 +48,25 @@ jobs:
     env:
       JOB_TIMEOUT_MIN: ${{ fromJSON(inputs.timeout) > 120 && 120 || (fromJSON(inputs.timeout) >= 1 && fromJSON(inputs.timeout) || 60) }}
     steps:
+      # Fail fast: a malformed audit input, or an audited module the build below would not make
+      # current, is refused before the checkout.
+      - name: Audit pre-flight (input check)
+        if: ${{ inputs.audit != '' }}
+        env:
+          AUDIT_INPUT: ${{ inputs.audit }}
+          MODULES_INPUT: ${{ inputs.modules }}
+          AUDIT_URL: https://raw.githubusercontent.com/${{ github.repository }}/${{ github.sha }}/audit.py
+        run: |
+          curl -fsSL --retry 3 "$AUDIT_URL" -o "$RUNNER_TEMP/audit.py"
+          rc=0
+          python3 "$RUNNER_TEMP/audit.py" --parse --modules "$MODULES_INPUT" "$AUDIT_INPUT" > "$RUNNER_TEMP/audit-parse.txt" || rc=$?
+          cat "$RUNNER_TEMP/audit-parse.txt"
+          if [ "$rc" -ne 0 ] || [ ! -s "$RUNNER_TEMP/audit-parse.txt" ]; then
+            msg=$(tail -1 "$RUNNER_TEMP/audit-parse.txt")
+            echo "${msg:-audit: REFUSED no output from audit.py (exit $rc)}" > audit.log
+            echo "::error title=audit::${msg:-no output from audit.py (exit $rc)}"
+            exit 1
+          fi
       # Whole-package lint (lint=all, or a root module) is refused in the first seconds: run
       # 49490326491 (2026-12-15) spent 10 min on the fetch and 6 min on the build, then lint-env.sh's
       # docstring scan, which loads every one of the ~70,000 modules, failed at once ("failed to
@@ -284,6 +309,26 @@ jobs:
           echo "build seconds: $(( $(date +%s) - start ))" | tee -a build.log
           progress "(build finished)"
           echo "build dir: $(du -sh .lake/build 2>/dev/null | cut -f1)"
+      # `lk audit` on the runner: `#print axioms` (+ `#lint in NS`) of the named declarations against
+      # the modules the Build step just compiled. Same checkout, same Mathlib cache, same .lake/build:
+      # nothing is fetched or unpacked again. Runs only after a green build. Exit 5 = a declaration
+      # failed (the lines say which); the job fails, the build cache is still saved.
+      - name: Audit
+        if: ${{ inputs.audit != '' }}
+        env:
+          AUDIT_INPUT: ${{ inputs.audit }}
+          MODULES_INPUT: ${{ inputs.modules }}
+          LAKE_NO_CACHE: "true"
+        run: |
+          rc=0
+          python3 "$RUNNER_TEMP/audit.py" --dir . --log audit.log --modules "$MODULES_INPUT" "$AUDIT_INPUT" || rc=$?
+          line=$(grep -E '^audit: (OK|FAILED|REFUSED) ' audit.log 2>/dev/null | tail -1)
+          if [ "$rc" = 0 ] && [ "${line#audit: OK }" != "$line" ]; then
+            echo "::notice title=audit::$line"
+          else
+            echo "::error title=audit::${line:-audit gave no verdict} (exit $rc)"
+            exit 1
+          fi
       - name: Disk after the build
         if: ${{ always() }}
         run: |
@@ -336,4 +381,5 @@ jobs:
           path: |
             build.log
             lint.log
+            audit.log
           if-no-files-found: ignore
