@@ -1,0 +1,50 @@
+# Build chosen Lean modules of a TauCeti fork branch on a GitHub runner (Mathlib + TauCeti caches).
+# Run: gh workflow run build.yml -R <this repo> -f ref=<branch> -f modules="TauCeti.A TauCeti.B"
+name: lean-build
+on:
+  workflow_dispatch:
+    inputs:
+      repo:
+        description: repository to check out
+        default: journeyseeker29-dotcom/TauCeti
+      ref:
+        description: branch or commit
+        required: true
+      modules:
+        description: space-separated modules to build (empty = whole package)
+        default: ""
+jobs:
+  build:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 150
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          repository: ${{ inputs.repo }}
+          ref: ${{ inputs.ref }}
+          fetch-depth: 1
+      - name: Install elan
+        run: |
+          curl -sSfL https://raw.githubusercontent.com/leanprover/elan/master/elan-init.sh -o elan-init.sh
+          bash elan-init.sh -y --default-toolchain none
+          echo "$HOME/.elan/bin" >> "$GITHUB_PATH"
+      - uses: astral-sh/setup-uv@v6
+      - name: Mathlib cache
+        run: lake exe cache get
+      - name: TauCeti cache (best effort)
+        continue-on-error: true
+        run: |
+          if [ -f scripts/lake-cache-get.sh ]; then timeout 900 bash scripts/lake-cache-get.sh . ; fi
+      - name: Build
+        run: |
+          set -o pipefail
+          start=$(date +%s)
+          lake build ${{ inputs.modules }} 2>&1 | tee build.log
+          echo "build seconds: $(( $(date +%s) - start ))" | tee -a build.log
+      - name: Upload log
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: build-log
+          path: build.log
+          if-no-files-found: ignore
