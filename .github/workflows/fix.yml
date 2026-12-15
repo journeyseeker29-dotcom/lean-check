@@ -1,0 +1,159 @@
+# One review-fix worker (Claude Code, headless) on a GitHub runner: `solve fix <id> --cloud-worker`.
+# The client (tk/cloudfix.py) pushes a request branch to the fork: the worktree snapshot plus one commit with
+# .oma-cloudfix/{request.json, brief.md, findings.md, pr_body.md}. This job checks it out, restores the build
+# cache of the fix session, runs fixrun.py (one `claude -p` with the brief) and uploads the artifact `fix-out`:
+# result.json, fix.patch and the worker's files. It pushes nothing: the client applies the patch to the worktree,
+# and the lead ships through `solve ship` and its screens.
+#
+# THIS REPOSITORY IS PUBLIC: logs, artifacts and request branches can be read by anyone.
+#   trigger     workflow_dispatch only, by the repository owner. Never add pull_request, pull_request_target,
+#               push, schedule or issue events: the job holds a subscription token.
+#   secret      CLAUDE_CODE_OAUTH_TOKEN goes to ONE step (the worker). No `set -x`, no env dump, the stream log
+#               (model text, tool results) is never printed and never uploaded; fixrun.py withholds its whole
+#               output if a file of it contains the token.
+#   one job     per fix, no waiting for requests: it ends when the worker ends. Limit `minutes` (85 by default,
+#               never over 345 = under GitHub's 6 h); fixrun.py stops the worker 6 minutes before it, so that
+#               the result is still uploaded.
+#   fail closed a malformed request, a missing secret, a worker without a result: the job fails and
+#               result.json says why.
+#   progress    fixrun.py prints one line every 2 minutes (minute, model turns, tool calls, last tool name).
+name: lean-fix
+run-name: "fix ${{ inputs.run }} | PR ${{ inputs.pr }} | ${{ inputs.ref }}"
+on:
+  workflow_dispatch:
+    inputs:
+      repo:
+        description: fork to check out (must belong to the owner of this repository)
+        default: journeyseeker29-dotcom/TauCeti
+      ref:
+        description: request branch pushed by `solve fix --cloud-worker` (ci/lk-...)
+        required: true
+      run:
+        description: run id of the fix (solve)
+        required: true
+      pr:
+        description: pull request number the findings belong to
+        required: true
+      minutes:
+        description: job time limit in minutes (85 by default; at most 345, larger values count as 345)
+        type: number
+        default: 85
+permissions:
+  contents: read
+concurrency:
+  group: fix-${{ inputs.run }}
+  cancel-in-progress: false
+jobs:
+  fix:
+    if: ${{ github.event_name == 'workflow_dispatch' && github.actor == github.repository_owner }}
+    runs-on: ubuntu-24.04
+    timeout-minutes: ${{ fromJSON(inputs.minutes) > 345 && 345 || (fromJSON(inputs.minutes) >= 10 && fromJSON(inputs.minutes) || 85) }}
+    env:
+      JOB_MIN: ${{ fromJSON(inputs.minutes) > 345 && 345 || (fromJSON(inputs.minutes) >= 10 && fromJSON(inputs.minutes) || 85) }}
+    steps:
+      - name: Request check
+        env:
+          REPO_INPUT: ${{ inputs.repo }}
+          REF_INPUT: ${{ inputs.ref }}
+          RUN_INPUT: ${{ inputs.run }}
+          PR_INPUT: ${{ inputs.pr }}
+          OWNER: ${{ github.repository_owner }}
+          HAVE_TOKEN: ${{ secrets.CLAUDE_CODE_OAUTH_TOKEN != '' }}
+        run: |
+          refuse() { echo "::error::fix: REFUSED: $1"; exit 1; }
+          case "$REPO_INPUT" in
+            "$OWNER"/*) ;;
+            *) refuse "repo is not a repository of $OWNER" ;;
+          esac
+          printf '%s' "$REPO_INPUT" | grep -Eq '^[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+$' || refuse "malformed repo"
+          printf '%s' "$REF_INPUT" | grep -Eq '^ci/lk-[A-Za-z0-9_.-]+$' || refuse "ref is not a request branch (ci/lk-...)"
+          printf '%s' "$RUN_INPUT" | grep -Eq '^[A-Za-z0-9][A-Za-z0-9._-]{0,80}$' || refuse "malformed run id"
+          printf '%s' "$PR_INPUT" | grep -Eq '^[0-9]{1,9}$' || refuse "malformed PR number"
+          [ "$HAVE_TOKEN" = true ] || refuse "the repository secret CLAUDE_CODE_OAUTH_TOKEN is missing or empty"
+          echo "JOB_START=$(date +%s)" >> "$GITHUB_ENV"
+          echo "fix: request accepted; job limit $JOB_MIN min, the worker is stopped 6 min before it"
+      - uses: actions/checkout@v4
+        with:
+          repository: ${{ inputs.repo }}
+          ref: ${{ inputs.ref }}
+          # the request commit and its parent (the worktree snapshot the patch is made against)
+          fetch-depth: 2
+          persist-credentials: false
+      - name: Request files
+        env:
+          RUN_INPUT: ${{ inputs.run }}
+        run: |
+          for f in request.json brief.md findings.md; do
+            [ -s ".oma-cloudfix/$f" ] || { echo "::error::fix: REFUSED: .oma-cloudfix/$f is missing or empty on this branch"; exit 1; }
+          done
+          python3 - <<'EOF'
+          import json, os, sys
+          r = json.load(open(".oma-cloudfix/request.json", encoding="utf-8"))
+          if r.get("run") != os.environ["RUN_INPUT"]:
+              print("::error::fix: REFUSED: request.json belongs to another run than the `run` input")
+              sys.exit(1)
+          print(f"fix: request of run {r['run']}, PR {r.get('pr')}, at most {r.get('turns')} turns")
+          EOF
+      - name: Install elan
+        run: |
+          curl -sSfL https://raw.githubusercontent.com/leanprover/elan/master/elan-init.sh -o "$RUNNER_TEMP/elan-init.sh"
+          bash "$RUNNER_TEMP/elan-init.sh" -y --default-toolchain none
+          echo "$HOME/.elan/bin" >> "$GITHUB_PATH"
+      # Same session name as build.yml (the request branch without its date-time-pid-random tail), so a fix
+      # starts from the compiled outputs of the newest build of its own worktree.
+      - name: Build cache session
+        id: key
+        env:
+          REF_INPUT: ${{ inputs.ref }}
+        run: |
+          s=$(printf '%s' "$REF_INPUT" | sed -E 's/-[0-9]{8}-[0-9]{6}-[0-9]+-[0-9a-f]+$//' | tr -c 'A-Za-z0-9_./-' '_' | cut -c1-80)
+          echo "session=${s:-none}" >> "$GITHUB_OUTPUT"
+          echo "build cache session: ${s:-none}"
+      # Restore: this session's own fix outputs first, then build.yml's (same session, then any session).
+      # Save (below): under lake-fix- only. build.yml never restores lake-fix- keys, so nothing a worker job
+      # leaves in .lake/build can reach the outputs that `lk build --remote` checks a branch against.
+      - name: Restore build cache
+        uses: actions/cache/restore@v4
+        with:
+          path: .lake/build
+          key: lake-fix-${{ inputs.repo }}-${{ hashFiles('lake-manifest.json', 'lean-toolchain') }}-${{ steps.key.outputs.session }}-${{ github.run_id }}
+          restore-keys: |
+            lake-fix-${{ inputs.repo }}-${{ hashFiles('lake-manifest.json', 'lean-toolchain') }}-${{ steps.key.outputs.session }}-
+            lake-build-${{ inputs.repo }}-${{ hashFiles('lake-manifest.json', 'lean-toolchain') }}-${{ steps.key.outputs.session }}-
+            lake-build-${{ inputs.repo }}-${{ hashFiles('lake-manifest.json', 'lean-toolchain') }}-
+      - name: Mathlib cache
+        run: lake exe cache get
+      - uses: astral-sh/setup-uv@v6
+      # Pinned to the versions the PC runs (claude 2.1.348, lean-lsp-mcp 0.33.0): bump them together with the PC.
+      - name: Worker tools (Claude Code CLI, lean-lsp, fixrun.py)
+        run: |
+          npm install -g --no-fund --no-audit --prefix "$HOME/.npm-global" @anthropic-ai/claude-code@2.1.348
+          echo "$HOME/.npm-global/bin" >> "$GITHUB_PATH"
+          uv tool install lean-lsp-mcp==0.33.0
+          echo "$HOME/.local/bin" >> "$GITHUB_PATH"
+          command -v rg >/dev/null || sudo apt-get install -y -q ripgrep || echo "fix: ripgrep is not installed (lean_local_search will not search source text)"
+          curl -fsSL --retry 3 "https://raw.githubusercontent.com/${{ github.repository }}/${{ github.sha }}/fixrun.py" -o "$RUNNER_TEMP/fixrun.py"
+          "$HOME/.npm-global/bin/claude" --version
+          echo "fix: set-up took $(( $(date +%s) - JOB_START )) s"
+      # The ONLY step that holds the token.
+      - name: Fix worker
+        env:
+          CLAUDE_CODE_OAUTH_TOKEN: ${{ secrets.CLAUDE_CODE_OAUTH_TOKEN }}
+        run: |
+          deadline=$(( JOB_START + (JOB_MIN - 6) * 60 ))
+          python3 "$RUNNER_TEMP/fixrun.py" --repo "$GITHUB_WORKSPACE" --out "$RUNNER_TEMP/fix-out" \
+            --deadline "$deadline" --transcript "$RUNNER_TEMP/fix-private/transcript.jsonl"
+      - name: Save build cache
+        if: ${{ always() && !cancelled() }}
+        uses: actions/cache/save@v4
+        with:
+          path: .lake/build
+          key: lake-fix-${{ inputs.repo }}-${{ hashFiles('lake-manifest.json', 'lean-toolchain') }}-${{ steps.key.outputs.session }}-${{ github.run_id }}
+      - name: Upload result
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: fix-out
+          path: ${{ runner.temp }}/fix-out
+          if-no-files-found: warn
+          retention-days: 3
