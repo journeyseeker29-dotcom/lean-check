@@ -18,6 +18,12 @@ jobs:
     runs-on: ubuntu-24.04
     timeout-minutes: 150
     steps:
+      - name: Free disk space (Mathlib cache needs ~6 GB unpacked)
+        run: |
+          df -h /
+          sudo rm -rf /usr/share/dotnet /usr/local/lib/android /opt/ghc /opt/hostedtoolcache/CodeQL /usr/local/share/boost
+          sudo docker image prune -af > /dev/null 2>&1 || true
+          df -h /
       - uses: actions/checkout@v4
         with:
           repository: ${{ inputs.repo }}
