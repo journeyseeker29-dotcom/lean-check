@@ -73,9 +73,13 @@ jobs:
       # The clean-up took 63-154 s of every run, and the runner of run 49593289031 had 89 GB free
       # before it (Mathlib unpacked is ~6 GB; 40 built modules were 61 MB). So a module build skips it
       # when the runner has at least 20 GB free. It still runs for a whole-package build (no modules,
-      # a lint, or a root module: the same test as in "TauCeti cache (configure)"), when less is free
+      # a lint, or a root module: the one test, reused by "TauCeti cache (configure)"), when less is free
       # or the free space cannot be read, and, in "Free disk space (large build)" after the pre-flight,
       # when over 1000 modules will be compiled. "Disk after the build" reports what was left.
+      # Options in `modules` (lk sends `--wfail A.B C.D`) are not module names: run 49653885522 took
+      # `--wfail` for a root module, so a 6-module build paid for the clean-up (130 s) and the whole
+      # TauCeti cache (116 s), and never saved its build cache: 431 s. The same kind of build as a
+      # module build: 164 s (run 49658870532).
       - name: Free disk space (whole package, or under 20 GB free)
         id: disk
         env:
@@ -90,10 +94,12 @@ jobs:
             echo 'echo "free disk space: clean-up done" > "$RUNNER_TEMP/disk-freed"'
           } > "$RUNNER_TEMP/free-disk.sh"
           whole=false
-          if [ -z "$MODULES_INPUT" ] || [ -n "$LINT_INPUT" ]; then whole=true; fi
+          names=0
           for m in $MODULES_INPUT; do
-            case "$m" in *.*) ;; *) whole=true ;; esac
+            case "$m" in -*) ;; *.*) names=$((names + 1)) ;; *) whole=true ;; esac
           done
+          if [ "$names" = 0 ] || [ -n "$LINT_INPUT" ]; then whole=true; fi
+          echo "whole=$whole" >> "$GITHUB_OUTPUT"
           avail=$(df --output=avail -BG / 2>/dev/null | tail -1 | tr -dc 0-9)
           echo "free disk: ${avail:-unknown} GB, whole-package build: $whole"
           if [ "$whole" = true ] || [ -z "$avail" ] || [ "$avail" -lt 20 ]; then
@@ -107,26 +113,43 @@ jobs:
           ref: ${{ inputs.ref }}
           # History for the TauCeti cache step below: `lake cache get` walks back from HEAD (up to
           # 100 revisions) to the newest commit of upstream main whose outputs are published.
+          # (One commit is not faster: the fetch took 53 s with depth 1 and with depth 100.)
           fetch-depth: 100
       - name: Install elan
         run: |
           curl -sSfL https://raw.githubusercontent.com/leanprover/elan/master/elan-init.sh -o elan-init.sh
           bash elan-init.sh -y --default-toolchain none
           echo "$HOME/.elan/bin" >> "$GITHUB_PATH"
+      # uv is only for scripts/lake-cache-get.sh and lint-env.sh, both whole-package.
       - uses: astral-sh/setup-uv@v6
+        if: ${{ steps.disk.outputs.whole != 'false' }}
       # Keep the package's own compiled outputs (.lake/build) between runs: later runs only recompile
       # what changed. Unique key per run; restore the newest one saved for the same lake-manifest.json
       # and lean-toolchain. No fallback to other manifests or toolchains: such outputs are not valid
       # here, so a mismatch means a cold build.
+      # The newest one of the same fix session first, then of any session: lk's request branches are
+      # ci/lk-<worktree>-<date>-<time>-<pid>-<rand>, and with several sessions open the newest save is
+      # mostly another session's (run 49659677819 of tc_fix_60397 restored the outputs of tc_fix_56613,
+      # whose first build compiled 580 modules in 482 s).
       # .lake/packages is deliberately NOT cached: `lake exe cache get` below fetches the Mathlib
-      # oleans in 75-95 s on its own; with a cached copy it was 55 s restore + 25 s, plus 22 s to save
-      # 2.2 GB per run out of the 10 GB of cache a repo may keep (measured 2026-12-15).
+      # oleans in 75-96 s on its own; with a cached copy (toolchain + packages, 2.9 GB) it was 87 s
+      # restore + 5 s check, plus 38 s to save it, out of the 10 GB of cache a repo may keep
+      # (runs 49658870532 and 49660125796, 2026-12-15).
+      - name: Build cache session
+        id: key
+        env:
+          REF_INPUT: ${{ inputs.ref }}
+        run: |
+          s=$(printf '%s' "$REF_INPUT" | sed -E 's/-[0-9]{8}-[0-9]{6}-[0-9]+-[0-9a-f]+$//' | tr -c 'A-Za-z0-9_./-' '_' | cut -c1-80)
+          echo "session=${s:-none}" >> "$GITHUB_OUTPUT"
+          echo "build cache session: ${s:-none}"
       - name: Restore build cache
         uses: actions/cache/restore@v4
         with:
           path: .lake/build
-          key: lake-build-${{ inputs.repo }}-${{ hashFiles('lake-manifest.json', 'lean-toolchain') }}-${{ github.run_id }}
+          key: lake-build-${{ inputs.repo }}-${{ hashFiles('lake-manifest.json', 'lean-toolchain') }}-${{ steps.key.outputs.session }}-${{ github.run_id }}
           restore-keys: |
+            lake-build-${{ inputs.repo }}-${{ hashFiles('lake-manifest.json', 'lean-toolchain') }}-${{ steps.key.outputs.session }}-
             lake-build-${{ inputs.repo }}-${{ hashFiles('lake-manifest.json', 'lean-toolchain') }}-
       - name: Mathlib cache
         run: lake exe cache get
@@ -144,14 +167,11 @@ jobs:
       - name: TauCeti cache (configure)
         id: tc
         env:
-          MODULES_INPUT: ${{ inputs.modules }}
-          LINT_INPUT: ${{ inputs.lint }}
+          WHOLE: ${{ steps.disk.outputs.whole }}
         run: |
-          whole=false
-          if [ -z "$MODULES_INPUT" ] || [ -n "$LINT_INPUT" ]; then whole=true; fi
-          for m in $MODULES_INPUT; do
-            case "$m" in *.*) ;; *) whole=true ;; esac
-          done
+          # One test for the whole job (step "Free disk space"); anything but a clear "false" is whole.
+          whole=true
+          if [ "$WHOLE" = false ]; then whole=false; fi
           echo "whole-package build: $whole"
           echo "whole=$whole" >> "$GITHUB_OUTPUT"
           if [ "$whole" = true ] && [ -f scripts/lake-cache-get.sh ]; then
@@ -198,8 +218,12 @@ jobs:
           echo "job time limit: $JOB_TIMEOUT_MIN min"
           curl -fsSL --retry 3 "$COST_URL" -o "$RUNNER_TEMP/cost.py"
           args=(--dir . --kind runner --rate "$RATE")
-          mods="$MODULES_INPUT"
-          if [ "$WHOLE" = true ]; then mods=""; fi
+          mods=""
+          if [ "$WHOLE" != true ]; then
+            for m in $MODULES_INPUT; do
+              case "$m" in -*) ;; *) mods="$mods $m" ;; esac
+            done
+          fi
           if [ "$FETCHED" = true ]; then
             info=$(grep 'last revision lookup=' "$RUNNER_TEMP/tc-fetch.log" | tail -1)
             base=$(echo "$info" | sed -n 's/.*last revision lookup=\([0-9a-f]\{40\}\).*/\1/p')
@@ -274,7 +298,7 @@ jobs:
         uses: actions/cache/save@v4
         with:
           path: .lake/build
-          key: lake-build-${{ inputs.repo }}-${{ hashFiles('lake-manifest.json', 'lean-toolchain') }}-${{ github.run_id }}
+          key: lake-build-${{ inputs.repo }}-${{ hashFiles('lake-manifest.json', 'lean-toolchain') }}-${{ steps.key.outputs.session }}-${{ github.run_id }}
       - name: Lint (TauCeti lint-env.sh)
         if: ${{ inputs.lint != '' }}
         env:
