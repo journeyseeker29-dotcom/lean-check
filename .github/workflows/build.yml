@@ -1,4 +1,5 @@
-# Build chosen Lean modules of a TauCeti fork branch on a GitHub runner (Mathlib + TauCeti caches).
+# Build chosen Lean modules of a TauCeti fork branch on a GitHub runner (Mathlib + TauCeti caches,
+# plus our own Actions cache of compiled outputs from earlier runs).
 # Run: gh workflow run build.yml -R <this repo> -f ref=<branch> -f modules="TauCeti.A TauCeti.B"
 name: lean-build
 on:
@@ -38,6 +39,18 @@ jobs:
           bash elan-init.sh -y --default-toolchain none
           echo "$HOME/.elan/bin" >> "$GITHUB_PATH"
       - uses: astral-sh/setup-uv@v6
+      # Keep compiled outputs between runs (TauCeti .lake/build + Mathlib .lake/packages):
+      # later runs only recompile what changed. Unique key per run; restore the newest match.
+      - name: Restore build cache
+        uses: actions/cache/restore@v4
+        with:
+          path: |
+            .lake/build
+            .lake/packages
+          key: lean-${{ inputs.repo }}-${{ hashFiles('lake-manifest.json', 'lean-toolchain') }}-${{ github.run_id }}
+          restore-keys: |
+            lean-${{ inputs.repo }}-${{ hashFiles('lake-manifest.json', 'lean-toolchain') }}-
+            lean-${{ inputs.repo }}-
       - name: Mathlib cache
         run: lake exe cache get
       - name: TauCeti cache (best effort)
@@ -50,6 +63,14 @@ jobs:
           start=$(date +%s)
           lake build ${{ inputs.modules }} 2>&1 | tee build.log
           echo "build seconds: $(( $(date +%s) - start ))" | tee -a build.log
+      - name: Save build cache
+        if: ${{ always() && !cancelled() }}
+        uses: actions/cache/save@v4
+        with:
+          path: |
+            .lake/build
+            .lake/packages
+          key: lean-${{ inputs.repo }}-${{ hashFiles('lake-manifest.json', 'lean-toolchain') }}-${{ github.run_id }}
       - name: Lint (TauCeti lint-env.sh)
         if: ${{ inputs.lint != '' }}
         env:
