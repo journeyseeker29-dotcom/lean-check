@@ -13,6 +13,9 @@ on:
       modules:
         description: space-separated modules to build (empty = whole package)
         default: ""
+      lint:
+        description: "lint after the build: empty = no lint, all = whole library, else space-separated modules"
+        default: ""
 jobs:
   build:
     runs-on: ubuntu-24.04
@@ -47,10 +50,20 @@ jobs:
           start=$(date +%s)
           lake build ${{ inputs.modules }} 2>&1 | tee build.log
           echo "build seconds: $(( $(date +%s) - start ))" | tee -a build.log
+      - name: Lint (TauCeti lint-env.sh)
+        if: ${{ inputs.lint != '' }}
+        env:
+          LAKE_NO_CACHE: "true"
+          LINT_ONLY_MODULES: ${{ inputs.lint == 'all' && '' || inputs.lint }}
+        run: |
+          set -o pipefail
+          bash scripts/lint-env.sh 2>&1 | tee lint.log
       - name: Upload log
         if: always()
         uses: actions/upload-artifact@v4
         with:
           name: build-log
-          path: build.log
+          path: |
+            build.log
+            lint.log
           if-no-files-found: ignore
