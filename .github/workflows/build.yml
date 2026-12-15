@@ -15,7 +15,7 @@ on:
         description: space-separated modules to build (empty = whole package)
         default: ""
       lint:
-        description: "lint after the build: empty = no lint, all = whole library, else space-separated modules"
+        description: "lint after the build: empty = no lint, all = whole library, else space- or comma-separated modules. Any lint also builds the whole package (lint-env.sh imports every module)"
         default: ""
 jobs:
   build:
@@ -58,10 +58,18 @@ jobs:
         run: |
           if [ -f scripts/lake-cache-get.sh ]; then timeout 900 bash scripts/lake-cache-get.sh . ; fi
       - name: Build
+        env:
+          LINT_INPUT: ${{ inputs.lint }}
         run: |
           set -o pipefail
           start=$(date +%s)
           lake build ${{ inputs.modules }} 2>&1 | tee build.log
+          # lint-env.sh imports every TauCeti module (docstring scan, downstream unusedArguments)
+          # and needs their oleans, so a lint needs the whole package built, whatever `modules` says.
+          if [ -n "$LINT_INPUT" ]; then
+            echo "lint requested: building the whole package (lake build)" | tee -a build.log
+            lake build 2>&1 | tee -a build.log
+          fi
           echo "build seconds: $(( $(date +%s) - start ))" | tee -a build.log
       - name: Save build cache
         if: ${{ always() && !cancelled() }}
