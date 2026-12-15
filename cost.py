@@ -12,10 +12,13 @@
                base     everything at git revision --base (upstream's published outputs); rebuilt = files changed
                         since then + every module that imports them. Refused if that leaves less than 95 % of the
                         closure covered, or if the base is unknown - a cold build is never the fallback.
-      --i-know overrides the time limit only (never the 95 % cover rule, never an unknown size).
+      --i-know overrides the time limit only (never the 95 % cover rule, never an unknown size, never a whole-package
+               build over the limit with under 95 % of the package built already: cold whole-package = refused).
 
 Used by `lk build` before every local or remote build (so by `precheck --build` too) and, as a copy, by the
-lean-check workflow on the runner (tk-doctor checks that the deployed copy is this file). Standard library only.
+lean-check workflow on the runner. tk-doctor FAILS when lean-check main does not hold this very file (and
+tk/leancheck/build.yml as .github/workflows/build.yml): after any edit here, deploy both (TOOLS.md, Off-PC Lean
+build). Standard library only.
 Rate = modules per minute, measured: RATE_FILE holds the last runs (`update_rate` after each build).
 """
 import json, math, os, re, subprocess, sys, time
@@ -37,11 +40,17 @@ class Unknown(Exception):
     """The size of the build cannot be determined: the gate refuses."""
 
 
+def canon(m):
+    """Module name without «» quotes (lake wants FormalConjectures.OEIS.«350000»; the file is OEIS/350000.lean)."""
+    return m.replace("«", "").replace("»", "")
+
+
 def imports_of(root, m):
     """Imported names of module m, or None if m is not a .lean file of this repo."""
     try:
         with open(source(root, m), "rb") as fh:  # imports come first: the head of the file is enough
-            return set(IMPORT_RE.findall(fh.read(16384).decode("utf-8", errors="replace").replace("\r\n", "\n")))
+            return {canon(i) for i in
+                    IMPORT_RE.findall(fh.read(16384).decode("utf-8", errors="replace").replace("\r\n", "\n"))}
     except OSError:
         return None
 
@@ -69,7 +78,7 @@ def graph(root):
             f, _, text = line.partition(".lean:")
             m = IMPORT_RE.match(text)
             if m and f.replace("/", ".") in g:
-                g[f.replace("/", ".")].add(m.group(1))
+                g[f.replace("/", ".")].add(canon(m.group(1)))
         return g
     for d, dirs, files in os.walk(root):
         dirs[:] = [x for x in dirs if not x.startswith(".") and x not in ("lake-packages", "build")]
@@ -112,11 +121,11 @@ def dependants(g, mods):
 
 
 def olean(root, m):
-    return Path(root, ".lake", "build", "lib", "lean", *m.split(".")).with_suffix(".olean")
+    return Path(root, ".lake", "build", "lib", "lean", *canon(m).split(".")).with_suffix(".olean")
 
 
 def source(root, m):
-    return Path(root, *m.split(".")).with_suffix(".lean")
+    return Path(root, *canon(m).split(".")).with_suffix(".lean")
 
 
 def changed_since(root, base):
@@ -137,6 +146,7 @@ def changed_since(root, base):
 def plan(root, mods, cache, base=None, g=None):
     """-> dict(closure=int, to_build=int, cover=float, cache=str, total=int or None). Raises Unknown.
     g: the full graph, if the caller has it; else the whole tree is scanned only when it is needed."""
+    mods = [canon(m) for m in mods]
     whole = not mods
     if whole or cache == "base":
         g = graph(root) if g is None else g
@@ -249,6 +259,10 @@ def gate(root, mods, cache, kind="runner", base=None, rate=None, limit=LIMIT_MIN
                            "(a widely imported file changed, or the branch is far from the published revision); "
                            "build the changed modules and their direct importers instead"), info
     if est > limit:
+        if not mods and p["cover"] < MIN_COVER:   # 12-15, run 49471989439: 2 h cold whole-package build, infeasible
+            return False, (f"{line} -> REFUSED: cold whole-package build (only {p['cover'] * 100:.1f}% of the package "
+                           "is built or published already). Never run, here or on GitHub; --i-know does not apply. "
+                           "Build the changed modules and their direct importers instead"), info
         if i_know:
             return True, f"{line} -> OVERRIDDEN (--i-know)", info
         return False, (f"{line} -> REFUSED: estimate over {limit:g} min. Narrow the build (fewer modules; "
