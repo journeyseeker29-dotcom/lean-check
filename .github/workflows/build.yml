@@ -33,7 +33,9 @@ jobs:
         with:
           repository: ${{ inputs.repo }}
           ref: ${{ inputs.ref }}
-          fetch-depth: 1
+          # History for the TauCeti cache step below: `lake cache get` walks back from HEAD (up to
+          # 100 revisions) to the newest commit of upstream main whose outputs are published.
+          fetch-depth: 100
       - name: Install elan
         run: |
           curl -sSfL https://raw.githubusercontent.com/leanprover/elan/master/elan-init.sh -o elan-init.sh
@@ -69,13 +71,45 @@ jobs:
             lean-${{ inputs.repo }}-${{ hashFiles('lake-manifest.json', 'lean-toolchain') }}-
       - name: Mathlib cache
         run: lake exe cache get
-      - name: TauCeti cache (best effort)
-        continue-on-error: true
+      # Warm start: TauCeti publishes the compiled outputs of upstream main (public Lake artifact
+      # cache, the one its own CI builds from). Lake takes a module from it only when the module's
+      # input hash (source, imports, toolchain, options) is the published one, so only the modules
+      # this branch changed, and their importers, are compiled here. Another toolchain or manifest
+      # means no match and a cold build. Set up as in TauCeti's lint-full.yml.
+      - name: TauCeti cache (configure)
         run: |
-          if [ -f scripts/lake-cache-get.sh ]; then timeout 900 bash scripts/lake-cache-get.sh . ; fi
+          if [ -f scripts/lake-cache-get.sh ]; then
+            {
+              echo "LAKE_CACHE_DIR=$GITHUB_WORKSPACE/.lake/cache"
+              echo "LAKE_ARTIFACT_CACHE=true"
+              echo "LAKE_RESTORE_ARTIFACTS=true"
+            } >> "$GITHUB_ENV"
+          fi
+      # lake-cache-get.sh switches the cache off itself (the LAKE_* lines below) when it cannot
+      # fetch a complete one. Do the same when the script dies or times out: a half-fetched cache
+      # must not reach the build.
+      - name: TauCeti cache (fetch, best effort)
+        run: |
+          if [ -f scripts/lake-cache-get.sh ]; then
+            start=$(date +%s)
+            rc=0
+            timeout 900 bash scripts/lake-cache-get.sh . || rc=$?
+            if [ "$rc" != 0 ]; then
+              echo "::warning::lake-cache-get.sh exit=$rc: Lake cache switched off for this run"
+              rm -rf .lake/cache || true
+              {
+                echo "LAKE_ARTIFACT_CACHE=false"
+                echo "LAKE_RESTORE_ARTIFACTS=false"
+                echo "LAKE_CACHE_DIR="
+              } >> "$GITHUB_ENV"
+            fi
+            echo "TauCeti cache seconds: $(( $(date +%s) - start )), size: $(du -sh .lake/cache 2>/dev/null | cut -f1)"
+          fi
       - name: Build
         env:
           LINT_INPUT: ${{ inputs.lint }}
+          # The build reads the Lake cache fetched above from disk only, never a remote service.
+          LAKE_NO_CACHE: "true"
         run: |
           set -o pipefail
           start=$(date +%s)
