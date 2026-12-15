@@ -1,7 +1,8 @@
 # Build chosen Lean modules of a TauCeti fork branch on a GitHub runner (Mathlib + TauCeti caches,
-# plus our own Actions cache of compiled outputs from earlier runs).
+# plus our own Actions cache of the package's own compiled outputs from earlier runs).
 # Run: gh workflow run build.yml -R <this repo> -f ref=<branch> -f modules="TauCeti.A TauCeti.B"
 name: lean-build
+run-name: "${{ inputs.ref }} | ${{ inputs.modules || 'whole package' }} | lint: ${{ inputs.lint || 'none' }}"
 on:
   workflow_dispatch:
     inputs:
@@ -39,9 +40,25 @@ jobs:
           bash elan-init.sh -y --default-toolchain none
           echo "$HOME/.elan/bin" >> "$GITHUB_PATH"
       - uses: astral-sh/setup-uv@v6
-      # Keep compiled outputs between runs (TauCeti .lake/build + Mathlib .lake/packages):
-      # later runs only recompile what changed. Unique key per run; restore the newest match.
+      # Keep the package's own compiled outputs (.lake/build) between runs: later runs only recompile
+      # what changed. Unique key per run; restore the newest one saved for the same lake-manifest.json
+      # and lean-toolchain. No fallback to other manifests or toolchains: such outputs are not valid
+      # here, so a mismatch means a cold build.
+      # .lake/packages is deliberately NOT cached: `lake exe cache get` below fetches the Mathlib
+      # oleans in 75-95 s on its own; with a cached copy it was 55 s restore + 25 s, plus 22 s to save
+      # 2.2 GB per run out of the 10 GB of cache a repo may keep (measured 2026-12-15).
       - name: Restore build cache
+        id: restore
+        uses: actions/cache/restore@v4
+        with:
+          path: .lake/build
+          key: lake-build-${{ inputs.repo }}-${{ hashFiles('lake-manifest.json', 'lean-toolchain') }}-${{ github.run_id }}
+          restore-keys: |
+            lake-build-${{ inputs.repo }}-${{ hashFiles('lake-manifest.json', 'lean-toolchain') }}-
+      # TRANSITION, remove when no `lean-...` cache is left: caches saved before 2026-12-15 hold
+      # .lake/build + .lake/packages under the key prefix `lean-`. Used only when no new one exists.
+      - name: Restore build cache (old format)
+        if: ${{ steps.restore.outputs.cache-matched-key == '' }}
         uses: actions/cache/restore@v4
         with:
           path: |
@@ -50,7 +67,6 @@ jobs:
           key: lean-${{ inputs.repo }}-${{ hashFiles('lake-manifest.json', 'lean-toolchain') }}-${{ github.run_id }}
           restore-keys: |
             lean-${{ inputs.repo }}-${{ hashFiles('lake-manifest.json', 'lean-toolchain') }}-
-            lean-${{ inputs.repo }}-
       - name: Mathlib cache
         run: lake exe cache get
       - name: TauCeti cache (best effort)
@@ -75,10 +91,8 @@ jobs:
         if: ${{ always() && !cancelled() }}
         uses: actions/cache/save@v4
         with:
-          path: |
-            .lake/build
-            .lake/packages
-          key: lean-${{ inputs.repo }}-${{ hashFiles('lake-manifest.json', 'lean-toolchain') }}-${{ github.run_id }}
+          path: .lake/build
+          key: lake-build-${{ inputs.repo }}-${{ hashFiles('lake-manifest.json', 'lean-toolchain') }}-${{ github.run_id }}
       - name: Lint (TauCeti lint-env.sh)
         if: ${{ inputs.lint != '' }}
         env:
