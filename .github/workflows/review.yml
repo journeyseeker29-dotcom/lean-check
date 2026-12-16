@@ -58,10 +58,11 @@ jobs:
           HAVE_TOKEN: ${{ secrets.CLAUDE_CODE_OAUTH_TOKEN != '' }}
         run: |
           refuse() { echo "::error::review: REFUSED: $1"; exit 1; }
-          printf '%s' "$PR_INPUT" | grep -Eq '^[0-9]{1,9}$' || refuse "malformed PR number"
-          printf '%s' "$HEAD_INPUT" | grep -Eq '^([0-9a-f]{7,40})?$' || refuse "malformed head commit"
-          printf '%s' "$RUBRICS_INPUT" | grep -Eq '^([a-z][a-z-]*(,[a-z][a-z-]*)*)?$' || refuse "malformed rubric list"
-          printf '%s' "$TAG_INPUT" | grep -Eq '^[A-Za-z0-9._-]{0,60}$' || refuse "malformed tag"
+          # '%s\n', not '%s': grep must be given a line, or an empty input (head, rubrics, tag) matches nothing
+          printf '%s\n' "$PR_INPUT" | grep -Eq '^[0-9]{1,9}$' || refuse "malformed PR number"
+          printf '%s\n' "$HEAD_INPUT" | grep -Eq '^([0-9a-f]{7,40})?$' || refuse "malformed head commit"
+          printf '%s\n' "$RUBRICS_INPUT" | grep -Eq '^([a-z][a-z-]*(,[a-z][a-z-]*)*)?$' || refuse "malformed rubric list"
+          printf '%s\n' "$TAG_INPUT" | grep -Eq '^[A-Za-z0-9._-]{0,60}$' || refuse "malformed tag"
           [ "$HAVE_TOKEN" = true ] || refuse "the repository secret CLAUDE_CODE_OAUTH_TOKEN is missing or empty"
           echo "JOB_START=$(date +%s)" >> "$GITHUB_ENV"
           echo "review: request accepted; job limit $JOB_MIN min, the engine is stopped 5 min before it"
