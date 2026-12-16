@@ -10,6 +10,9 @@ or the deadline passes. Writes into <dir>: result.json (always), fix.patch (chec
 .oma-cloudfix), the worker's files from .oma-cloudfix/out/ and trace.txt (tool names, no content).
 The stream log (--transcript) stays outside <dir>: the repo is public, so are its artifacts and logs. It is never
 printed; the progress lines carry counts and tool names only.
+A worker that did not finish says why in the job log and in result.json (`cli`): the frame kinds, and what the CLI
+itself printed (its stderr and start-up text = the lines of the stream log that are no JSON frames; its own error
+text when no model message exists). Never a frame's content, and every line goes through redact() first.
 Fail closed: every state that is not a finished worker is a `status` other than "ok" and a non-zero exit; a file of
 <dir> that contains the OAuth token is not handed out (the output is withheld, exit 3).
 Exit: 0 status ok | 1 worker did not finish (timeout, max_turns, limited, failed) | 2 refused | 3 withheld.
@@ -36,6 +39,20 @@ KEYS = ("input_tokens", "cache_creation_input_tokens", "cache_read_input_tokens"
 MODEL_KEYS = {"input_tokens": "inputTokens", "cache_creation_input_tokens": "cacheCreationInputTokens",
               "cache_read_input_tokens": "cacheReadInputTokens", "output_tokens": "outputTokens"}
 LIMIT_RE = re.compile(r"usage limit|rate limit|limit reached|out of (extra )?usage", re.I)
+TAIL_LINES = 12                         # of the CLI's own output, into the public log when the worker did not finish
+TAIL_CHARS = 240
+SECRET_NAME_RE = re.compile(r"TOKEN|SECRET|KEY|PASSW|CREDENTIAL|AUTH", re.I)
+MASKS = (
+    (re.compile(r"\x1b\[[0-9;?]*[ -/]*[@-~]"), ""),                                    # colour codes
+    (re.compile(r"(?i)\b(bearer|basic)\s+[^\s\"']+"), r"\1 <hidden>"),
+    (re.compile(r"(?i)\b([\w-]*(?:token|secret|passw|api[-_]?key|authorization|credential)[\w-]*)"
+                r"(\"?\s*[:=]\s*\"?)[^\s\"',;]+"), r"\1\2<hidden>"),
+    (re.compile(r"(?:sk-ant-|gh[pousr]_|github_pat_|eyJ)[\w\-.]{6,}"), "<hidden>"),
+    (re.compile(r"[\w.+-]+@[\w-]+(?:\.[\w-]+)+"), "<address>"),
+    # any other long opaque value (letters AND digits: a hash, a key; not a NAME_OF_A_SETTING)
+    (re.compile(r"[A-Za-z0-9_\-+]{24,}"),
+     lambda m: "<hidden>" if re.search(r"\d", m.group()) and re.search(r"[A-Za-z]", m.group()) else m.group()),
+)
 # The runner is a throw-away VM, but the worker reads review comments (third-party text): it gets the tools the fix
 # needs and nothing that talks to the network. A call outside the list is refused (--permission-mode dontAsk) and
 # named in result.json (`denied`): extend the list when a pilot shows a need.
@@ -82,11 +99,32 @@ def read_request(repo):
     return req, brief
 
 
+def redact(text, token="", env=None):
+    """One line of the CLI's own output, made safe for a public log: the token and the value of every environment
+    variable with a secret-like name are replaced, then every token-shaped or long opaque value, then addresses;
+    control characters go, the line is cut. Fail closed: a line that still holds the token comes back empty."""
+    env = os.environ if env is None else env
+    values = {token: TOKEN_ENV} if token else {}
+    for k, v in env.items():
+        if SECRET_NAME_RE.search(k) and len(v.strip()) >= 8:
+            values.setdefault(v, k)
+            values.setdefault(v.strip(), k)
+    for v in sorted(values, key=len, reverse=True):
+        text = text.replace(v, f"<{values[v]}>")
+    for rx, to in MASKS:
+        text = rx.sub(to, text)
+    text = "".join(c if c.isprintable() else " " for c in text).strip()[:TAIL_CHARS]
+    return "" if token and token.strip() and token.strip() in text else text
+
+
 def read_stream(log):
     """Counts of a stream-json log, no content: dict(turns, usage, ctx, subtype, is_error, msgs, tools, last_tool,
-    models, denied, limited, trace). turns None = no result frame (then usage is the sum over the messages)."""
+    models, denied, limited, trace, kinds, text, cli_error). turns None = no result frame (then usage is the sum
+    over the messages). kinds = how many frames of each type; text = the last lines that are no JSON frames (the
+    CLI's stderr and start-up text, RAW: redact() before use); cli_error = the CLI's own error codes and the text of
+    its error result (RAW; model text unless msgs == 0); mcp = {server name: status} of the CLI's first frame."""
     out = dict(turns=None, usage={}, ctx=0, subtype="", is_error=True, msgs=0, tools=0, last_tool="", models=[],
-               denied=[], limited=False, trace=[])
+               denied=[], limited=False, trace=[], kinds={}, text=[], cli_error=[], mcp={})
     per_msg, summed, names, models, lim = {}, {}, [], set(), False
     try:
         fh = open(log, encoding="utf-8", errors="replace")
@@ -97,9 +135,23 @@ def read_stream(log):
             try:
                 d = json.loads(line)
             except ValueError:
+                # a line that starts like a frame is a cut frame (content): it is counted, never kept
+                if line.strip() and not line.lstrip().startswith(("{", "[")):
+                    out["text"] = (out["text"] + [line.rstrip("\r\n")])[-40:]
+                elif line.strip():
+                    out["kinds"]["(cut frame)"] = out["kinds"].get("(cut frame)", 0) + 1
                 continue
             if not isinstance(d, dict):
                 continue
+            kind = "/".join(re.sub(r"\W", "", str(d.get(k)))[:30] for k in ("type", "subtype") if d.get(k))
+            out["kinds"][kind or "?"] = out["kinds"].get(kind or "?", 0) + 1
+            if isinstance(d.get("error"), str) and d["error"] not in out["cli_error"]:
+                out["cli_error"].append(d["error"])
+            if d.get("type") == "result" and d.get("is_error") and isinstance(d.get("result"), str):
+                out["cli_error"].append(d["result"][:600])
+            if d.get("type") == "system" and d.get("subtype") == "init" and isinstance(d.get("mcp_servers"), list):
+                out["mcp"] = {re.sub(r"[^\w.-]", "", str(x.get("name")))[:40]: re.sub(r"[^\w.-]", "", str(x.get("status")))[:40]
+                              for x in d["mcp_servers"] if isinstance(x, dict)}
             if d.get("type") == "assistant":
                 m = d.get("message") if isinstance(d.get("message"), dict) else {}
                 u = m.get("usage") if isinstance(m.get("usage"), dict) else {}
@@ -137,6 +189,23 @@ def read_stream(log):
         out["usage"] = {k: sum((u.get(k, 0) or 0) for u in per_msg.values()) for k in KEYS} if per_msg else {}
     out.update(models=sorted(models), denied=sorted(set(names)), limited=lim)
     return out
+
+
+def why(s, token, env=None):
+    """What the CLI itself said about a worker that did not finish -> lines for the public log, each redacted.
+    Frame kinds are counts. Its error text is used only when no model message exists (then it cannot be the model's)."""
+    lines = ["frames: " + (", ".join(f"{k} {n}" for k, n in s["kinds"].items()) or "none")]
+    if s["msgs"] == 0:
+        said = [x for x in (redact(" ".join(e.split()), token, env) for e in s["cli_error"]) if x]
+        if said:
+            lines.append("CLI error: " + " | ".join(said)[:2 * TAIL_CHARS])
+    tail = [x for x in (redact(t, token, env) for t in s["text"]) if x][-TAIL_LINES:]
+    if tail:
+        lines.append(f"CLI output outside its frames (stderr, start-up), last {len(tail)} line(s):")
+        lines += [f"| {t}" for t in tail]
+    elif len(lines) == 1:
+        lines.append("the CLI printed nothing outside its frames and reported no error of its own")
+    return lines
 
 
 def end(p):
@@ -240,12 +309,17 @@ def run(repo, out, deadline, transcript, claude=("claude",), clock=time.time, sl
     repo, out = Path(repo), Path(out)
     out.mkdir(parents=True, exist_ok=True)
     res = {"v": 1, "run": None, "pr": None, "base": None, "head": None, "status": "", "turns": 0, "usage": {}, "ctx": 0,
-           "models": [], "denied": [], "seconds": 0, "verdict": "", "patch_files": None, "notes": []}
+           "models": [], "denied": [], "seconds": 0, "verdict": "", "patch_files": None, "notes": [], "cli": [],
+           "mcp": {}}
 
     def finish(code):
         (out / "result.json").write_text(json.dumps(res, indent=1), encoding="utf-8")
         say(f"status: {res['status']}; verdict: {res['verdict'] or '(none)'}; {res['turns']} turns; "
             f"patch: {res['patch_files'] if res['patch_files'] is not None else 'none'} file(s); {res['seconds']} s")
+        for line in res["cli"]:
+            say(f"worker: {line}")
+        if res["mcp"]:                 # a worker without lean-lsp still runs (it has `lake build`): said, not hidden
+            say("MCP servers: " + ", ".join(f"{k} {v}" for k, v in res["mcp"].items()))
         return code
 
     token = os.environ.get(TOKEN_ENV, "")
@@ -269,8 +343,14 @@ def run(repo, out, deadline, transcript, claude=("claude",), clock=time.time, sl
         status = ("limited" if s["limited"] else "max_turns" if s["subtype"] == "error_max_turns" else
                   "ok" if code == 0 and s["turns"] is not None and not s["is_error"] else
                   f"failed: the worker ended abnormally (exit {code}, result {s['subtype'] or 'missing'})")
+    if status != "ok":                 # say why, in the log and in result.json: the CLI's own words, redacted
+        res["cli"] = why(s, token)
+        if status.startswith("failed: the worker ended abnormally"):
+            said = [l[11:] for l in res["cli"] if l.startswith("CLI error: ")][:1] or \
+                   [l[2:] for l in res["cli"] if l.startswith("| ")][-1:]
+            status += f"; the CLI said: {said[0][:160]}" if said else "; the CLI said nothing of its own"
     res.update(status=status, turns=s["turns"] if s["turns"] is not None else s["msgs"], usage=s["usage"], ctx=s["ctx"],
-               models=s["models"], denied=s["denied"], seconds=secs)
+               models=s["models"], denied=s["denied"], seconds=secs, mcp=s["mcp"])
     (out / "trace.txt").write_text("\n".join(s["trace"]) + "\n", encoding="utf-8")
     res["patch_files"], res["notes"] = pack(repo, out, req["base"])
     f = out / "fix.md"
@@ -281,7 +361,8 @@ def run(repo, out, deadline, transcript, claude=("claude",), clock=time.time, sl
         for g in list(out.iterdir()):
             shutil.rmtree(g, ignore_errors=True) if g.is_dir() else g.unlink()
         res.update(status=f"withheld: the OAuth token was found in the worker's output ({len(bad)} file(s)); nothing is "
-                          f"handed out. Revoke the token and set a new one", verdict="", patch_files=None, notes=[])
+                          f"handed out. Revoke the token and set a new one", verdict="", patch_files=None, notes=[],
+                   cli=[])
         return finish(3)
     if status == "ok" and res["patch_files"] is None:
         res["status"] = "failed: the worker finished but no patch could be made (" + "; ".join(res["notes"])[:300] + ")"

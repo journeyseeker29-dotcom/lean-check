@@ -141,7 +141,7 @@ def judge(a, rc, text, fname):
     ok_ax = STANDARD_AXIOMS | ({"sorryAx"} if a["allow_sorry"] else set())
     first = 2 + (1 if a["lint"] else 0)          # 1-based line of the first `#print axioms`
     errs = {}
-    for m in re.finditer(re.escape(fname) + r":(\d+):\d+: error: ([^\n]*)", text):
+    for m in re.finditer(re.escape(fname) + r":(\d+):\d+: error(?:\([^)\n]*\))?: ([^\n]*)", text):
         errs.setdefault(int(m.group(1)), m.group(2).strip())
     found = sorted([(m.start(), m.group(1), [x.strip() for x in m.group(2).split(",") if x.strip()])
                     for m in AXIOMS_RE.finditer(text)] +
@@ -184,6 +184,8 @@ def judge(a, rc, text, fname):
             rows.append((False, item, f"error: {errs[lint_line]}"))
         elif any(n > 0 for n in n_err):
             rows.append((False, item, f"#lint found {max(n_err)} error(s)"))
+        elif not n_err:
+            rows.append((False, item, "#lint printed no result line (fail closed)"))
         elif probs:
             rows.append((False, item, f"the audit is not clean: {probs[0]}"))
         else:

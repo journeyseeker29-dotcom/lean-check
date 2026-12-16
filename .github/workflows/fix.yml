@@ -132,6 +132,12 @@ jobs:
           uv tool install lean-lsp-mcp==0.33.0
           echo "$HOME/.local/bin" >> "$GITHUB_PATH"
           command -v rg >/dev/null || sudo apt-get install -y -q ripgrep || echo "fix: ripgrep is not installed (lean_local_search will not search source text)"
+          # The CLI keeps its credentials out of Bash calls and MCP servers (CLAUDE_CODE_SUBPROCESS_ENV_SCRUB, set by
+          # fixrun.py) with bubblewrap: without it the CLI does not start (M0048), and bubblewrap starts no sandbox on
+          # Ubuntu 24.04 until user namespaces are allowed. No sandbox = stop here, before the step that holds the token.
+          command -v bwrap >/dev/null || sudo apt-get install -y -q bubblewrap || true
+          sudo sysctl -q -w kernel.apparmor_restrict_unprivileged_userns=0 || true
+          bwrap --ro-bind / / --dev /dev --proc /proc true || { echo "::error::fix: REFUSED: bubblewrap starts no sandbox on this runner (the worker's CLI needs it); the worker was not started"; exit 1; }
           curl -fsSL --retry 3 "https://raw.githubusercontent.com/${{ github.repository }}/${{ github.sha }}/fixrun.py" -o "$RUNNER_TEMP/fixrun.py"
           "$HOME/.npm-global/bin/claude" --version
           echo "fix: set-up took $(( $(date +%s) - JOB_START )) s"
