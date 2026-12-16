@@ -1,0 +1,99 @@
+# TauCeti's own reviewer (`tauceti-review`, TauCetiProject/TauCetiReview) as a DRY RUN on one of our pull requests:
+# `tcreview <PR>` (client tk/tcreview.py). Same engine and rubrics as the real review bots, so its findings can be
+# fixed before a real review round is spent. The engine is Linux-only (fcntl): it cannot run on the PC.
+# This job runs reviewrun.py (one engine run, one `claude -p` per rubric with Read/Grep/Glob only) and uploads the
+# artifact `review-out`: result.json, scoreboard.md, threads/*.md, engine.log.
+#
+# NOTHING IS WRITTEN TO TauCetiProject: no --post (reviewrun.py refuses every engine flag that writes and always
+# passes --no-archive --no-coordinate), and the only GitHub token here is this repository's read-only job token,
+# which cannot write to another account's repository.
+# THIS REPOSITORY IS PUBLIC: logs and artifacts can be read by anyone.
+#   trigger     workflow_dispatch only, by the repository owner. Never add pull_request, pull_request_target,
+#               push, schedule or issue events: the job holds a subscription token.
+#   secret      CLAUDE_CODE_OAUTH_TOKEN goes to ONE step (the review). No `set -x`, no env dump; the reviewer
+#               transcripts are never printed and never uploaded; reviewrun.py withholds its whole output if a
+#               file of it contains the token.
+#   own PRs     reviewrun.py reviews a pull request only if its author is the owner of this repository.
+#   one job     per review; 45 min limit, reviewrun.py stops the engine 5 minutes before it so that the result
+#               is still uploaded.
+#   fail closed a malformed request, a missing secret, an engine without a scoreboard: the job fails and
+#               result.json says why.
+#   progress    reviewrun.py prints one line every 2 minutes (minute, rubrics finished).
+name: tauceti-review
+run-name: "review PR ${{ inputs.pr }} | ${{ inputs.tag }}"
+on:
+  workflow_dispatch:
+    inputs:
+      pr:
+        description: pull request number in TauCetiProject/TauCeti (one of ours)
+        required: true
+      head:
+        description: commit the PR head must be at (prefix is fine; empty = whatever the head is)
+        default: ""
+      rubrics:
+        description: comma-separated subset of the rubrics (empty = all)
+        default: ""
+      tag:
+        description: name the client gives this run to find it again
+        default: ""
+permissions:
+  contents: read
+concurrency:
+  group: review-${{ inputs.pr }}
+  cancel-in-progress: true
+jobs:
+  review:
+    if: ${{ github.event_name == 'workflow_dispatch' && github.actor == github.repository_owner }}
+    runs-on: ubuntu-24.04
+    timeout-minutes: 45
+    env:
+      JOB_MIN: 45
+    steps:
+      - name: Request check
+        env:
+          PR_INPUT: ${{ inputs.pr }}
+          HEAD_INPUT: ${{ inputs.head }}
+          RUBRICS_INPUT: ${{ inputs.rubrics }}
+          TAG_INPUT: ${{ inputs.tag }}
+          HAVE_TOKEN: ${{ secrets.CLAUDE_CODE_OAUTH_TOKEN != '' }}
+        run: |
+          refuse() { echo "::error::review: REFUSED: $1"; exit 1; }
+          printf '%s' "$PR_INPUT" | grep -Eq '^[0-9]{1,9}$' || refuse "malformed PR number"
+          printf '%s' "$HEAD_INPUT" | grep -Eq '^([0-9a-f]{7,40})?$' || refuse "malformed head commit"
+          printf '%s' "$RUBRICS_INPUT" | grep -Eq '^([a-z][a-z-]*(,[a-z][a-z-]*)*)?$' || refuse "malformed rubric list"
+          printf '%s' "$TAG_INPUT" | grep -Eq '^[A-Za-z0-9._-]{0,60}$' || refuse "malformed tag"
+          [ "$HAVE_TOKEN" = true ] || refuse "the repository secret CLAUDE_CODE_OAUTH_TOKEN is missing or empty"
+          echo "JOB_START=$(date +%s)" >> "$GITHUB_ENV"
+          echo "review: request accepted; job limit $JOB_MIN min, the engine is stopped 5 min before it"
+      - uses: astral-sh/setup-uv@v6
+      # Claude Code pinned to the version the PC and fix.yml run (2.1.348): bump them together.
+      - name: Review tools (Claude Code CLI, reviewrun.py)
+        run: |
+          npm install -g --no-fund --no-audit --prefix "$HOME/.npm-global" @anthropic-ai/claude-code@2.1.348
+          echo "$HOME/.npm-global/bin" >> "$GITHUB_PATH"
+          curl -fsSL --retry 3 "https://raw.githubusercontent.com/${{ github.repository }}/${{ github.sha }}/reviewrun.py" -o "$RUNNER_TEMP/reviewrun.py"
+          "$HOME/.npm-global/bin/claude" --version
+          echo "review: set-up took $(( $(date +%s) - JOB_START )) s"
+      # The ONLY step that holds the subscription token. GH_TOKEN is this repository's read-only job token: the
+      # engine reads the public pull request with it and cannot write anywhere in TauCetiProject.
+      - name: Review (dry run, nothing is posted)
+        env:
+          CLAUDE_CODE_OAUTH_TOKEN: ${{ secrets.CLAUDE_CODE_OAUTH_TOKEN }}
+          GH_TOKEN: ${{ github.token }}
+          PR_INPUT: ${{ inputs.pr }}
+          HEAD_INPUT: ${{ inputs.head }}
+          RUBRICS_INPUT: ${{ inputs.rubrics }}
+          OWNER: ${{ github.repository_owner }}
+        run: |
+          deadline=$(( JOB_START + (JOB_MIN - 5) * 60 ))
+          python3 "$RUNNER_TEMP/reviewrun.py" --pr "$PR_INPUT" --owner "$OWNER" --head "$HEAD_INPUT" \
+            --rubrics "$RUBRICS_INPUT" --out "$RUNNER_TEMP/review-out" --work "$RUNNER_TEMP/review-work" \
+            --deadline "$deadline"
+      - name: Upload result
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: review-out
+          path: ${{ runner.temp }}/review-out
+          if-no-files-found: warn
+          retention-days: 3
