@@ -40,10 +40,10 @@ on:
         default: 85
       effort:
         description: reasoning effort of the worker (low, medium or high; anything else counts as medium)
-        default: medium
+        default: high
       model:
         description: model of the worker (sonnet, opus, fable, haiku or a full claude-... id; empty = the CLI's default)
-        default: ""
+        default: claude-opus-5-5
 permissions:
   contents: read
 concurrency:
