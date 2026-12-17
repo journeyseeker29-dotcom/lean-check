@@ -227,9 +227,20 @@ def end(p):
             pass
 
 
+def worker_choice(env=None):
+    """(effort, model) from FIX_EFFORT / FIX_MODEL; only listed values pass, anything else is the default."""
+    env = os.environ if env is None else env
+    effort = str(env.get("FIX_EFFORT", "")).strip().lower()
+    model = str(env.get("FIX_MODEL", "")).strip().lower()
+    return (effort if effort in ("low", "medium", "high") else "medium",
+            model if re.fullmatch(r"sonnet|opus|fable|haiku|claude-[a-z0-9.-]{1,40}", model) else "")
+
+
 def command(claude, turns, mcp_config):
-    return list(claude) + ["-p", "--output-format", "stream-json", "--verbose", "--max-turns", str(turns),
-                           "--permission-mode", "dontAsk", "--effort", "medium", "--setting-sources", "user",
+    effort, model = worker_choice()
+    return list(claude) + (["--model", model] if model else []) + [
+                           "-p", "--output-format", "stream-json", "--verbose", "--max-turns", str(turns),
+                           "--permission-mode", "dontAsk", "--effort", effort, "--setting-sources", "user",
                            "--mcp-config", str(mcp_config), "--strict-mcp-config",
                            "--disallowedTools", *DENIED, "--allowedTools", *ALLOWED]
 
