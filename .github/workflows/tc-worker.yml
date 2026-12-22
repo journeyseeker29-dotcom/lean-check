@@ -101,7 +101,7 @@ jobs:
           EFFORT: ${{ inputs.effort }}
           DRY: ${{ inputs.dry_run }}
         run: |
-          args=(--only roadmap --roadmap-only "$AREA" --max-open-prs 50 --agent claude --author-model "$MODEL" --author-effort "$EFFORT" --quota-cmd "echo claude")
+          args=(--only roadmap --roadmap-only "$AREA" --max-open-prs 200 --agent claude --author-model "$MODEL" --author-effort "$EFFORT" --quota-cmd "echo claude")
           [ "$DRY" = true ] && args+=(--dry-run)
           # 320 min: setup takes ~10 of the job's 345, and the summary below must still print
           timeout --signal=INT --kill-after=120 19200 tauceti work "${args[@]}"
