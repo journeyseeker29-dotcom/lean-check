@@ -7,7 +7,6 @@
 #   secrets   CLAUDE_CODE_OAUTH_TOKEN and TC_GH_TOKEN go to the doctor and worker steps only. No `set -x`, no env
 #             dump. The worker writes the agent's stream to its own log files; they are never printed or uploaded.
 #   scope     always `--only roadmap`: the gh account also owns the Grok bot's PRs, which must never be tended.
-#   dry_run   without TC_GH_TOKEN the job falls back to the read-only workflow token: enough for a dry run.
 name: tc-worker
 run-name: "tc-worker | ${{ inputs.area }}${{ inputs.dry_run && ' | dry-run' || '' }}"
 on:
@@ -51,18 +50,24 @@ jobs:
           printf '%s' "$EFFORT" | grep -Eq '^(low|medium|high)$' || refuse "effort must be low, medium or high"
           printf '%s' "$MODEL" | grep -Eq '^claude-[a-z0-9-]{3,40}$' || refuse "malformed model"
           [ "$HAVE_CLAUDE" = true ] || refuse "secret CLAUDE_CODE_OAUTH_TOKEN is missing"
-          [ "$HAVE_GH" = true ] || [ "$DRY" = true ] || refuse "secret TC_GH_TOKEN is missing (only a dry run works without it)"
+          [ "$HAVE_GH" = true ] || refuse "secret TC_GH_TOKEN is missing (the worker needs a user token, even to dry-run)"
           echo "tc-worker: area $AREA, model $MODEL, effort $EFFORT, dry run $DRY"
       - name: Free disk
         run: |
           sudo rm -rf /usr/share/dotnet /usr/local/lib/android /opt/ghc /opt/hostedtoolcache/CodeQL /usr/local/share/boost || true
           df -h / | tail -1
-      - name: System packages and user namespaces (shared Mathlib needs bubblewrap + rootless OverlayFS)
+      # Shared Mathlib needs bwrap >= 0.11 (--overlay-src); Ubuntu 24.04 ships 0.9, so build the release.
+      - name: System packages, bubblewrap 0.11.1, user namespaces
         run: |
           sudo apt-get update -q >/dev/null
-          sudo apt-get install -y -q bubblewrap jq tmux >/dev/null
+          sudo apt-get install -y -q jq tmux meson ninja-build libcap-dev pkg-config >/dev/null
+          cd "$RUNNER_TEMP"
+          curl -sSfL https://github.com/containers/bubblewrap/releases/download/v0.11.1/bubblewrap-0.11.1.tar.xz -o bwrap.tar.xz
+          tar xf bwrap.tar.xz && cd bubblewrap-0.11.1
+          meson setup _build --prefix=/usr/local -Dman=disabled >/dev/null
+          ninja -C _build >/dev/null && sudo ninja -C _build install >/dev/null
           sudo sysctl -w kernel.apparmor_restrict_unprivileged_userns=0 || true
-          bwrap --version
+          hash -r; which bwrap; bwrap --version
       - name: Install elan
         run: |
           curl -sSfL https://raw.githubusercontent.com/leanprover/elan/master/elan-init.sh -o "$RUNNER_TEMP/elan-init.sh"
@@ -78,7 +83,7 @@ jobs:
           echo "$HOME/.local/bin" >> "$GITHUB_PATH"
       - name: GitHub login for the worker
         env:
-          TOK: ${{ secrets.TC_GH_TOKEN || github.token }}
+          TOK: ${{ secrets.TC_GH_TOKEN }}
         run: |
           printf '%s' "$TOK" | env -u GH_TOKEN -u GITHUB_TOKEN gh auth login --with-token
           gh auth setup-git
