@@ -59,9 +59,10 @@ jobs:
           [ "$HAVE_GH" = true ] || refuse "secret TC_GH_TOKEN is missing (the worker needs a user token, even to dry-run)"
           printf '%s' "$KIND" | grep -Eq '^(roadmap|fix)$' || refuse "kind must be roadmap or fix"
           echo "tc-worker: kind $KIND, area $AREA, model $MODEL, effort $EFFORT, dry run $DRY"
-      - name: Free disk
+      # In the background: the delete takes ~100 s and the worker does not need the space in its first minutes.
+      - name: Free disk (background)
         run: |
-          sudo rm -rf /usr/share/dotnet /usr/local/lib/android /opt/ghc /opt/hostedtoolcache/CodeQL /usr/local/share/boost || true
+          nohup sudo rm -rf /usr/share/dotnet /usr/local/lib/android /opt/ghc /opt/hostedtoolcache/CodeQL /usr/local/share/boost >/dev/null 2>&1 &
           df -h / | tail -1
       # Shared Mathlib needs bwrap >= 0.11 (--overlay-src); Ubuntu 24.04 ships 0.9, so build the release.
       - name: System packages, bubblewrap 0.11.1, user namespaces
