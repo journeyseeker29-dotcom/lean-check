@@ -110,3 +110,29 @@ jobs:
         run: |
           f=$(ls -t "$HOME"/.local/share/tauceti/logs/*/work-*.log 2>/dev/null | head -1)
           [ -n "$f" ] && tail -n 15 "$f" || echo "no worker log"
+      - name: Private report (to private repo, nothing printed here)
+        if: always()
+        env:
+          AREA: ${{ inputs.area }}
+          RUN: ${{ github.run_id }}
+        run: |
+          set +e
+          d=$(mktemp -d); git clone -q --depth 1 https://github.com/journeyseeker29-dotcom/tc-run-reports "$d" >/dev/null 2>&1 || { echo "report repo unreachable"; exit 0; }
+          r="$d/reports/$(date -u +%Y%m%d-%H%M)-$AREA-$RUN.md"; mkdir -p "$d/reports"
+          {
+            echo "# $AREA run $RUN"; echo; echo '## worker log'; echo '```'
+            cat "$HOME"/.local/share/tauceti/logs/*/work-*.log 2>/dev/null | tail -n 80
+            echo '```'
+            for a in $(ls -t "$HOME"/.local/share/tauceti/logs/*/agent-*.log 2>/dev/null); do
+              echo; echo "## $(basename "$a")"; echo '```'
+              jq -r 'select(.type=="result") | "subtype=\(.subtype) is_error=\(.is_error) turns=\(.num_turns)\n\(.result // "")"' "$a" 2>/dev/null | tail -c 6000
+              echo '--- last assistant text ---'
+              jq -r 'select(.type=="assistant") | .message.content[]? | select(.type=="text") | .text' "$a" 2>/dev/null | tail -c 4000
+              echo '--- raw tail (non-JSON fallback) ---'
+              grep -v '^{' "$a" 2>/dev/null | tail -n 30
+              echo '```'
+            done
+          } 2>/dev/null | sed -E 's/sk-ant-[A-Za-z0-9_-]+/[redacted]/g; s/gh[opsu]_[A-Za-z0-9]+/[redacted]/g; s/github_pat_[A-Za-z0-9_]+/[redacted]/g' > "$r"
+          cd "$d" && git add -A >/dev/null && git -c user.name=journeyseeker29-dotcom -c user.email=noreply@example.invalid commit -qm "report $AREA $RUN" >/dev/null 2>&1
+          for i in 1 2 3 4; do git push -q >/dev/null 2>&1 && { echo "report pushed"; exit 0; }; git pull -q --rebase >/dev/null 2>&1; done
+          echo "report push failed"
