@@ -8,7 +8,7 @@
 #             dump. The worker writes the agent's stream to its own log files; they are never printed or uploaded.
 #   scope     always `--only roadmap`: the gh account also owns the Grok bot's PRs, which must never be tended.
 name: tc-worker
-run-name: "tc-worker | ${{ inputs.area }}${{ inputs.dry_run && ' | dry-run' || '' }}"
+run-name: "tc-worker | ${{ inputs.kind == 'fix' && 'fix ' || '' }}${{ inputs.area }}${{ inputs.dry_run && ' | dry-run' || '' }}"
 on:
   workflow_dispatch:
     inputs:
@@ -17,7 +17,12 @@ on:
         required: true
       model:
         description: author model
-        default: claude-opus-5-5
+        default: claude-fable-5-2
+      kind:
+        description: roadmap (author new roadmap PRs in AREA) or fix (official fix, fix-ci and rebase rounds on our own PRs; AREA is only a label)
+        type: choice
+        options: [roadmap, fix]
+        default: roadmap
       effort:
         description: author effort (low, medium, high)
         default: high
@@ -44,6 +49,7 @@ jobs:
           HAVE_CLAUDE: ${{ secrets.CLAUDE_CODE_OAUTH_TOKEN != '' }}
           HAVE_GH: ${{ secrets.TC_GH_TOKEN != '' }}
           DRY: ${{ inputs.dry_run }}
+          KIND: ${{ inputs.kind }}
         run: |
           refuse() { echo "::error::tc-worker: REFUSED: $1"; exit 1; }
           printf '%s' "$AREA" | grep -Eq '^[A-Za-z0-9]{2,100}$' || refuse "malformed area"
@@ -51,7 +57,8 @@ jobs:
           printf '%s' "$MODEL" | grep -Eq '^claude-[a-z0-9-]{3,40}$' || refuse "malformed model"
           [ "$HAVE_CLAUDE" = true ] || refuse "secret CLAUDE_CODE_OAUTH_TOKEN is missing"
           [ "$HAVE_GH" = true ] || refuse "secret TC_GH_TOKEN is missing (the worker needs a user token, even to dry-run)"
-          echo "tc-worker: area $AREA, model $MODEL, effort $EFFORT, dry run $DRY"
+          printf '%s' "$KIND" | grep -Eq '^(roadmap|fix)$' || refuse "kind must be roadmap or fix"
+          echo "tc-worker: kind $KIND, area $AREA, model $MODEL, effort $EFFORT, dry run $DRY"
       - name: Free disk
         run: |
           sudo rm -rf /usr/share/dotnet /usr/local/lib/android /opt/ghc /opt/hostedtoolcache/CodeQL /usr/local/share/boost || true
@@ -100,8 +107,13 @@ jobs:
           MODEL: ${{ inputs.model }}
           EFFORT: ${{ inputs.effort }}
           DRY: ${{ inputs.dry_run }}
+          KIND: ${{ inputs.kind }}
         run: |
-          args=(--only roadmap --roadmap-only "$AREA" --max-open-prs 200 --agent claude --author-model "$MODEL" --author-effort "$EFFORT" --quota-cmd "echo claude")
+          if [ "$KIND" = fix ]; then
+            args=(--only fix,fix-ci,rebase --max-open-prs 200 --agent claude --author-model "$MODEL" --author-effort "$EFFORT" --quota-cmd "echo claude")
+          else
+            args=(--only roadmap --roadmap-only "$AREA" --max-open-prs 200 --agent claude --author-model "$MODEL" --author-effort "$EFFORT" --quota-cmd "echo claude")
+          fi
           [ "$DRY" = true ] && args+=(--dry-run)
           # 320 min: setup takes ~10 of the job's 345, and the summary below must still print
           timeout --signal=INT --kill-after=120 19200 tauceti work "${args[@]}"
