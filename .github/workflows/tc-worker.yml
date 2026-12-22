@@ -111,6 +111,9 @@ jobs:
         run: |
           if [ "$KIND" = fix ]; then
             args=(--only fix,fix-ci,rebase --max-open-prs 200 --agent claude --author-model "$MODEL" --author-effort "$EFFORT" --quota-cmd "echo claude")
+            # area fixNNNNN pins the round to that pull request (the worker's own --pr flag): parallel fix
+            # runs no longer race for the same top item of the global queue.
+            if printf '%s' "$AREA" | grep -Eq '^fix[0-9]{1,7}$'; then args+=(--pr "${AREA#fix}"); fi
           else
             args=(--only roadmap --roadmap-only "$AREA" --max-open-prs 200 --agent claude --author-model "$MODEL" --author-effort "$EFFORT" --quota-cmd "echo claude")
           fi
