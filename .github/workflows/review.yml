@@ -1,19 +1,23 @@
 # TauCeti's own reviewer (`tauceti-review`, TauCetiProject/TauCetiReview) as a DRY RUN on one of our pull requests:
-# `tcreview <PR>` (client tk/tcreview.py). Same engine and rubrics as the real review bots, so its findings can be
-# fixed before a real review round is spent. The engine is Linux-only (fcntl): it cannot run on the PC.
+# `tcreview <PR>`, or `tcreview --fork <branch>` BEFORE the branch goes to the project (client tk/tcreview.py). Same
+# engine and rubrics as the real review bots, so its findings can be fixed before a real review round is spent. The
+# engine is Linux-only (fcntl): it cannot run on the PC.
 # This job runs reviewrun.py (one engine run, one `claude -p` per rubric with Read/Grep/Glob only) and uploads the
 # artifact `review-out`: result.json, scoreboard.md, threads/*.md, engine.log.
 #
 # NOTHING IS WRITTEN TO TauCetiProject: no --post (reviewrun.py refuses every engine flag that writes and always
 # passes --no-archive --no-coordinate), and the only GitHub token here is this repository's read-only job token,
-# which cannot write to another account's repository.
+# which cannot write to any other repository, our fork included.
 # THIS REPOSITORY IS PUBLIC: logs and artifacts can be read by anyone.
 #   trigger     workflow_dispatch only, by the repository owner. Never add pull_request, pull_request_target,
 #               push, schedule or issue events: the job holds a subscription token.
 #   secret      CLAUDE_CODE_OAUTH_TOKEN goes to ONE step (the review). No `set -x`, no env dump; the reviewer
 #               transcripts are never printed and never uploaded; reviewrun.py withholds its whole output if a
 #               file of it contains the token.
-#   own PRs     reviewrun.py reviews a pull request only if its author is the owner of this repository.
+#   repo        where the pull request is: TauCetiProject/TauCeti (default) or <owner of this repository>/TauCeti, our
+#               own fork (a pull request inside it, opened by `tcreview --fork`). Exactly these two values: the
+#               request check and reviewrun.py each refuse every other one.
+#   own PRs     in both, reviewrun.py reviews a pull request only if its author is the owner of this repository.
 #   one job     per review; 45 min limit, reviewrun.py stops the engine 5 minutes before it so that the result
 #               is still uploaded.
 #   fail closed a malformed request, a missing secret, an engine without a scoreboard: the job fails and
@@ -25,8 +29,11 @@ on:
   workflow_dispatch:
     inputs:
       pr:
-        description: pull request number in TauCetiProject/TauCeti (one of ours)
+        description: pull request number in `repo` (one of ours)
         required: true
+      repo:
+        description: TauCetiProject/TauCeti, or <owner of this repository>/TauCeti (a pull request inside our fork)
+        default: "TauCetiProject/TauCeti"
       head:
         description: commit the PR head must be at (prefix is fine; empty = whatever the head is)
         default: ""
@@ -39,7 +46,7 @@ on:
 permissions:
   contents: read
 concurrency:
-  group: review-${{ inputs.pr }}
+  group: review-${{ inputs.repo }}-${{ inputs.pr }}
   cancel-in-progress: true
 jobs:
   review:
@@ -52,6 +59,8 @@ jobs:
       - name: Request check
         env:
           PR_INPUT: ${{ inputs.pr }}
+          REPO_INPUT: ${{ inputs.repo }}
+          OWNER: ${{ github.repository_owner }}
           HEAD_INPUT: ${{ inputs.head }}
           RUBRICS_INPUT: ${{ inputs.rubrics }}
           TAG_INPUT: ${{ inputs.tag }}
@@ -61,6 +70,7 @@ jobs:
           # [[ =~ ]], not grep: grep judges line by line, so an input with a good first line and any second line passed
           is() { [[ "$1" =~ $2 ]]; }
           is "$PR_INPUT" '^[0-9]{1,9}$' || refuse "malformed PR number"
+          is "$REPO_INPUT" "^(TauCetiProject|$OWNER)/TauCeti\$" || refuse "repo must be TauCetiProject/TauCeti or $OWNER/TauCeti"
           is "$HEAD_INPUT" '^([0-9a-f]{7,40})?$' || refuse "malformed head commit"
           is "$RUBRICS_INPUT" '^([a-z][a-z-]*(,[a-z][a-z-]*)*)?$' || refuse "malformed rubric list"
           is "$TAG_INPUT" '^[A-Za-z0-9._-]{0,60}$' || refuse "malformed tag"
@@ -83,14 +93,15 @@ jobs:
           CLAUDE_CODE_OAUTH_TOKEN: ${{ secrets.CLAUDE_CODE_OAUTH_TOKEN }}
           GH_TOKEN: ${{ github.token }}
           PR_INPUT: ${{ inputs.pr }}
+          REPO_INPUT: ${{ inputs.repo }}
           HEAD_INPUT: ${{ inputs.head }}
           RUBRICS_INPUT: ${{ inputs.rubrics }}
           OWNER: ${{ github.repository_owner }}
         run: |
           deadline=$(( JOB_START + (JOB_MIN - 5) * 60 ))
-          python3 "$RUNNER_TEMP/reviewrun.py" --pr "$PR_INPUT" --owner "$OWNER" --head "$HEAD_INPUT" \
-            --rubrics "$RUBRICS_INPUT" --out "$RUNNER_TEMP/review-out" --work "$RUNNER_TEMP/review-work" \
-            --deadline "$deadline"
+          python3 "$RUNNER_TEMP/reviewrun.py" --pr "$PR_INPUT" --repo "$REPO_INPUT" --owner "$OWNER" \
+            --head "$HEAD_INPUT" --rubrics "$RUBRICS_INPUT" --out "$RUNNER_TEMP/review-out" \
+            --work "$RUNNER_TEMP/review-work" --deadline "$deadline"
       - name: Upload result
         if: always()
         uses: actions/upload-artifact@v4

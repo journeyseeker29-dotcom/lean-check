@@ -3,8 +3,10 @@ read-only, and pack its findings. Runner side of `tcreview` (workflow tk/leanche
 tk/tcreview.py). Python 3 standard library only; deployed to the lean-check repo as reviewrun.py.
 
   python3 reviewrun.py --pr N --owner LOGIN --out <dir> --work <dir> --deadline <epoch seconds>
-                       [--head SHA] [--rubrics a,b]
+                       [--repo TauCetiProject/TauCeti | <owner>/TauCeti] [--head SHA] [--rubrics a,b]
 
+--repo is where the pull request is: the project (default), or the owner's own fork of it, for a branch that is
+reviewed before it is pushed to the project (`tcreview --fork`). Any other repository is refused.
 The engine reviews the pull request AT ITS HEAD ON GITHUB (never a local tree). It is run as a dry run:
   never   --post (comments on the PR), --shadow / --sync-only (push to TauCetiData), --recover-only
   always  --no-archive (no TauCetiData record) and --no-coordinate (no claim pushed)
@@ -35,7 +37,7 @@ import sys
 import time
 from pathlib import Path
 
-REPO = "TauCetiProject/TauCeti"
+REPO = "TauCetiProject/TauCeti"          # the default of --repo; allowed_repos() is the whole choice
 ENGINE_REPO = "https://github.com/TauCetiProject/TauCetiReview"
 ENGINE = ("uvx", "--from", f"git+{ENGINE_REPO}", "tauceti-review")
 TOKEN_ENV = "CLAUDE_CODE_OAUTH_TOKEN"
@@ -59,9 +61,14 @@ def say(msg):
     print(f"review: {msg}", flush=True)
 
 
-def command(pr, work, head="", rubrics="", engine=None):
+def allowed_repos(owner):
+    """The two repositories whose pull requests are reviewed: the project and the owner's own fork of it."""
+    return REPO, f"{owner}/TauCeti"
+
+
+def command(pr, work, head="", rubrics="", engine=None, repo=REPO):
     """The one engine command line. Raises ValueError unless it is a dry run of one PR."""
-    cmd = [*(engine or ENGINE), str(pr), "--repo", REPO, "--reviewer", "claude", "--auth", "subscription",
+    cmd = [*(engine or ENGINE), str(pr), "--repo", repo, "--reviewer", "claude", "--auth", "subscription",
            "--require-claude-config-file", "--mode", "manual", "--fresh", *DRY, "--workdir", str(work)]
     if head:
         cmd += ["--expect-head", head]
@@ -81,10 +88,10 @@ def checked(cmd):
     return cmd
 
 
-def pr_author(pr):
-    """Login of the PR's author, or "" (not readable). Tests replace this function."""
+def pr_author(pr, repo):
+    """Login of the author of PR `pr` of `repo`, or "" (not readable). Tests replace this function."""
     try:
-        r = subprocess.run(["gh", "api", f"repos/{REPO}/pulls/{pr}", "--jq", ".user.login"], capture_output=True,
+        r = subprocess.run(["gh", "api", f"repos/{repo}/pulls/{pr}", "--jq", ".user.login"], capture_output=True,
                            text=True, timeout=60)
     except (OSError, subprocess.TimeoutExpired):
         return ""
@@ -180,13 +187,14 @@ def leaks(out, token):
                   if f.is_file() and any(x in f.read_bytes() for x in forms))
 
 
-def run(pr, owner, out, work, deadline, head="", rubrics="", env=None, clock=time.time, sleep=time.sleep):
+def run(pr, owner, out, work, deadline, head="", rubrics="", env=None, clock=time.time, sleep=time.sleep,
+        repo=REPO):
     """The whole job. -> exit code. result.json is written in every case."""
     env = os.environ if env is None else env
     out, work = Path(out), Path(work)
     out.mkdir(parents=True, exist_ok=True)
-    res = {"v": 1, "pr": int(pr), "head": head, "rubrics": rubrics, "status": "", "exit": None, "seconds": 0,
-           "engine": "unknown", "overall": "", "states": {}, "violations": []}
+    res = {"v": 1, "repo": repo, "pr": int(pr), "head": head, "rubrics": rubrics, "status": "", "exit": None,
+           "seconds": 0, "engine": "unknown", "overall": "", "states": {}, "violations": []}
     token = (env.pop(TOKEN_ENV, "") or "").strip()      # the engine and everything it starts never see the variable
 
     def finish(code):
@@ -201,9 +209,12 @@ def run(pr, owner, out, work, deadline, head="", rubrics="", env=None, clock=tim
     if not token:
         res["status"] = f"refused: the secret {TOKEN_ENV} is not set for this step (repository secret missing or empty)"
         return finish(2)
-    author = pr_author(pr)
+    if repo not in allowed_repos(owner):
+        res["status"] = f"refused: --repo {repo[:80]!r}: only {' and '.join(allowed_repos(owner))} are reviewed here"
+        return finish(2)
+    author = pr_author(pr, repo)
     if not author or author.lower() != owner.lower():
-        res["status"] = (f"refused: PR {pr} of {REPO} is by {author or '(author not readable)'}, not by {owner}: "
+        res["status"] = (f"refused: PR {pr} of {repo} is by {author or '(author not readable)'}, not by {owner}: "
                          f"only our own pull requests are reviewed here")
         return finish(2)
     if clock() >= deadline:
@@ -213,12 +224,12 @@ def run(pr, owner, out, work, deadline, head="", rubrics="", env=None, clock=tim
     home = Path(env.get("HOME") or Path.home()) / ".tauceti-rev"
     log = priv / "engine.log"
     try:
-        cmd = command(pr, work, head, rubrics)
+        cmd = command(pr, work, head, rubrics, repo=repo)
         conf = write_credential(priv, token)
         run_env = {k: v for k, v in env.items() if k != TOKEN_ENV}
         run_env.update(CLAUDE_CONFIG_DIR=str(conf), TAUCETI_REVIEW_RESULT_FILE=str(priv / "engine-result.json"))
         res["engine"] = engine_sha()
-        say(f"engine starts: PR {pr}{' at ' + head[:12] if head else ''}, rubrics {rubrics or 'all'}, "
+        say(f"engine starts: PR {pr} of {repo}{' at ' + head[:12] if head else ''}, rubrics {rubrics or 'all'}, "
             f"{int((deadline - clock()) / 60)} min to the deadline; dry run ({' '.join(DRY)}, nothing is posted)")
         code, res["seconds"] = engine_run(cmd, run_env, log, deadline, clock, sleep)
     except (ValueError, OSError) as e:
@@ -278,6 +289,7 @@ def main(argv=None):
     ap.add_argument("--out", required=True)
     ap.add_argument("--work", required=True)
     ap.add_argument("--deadline", required=True, type=int)
+    ap.add_argument("--repo", default=REPO)
     ap.add_argument("--head", default="")
     ap.add_argument("--rubrics", default="")
     a = ap.parse_args(argv)
@@ -285,7 +297,7 @@ def main(argv=None):
             not re.fullmatch(r"([a-z][a-z-]*(,[a-z][a-z-]*)*)?", a.rubrics):
         say("REFUSED: malformed --pr, --head or --rubrics")
         return 2
-    return run(a.pr, a.owner, a.out, a.work, a.deadline, a.head, a.rubrics)
+    return run(a.pr, a.owner, a.out, a.work, a.deadline, a.head, a.rubrics, repo=a.repo)
 
 
 if __name__ == "__main__":

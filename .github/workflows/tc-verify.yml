@@ -7,6 +7,10 @@
 #   trigger   workflow_dispatch only, by the repository owner. Never add pull_request(_target), push, schedule
 #             or issue events.
 #   secrets   none. Do not add any: the job runs pull-request code (`lake build`).
+#   repo      where the pull request is: TauCetiProject/TauCeti (default) or <owner of this repository>/TauCeti, our own
+#             fork (a pull request inside it: the full check before anything goes to the project). Exactly these two
+#             values. Only the head comes from it: the clone, `origin/main`, the merge check and the verifier's base
+#             (importers, lazy build) are TauCetiProject/TauCeti in both cases. Its runs are named "fork PR N", never "#N".
 #   verdict   exit 0 only when the verifier's own status is "success" on the exact head given. A cache
 #             failure or a deadline is "incomplete", never a pass.
 #             A head that does not merge into main is "incomplete" too: `tc-verify: status incomplete | merge
@@ -16,13 +20,16 @@
 #             prints its `build:` line, a whole-library build, or more modules than fit the time left (9 CPU-s each,
 #             4 cores), stops the job with `tc-verify: status too-big | N importers`. That is never a pass either.
 name: tc-verify
-run-name: "tc-verify | #${{ inputs.pr }} @ ${{ inputs.head }}"
+run-name: "tc-verify | ${{ inputs.repo == 'TauCetiProject/TauCeti' && '#' || 'fork PR ' }}${{ inputs.pr }} @ ${{ inputs.head }}"
 on:
   workflow_dispatch:
     inputs:
       pr:
-        description: TauCetiProject/TauCeti pull request number
+        description: pull request number in `repo`
         required: true
+      repo:
+        description: TauCetiProject/TauCeti, or <owner of this repository>/TauCeti (a pull request inside our fork)
+        default: "TauCetiProject/TauCeti"
       head:
         description: the exact 40-character head commit to verify (refused if the PR head has moved)
         required: true
@@ -37,7 +44,7 @@ on:
 permissions:
   contents: read
 concurrency:
-  group: tc-verify-${{ inputs.pr }}
+  group: tc-verify-${{ inputs.repo }}-${{ inputs.pr }}
   cancel-in-progress: false
 jobs:
   verify:
@@ -51,15 +58,23 @@ jobs:
       LANE: ${{ inputs.lane }}
     steps:
       - name: Input check
+        env:
+          PR_REPO: ${{ inputs.repo }}
+          OWNER: ${{ github.repository_owner }}
         run: |
           refuse() { echo "::error::tc-verify: REFUSED: $1"; exit 1; }
+          case "$PR_REPO" in       # quoted patterns: the whole value, literally
+            "TauCetiProject/TauCeti") ;;
+            "$OWNER/TauCeti") echo "tc-verify: FORK pull request: the head is from $PR_REPO, main is TauCetiProject/TauCeti's" ;;
+            *) refuse "repo must be TauCetiProject/TauCeti or $OWNER/TauCeti" ;;
+          esac
           printf '%s' "$PR" | grep -Eq '^[0-9]{1,7}$' || refuse "malformed pull request number"
           printf '%s' "$HEAD" | grep -Eq '^[0-9a-f]{40}$' || refuse "head must be a full 40-character commit id"
           printf '%s' "$LANE" | grep -Eq '^(normal|long)$' || refuse "lane must be normal or long"
           printf '%s' "$DEADLINE_S" | grep -Eq '^[1-9][0-9]{2,4}$' || refuse "deadline_s must be a whole number of seconds"
           max=4200; if [ "$LANE" = long ]; then max=18600; fi
           if [ "$DEADLINE_S" -lt 300 ] || [ "$DEADLINE_S" -gt "$max" ]; then refuse "deadline_s must be 300-$max in lane $LANE"; fi
-          live=$(git ls-remote https://github.com/TauCetiProject/TauCeti "refs/pull/$PR/head" | cut -f1)
+          live=$(git ls-remote "https://github.com/$PR_REPO" "refs/pull/$PR/head" | cut -f1)
           [ "$live" = "$HEAD" ] || refuse "live head of #$PR is ${live:-unknown}, not the head given"
           echo "tc-verify: #$PR at $HEAD (live head matches); lane $LANE, verifier deadline $DEADLINE_S s"
       - name: Free disk
@@ -77,10 +92,13 @@ jobs:
           uv tool install git+https://github.com/TauCetiProject/TauCetiWorker
           echo "$HOME/.local/bin" >> "$GITHUB_PATH"
       - name: Clone the exact head (full history, public, no login)
+        env:
+          PR_REPO: ${{ inputs.repo }}
         run: |
           git clone -q --filter=blob:none https://github.com/TauCetiProject/TauCeti "$RUNNER_TEMP/TauCeti"
           cd "$RUNNER_TEMP/TauCeti"
-          git fetch -q origin "pull/$PR/head"
+          from=origin; [ "$PR_REPO" = TauCetiProject/TauCeti ] || from="https://github.com/$PR_REPO"
+          git fetch -q "$from" "pull/$PR/head"
           [ "$(git rev-parse FETCH_HEAD)" = "$HEAD" ] || { echo "::error::tc-verify: fetched head differs"; exit 1; }
           git checkout -q --detach "$HEAD"
           echo "BASE=$(git rev-parse origin/main)" >> "$GITHUB_ENV"
