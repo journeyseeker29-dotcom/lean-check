@@ -11,8 +11,9 @@ documentation, quality pass, proof quality, API design. Each one avoids a review
 2. Then re-read the text of every OTHER rubric against the code you just wrote. Reason: a fix that adds a lemma or a
    file is reviewed as new code.
 3. Push once per round, when everything is done. Reason: every push starts a new review.
-4. After the push, reply in the thread of each rubric that had a finding: what changed and where. If two findings
-   pull against each other, say how you resolved it. Reason: the re-review reads the replies.
+4. After the push (or at once, if there is nothing to push), reply in the thread of each rubric that had a finding:
+   what changed and where. If two findings pull against each other, say how you resolved it. Reason: the re-review
+   reads the replies.
 5. A fix that only changes the description is finished only when the thread reply is posted. Reason: an edited
    description starts no review.
 6. Contest a finding only with evidence: a counterexample, a source line, a failing build. Reason: an opinion does
@@ -76,10 +77,11 @@ Description and working tree
 ## C. New pull requests only
 1. One roadmap item per pull request. Reason: each extra item adds findings that hold up the others.
 2. At most about 120 changed Lean lines (hard limit 150), 6 public declarations, 1 new definition and 2 private
-   helpers. The round's prompt names a larger size; it also prefers small and green, and this is the small end. If the
-   target is larger, submit its first complete piece and say in the description what remains.
+   helpers; the prompt's operator guidance sets the same numbers. If the target is larger, submit its first complete
+   piece and say in the description what remains. Reason: small diffs get fewer findings and shorter reviews.
 3. Do not edit an existing file with more than 300 importers, direct or indirect. Count the direct ones with
    `grep -rlE "import (all )?<Module>" TauCeti | wc -l`; an importer that is itself widely imported means "too many".
+   Reason: each edit rebuilds all of them.
 4. Never build on an unmerged pull request. If a prerequisite is not on `main`, choose another step as the round's
    prompt describes; if there is none, stop and name the missing prerequisite. Reason: a stacked one waits for both.
 
