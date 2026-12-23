@@ -9,6 +9,10 @@
 #   secrets   none. Do not add any: the job runs pull-request code (`lake build`).
 #   verdict   exit 0 only when the verifier's own status is "success" on the exact head given. A cache
 #             failure or a deadline is "incomplete", never a pass.
+#   limits    `deadline_s` is the verifier's own deadline (the caller passes 1.5 x its size estimate); `lane` sets the
+#             job limit (normal 90 min, long 330 min; a hosted job ends at 6 h). Fail fast: the moment the verifier
+#             prints its `build:` line, a whole-library build, or more modules than fit the time left (9 CPU-s each,
+#             4 cores), stops the job with `tc-verify: status too-big | N importers`. That is never a pass either.
 name: tc-verify
 run-name: "tc-verify | #${{ inputs.pr }} @ ${{ inputs.head }}"
 on:
@@ -20,6 +24,14 @@ on:
       head:
         description: the exact 40-character head commit to verify (refused if the PR head has moved)
         required: true
+      deadline_s:
+        description: seconds the verifier may run (300-4200 in lane normal, 300-18600 in lane long)
+        default: "4200"
+      lane:
+        description: normal (job limit 90 min) or long (job limit 330 min)
+        type: choice
+        options: [normal, long]
+        default: normal
 permissions:
   contents: read
 concurrency:
@@ -29,19 +41,25 @@ jobs:
   verify:
     if: ${{ github.event_name == 'workflow_dispatch' && github.actor == github.repository_owner }}
     runs-on: ubuntu-24.04
-    timeout-minutes: 90
+    timeout-minutes: ${{ inputs.lane == 'long' && 330 || 90 }}
     env:
       PR: ${{ inputs.pr }}
       HEAD: ${{ inputs.head }}
+      DEADLINE_S: ${{ inputs.deadline_s }}
+      LANE: ${{ inputs.lane }}
     steps:
       - name: Input check
         run: |
           refuse() { echo "::error::tc-verify: REFUSED: $1"; exit 1; }
           printf '%s' "$PR" | grep -Eq '^[0-9]{1,7}$' || refuse "malformed pull request number"
           printf '%s' "$HEAD" | grep -Eq '^[0-9a-f]{40}$' || refuse "head must be a full 40-character commit id"
+          printf '%s' "$LANE" | grep -Eq '^(normal|long)$' || refuse "lane must be normal or long"
+          printf '%s' "$DEADLINE_S" | grep -Eq '^[1-9][0-9]{2,4}$' || refuse "deadline_s must be a whole number of seconds"
+          max=4200; if [ "$LANE" = long ]; then max=18600; fi
+          if [ "$DEADLINE_S" -lt 300 ] || [ "$DEADLINE_S" -gt "$max" ]; then refuse "deadline_s must be 300-$max in lane $LANE"; fi
           live=$(git ls-remote https://github.com/TauCetiProject/TauCeti "refs/pull/$PR/head" | cut -f1)
           [ "$live" = "$HEAD" ] || refuse "live head of #$PR is ${live:-unknown}, not the head given"
-          echo "tc-verify: #$PR at $HEAD (live head matches)"
+          echo "tc-verify: #$PR at $HEAD (live head matches); lane $LANE, verifier deadline $DEADLINE_S s"
       - name: Free disk
         run: |
           sudo rm -rf /usr/share/dotnet /usr/local/lib/android /opt/ghc /opt/hostedtoolcache/CodeQL /usr/local/share/boost || true
@@ -82,12 +100,59 @@ jobs:
           df -h / | tail -1
       - name: tauceti verify (all stages, lazy build)
         env:
-          TAUCETI_VERIFY_DEADLINE_S: "4200"
+          TAUCETI_VERIFY_DEADLINE_S: ${{ inputs.deadline_s }}
           TAUCETI_VERIFY_STATE: ${{ runner.temp }}/verify-state
         run: |
           cd "$RUNNER_TEMP/TauCeti"
+          err="$RUNNER_TEMP/verify.err"; : > "$err"
+          start=$(date +%s)
+          # Own session, so that a too-big stop ends the verifier together with every lake and lean child.
+          setsid tauceti verify --stage all --lazy-build --base "$BASE" --json > "$RUNNER_TEMP/verify.json" 2> "$err" &
+          vpid=$!
+          tail -n +1 -f --pid="$vpid" "$err" &
+          tpid=$!
+          # Fail fast: read the verifier's own `build:` line the moment it is printed (it comes before any compiling).
+          toobig=""; imp=""; detail=""
+          while kill -0 "$vpid" 2>/dev/null; do
+            line=$(grep -a -m1 -E '^build: (lazy|full) build \(' "$err" || true)
+            if [ -z "$line" ]; then sleep 1; continue; fi
+            imp=$(printf '%s\n' "$line" | sed -n -E 's/.*[^0-9]([0-9]+) importers.*/\1/p')
+            chg=$(printf '%s\n' "$line" | sed -n -E 's/.*[^0-9]([0-9]+) changed modules.*/\1/p')
+            left=$(( DEADLINE_S - ($(date +%s) - start) ))
+            case "$line" in
+              "build: full build ("*"argument limit"*)
+                toobig="whole-library build"; detail="${imp:-unknown number of} importers" ;;
+              "build: full build ("*)
+                toobig="whole-library build"; detail="whole-library build, importers not counted" ;;
+              *)
+                if [ -n "$imp" ] && [ -n "$chg" ]; then
+                  need=$(( (imp + chg) * 9 / 4 ))
+                  if [ "$need" -gt "$left" ]; then
+                    toobig="$((imp + chg)) modules need about $((need / 60)) min, $((left / 60)) min of the deadline are left"
+                    detail="$imp importers"
+                  else
+                    echo "tc-verify: size fits | $imp importers, about $((need / 60)) min of building, $((left / 60)) min left"
+                  fi
+                else
+                  echo "tc-verify: NOTE the build line carries no module counts; no early stop, the deadline stands"
+                fi ;;
+            esac
+            break
+          done
+          if [ -n "$toobig" ]; then
+            kill -TERM -- "-$vpid" 2>/dev/null || kill -TERM "$vpid" 2>/dev/null || true
+            sleep 5
+            kill -KILL -- "-$vpid" 2>/dev/null || kill -KILL "$vpid" 2>/dev/null || true
+            wait "$vpid" 2>/dev/null || true
+            sleep 2; kill "$tpid" 2>/dev/null || true
+            echo "tc-verify: status too-big | $detail"
+            echo "::error::tc-verify: too big for this run ($toobig). Stopped $(( $(date +%s) - start )) s into the verifier; no verdict, not a pass."
+            echo "tc-verify: #$PR $HEAD stopped as too-big"
+            exit 1
+          fi
           rc=0
-          tauceti verify --stage all --lazy-build --base "$BASE" --json > "$RUNNER_TEMP/verify.json" || rc=$?
+          wait "$vpid" || rc=$?
+          wait "$tpid" 2>/dev/null || true
           python3 - "$RUNNER_TEMP/verify.json" <<'EOF'
           import json, sys
           try:

@@ -17,7 +17,7 @@ on:
         required: true
       model:
         description: author model
-        default: claude-fable-5-2
+        default: claude-opus-5-6
       kind:
         description: roadmap (author new roadmap PRs in AREA) or fix (official fix, fix-ci and rebase rounds on our own PRs; AREA is only a label)
         type: choice
