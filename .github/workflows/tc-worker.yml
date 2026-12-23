@@ -6,6 +6,9 @@
 #             or issue events: the job holds a subscription token and a GitHub token.
 #   secrets   CLAUDE_CODE_OAUTH_TOKEN and TC_GH_TOKEN go to the doctor and worker steps only. No `set -x`, no env
 #             dump. The worker writes the agent's stream to its own log files; they are never printed or uploaded.
+#   instructions  worker/CLAUDE.md (public, our review lessons) reaches the agent through the worker's own switch
+#             TAUCETI_INHERIT_CLAUDE_CONFIG; worker/install.py shows what else that switch does. Input instructions=false
+#             leaves the worker exactly as installed.
 #   scope     always `--only roadmap`: the gh account also owns the Grok bot's PRs, which must never be tended.
 name: tc-worker
 run-name: "tc-worker | ${{ inputs.kind == 'fix' && 'fix ' || '' }}${{ inputs.area }}${{ inputs.dry_run && ' | dry-run' || '' }}"
@@ -26,6 +29,10 @@ on:
       effort:
         description: author effort (low, medium, high)
         default: high
+      instructions:
+        description: give the agent our standing instructions (worker/CLAUDE.md; for roadmap also worker/new-pr-prompt.txt)
+        type: boolean
+        default: true
       dry_run:
         description: only show what the round would do
         type: boolean
@@ -101,6 +108,14 @@ jobs:
         env:
           CLAUDE_CODE_OAUTH_TOKEN: ${{ secrets.CLAUDE_CODE_OAUTH_TOKEN }}
         run: tauceti doctor --host
+      - name: Worker instructions
+        if: ${{ inputs.instructions }}
+        env:
+          SRC: https://raw.githubusercontent.com/${{ github.repository }}/${{ github.sha }}/worker
+        run: |
+          mkdir -p "$RUNNER_TEMP/worker" && cd "$RUNNER_TEMP/worker"
+          for f in CLAUDE.md install.py new-pr-prompt.txt; do curl -sSfL --retry 3 "$SRC/$f" -o "$f"; done
+          "$(uv tool dir)/tauceti/bin/python" -I -X utf8 install.py CLAUDE.md
       - name: Worker round
         env:
           CLAUDE_CODE_OAUTH_TOKEN: ${{ secrets.CLAUDE_CODE_OAUTH_TOKEN }}
@@ -109,6 +124,8 @@ jobs:
           EFFORT: ${{ inputs.effort }}
           DRY: ${{ inputs.dry_run }}
           KIND: ${{ inputs.kind }}
+          INSTRUCTIONS: ${{ inputs.instructions }}
+          TAUCETI_INHERIT_CLAUDE_CONFIG: ${{ inputs.instructions && '1' || '0' }}
         run: |
           if [ "$KIND" = fix ]; then
             args=(--only fix,fix-ci,rebase --max-open-prs 200 --self-tested --agent claude --author-model "$MODEL" --author-effort "$EFFORT" --quota-cmd "echo claude")
@@ -117,6 +134,7 @@ jobs:
             if printf '%s' "$AREA" | grep -Eq '^fix[0-9]{1,7}$'; then args+=(--pr "${AREA#fix}"); fi
           else
             args=(--only roadmap --roadmap-only "$AREA" --max-open-prs 200 --self-tested --agent claude --author-model "$MODEL" --author-effort "$EFFORT" --quota-cmd "echo claude")
+            [ "$INSTRUCTIONS" = true ] && args+=(--extra-roadmap-prompt "$(cat "$RUNNER_TEMP/worker/new-pr-prompt.txt")")
           fi
           [ "$DRY" = true ] && args+=(--dry-run)
           # 320 min: setup takes ~10 of the job's 345, and the summary below must still print
@@ -126,6 +144,15 @@ jobs:
         run: |
           f=$(ls -t "$HOME"/.local/share/tauceti/logs/*/work-*.log 2>/dev/null | head -1)
           [ -n "$f" ] && tail -n 15 "$f" || echo "no worker log"
+      - name: Instructions check (one line)
+        if: ${{ always() && inputs.instructions }}
+        run: |
+          a=$(ls "$HOME"/.local/share/tauceti/state/*/home/.claude/CLAUDE.md 2>/dev/null | head -1)
+          if [ -n "$a" ] && cmp -s "$a" "$RUNNER_TEMP/worker/CLAUDE.md"; then
+            echo "tc-worker: worker instructions are in the agent's config directory"
+          else
+            echo "::warning::tc-worker: worker instructions are NOT in the agent's config directory"
+          fi
       - name: Private report (to private repo, nothing printed here)
         if: always()
         env:

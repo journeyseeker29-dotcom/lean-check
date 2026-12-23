@@ -1,0 +1,5 @@
+Size rules for the new pull request. They choose the small end of what this prompt allows; where the prompt names a larger line target, keep to these numbers.
+- One roadmap item only.
+- At most about 120 changed Lean lines (hard limit 150), 6 public declarations, 1 new definition, 2 private helpers. If the target is larger, submit its first complete piece that makes genuine progress on the milestone, and say in the description what remains.
+- Do not edit an existing file with more than 300 importers, direct or indirect; put new material in a new leaf file in the right topic directory.
+- Never build on an unmerged pull request. If a prerequisite is not on main, choose another step that this prompt allows; if there is none, stop without a pull request and name the missing prerequisite.
