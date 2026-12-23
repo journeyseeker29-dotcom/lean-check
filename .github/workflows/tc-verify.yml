@@ -27,7 +27,9 @@
 #   newer run a dispatch for the same pull request and mode cancels the one before it (a superseded head); a fast and
 #             a full run never cancel each other.
 #   caches    git objects of the clone (one entry per day, saved before any pull-request code runs). A missing or broken
-#             entry = the plain clone; the head is compared with the commit asked for in both cases.
+#             entry = the plain clone; the head is compared with the commit asked for in both cases. The clone has every
+#             commit but file contents only as needed; what the official lint reads without fetching (the old side of each
+#             edited file) is fetched and proven present in the clone step, else "incomplete".
 #   limits    `deadline_s` is the verifier's own deadline (the caller passes 1.5 x its size estimate); `lane` sets the
 #             job limit (normal 90 min, long 330 min; a hosted job ends at 6 h). Fail fast: the moment the verifier
 #             prints its `build:` line, a whole-library build, or more modules than fit the time left (`spm_ms` each), stops
@@ -170,6 +172,21 @@ jobs:
           elif [ "$mrc" != 0 ]; then
             echo "tc-verify: NOTE the merge check could not run (git merge-tree exit $mrc); the verifier decides"
           fi
+          # The official lint measures the diff with lazy fetching off (TauCetiTools ci_git.py), and this clone lacks the old
+          # side of a file main changed after the cached clone: `lint: exit 128`, no message (run 51402857907). Fetch, then prove.
+          if [ "$MODE" = full ]; then
+            sizes=(git diff --no-ext-diff --no-textconv --find-renames --numstat "$(git merge-base origin/main HEAD)" HEAD); got=""
+            for pause in 5 30 0; do
+              if "${sizes[@]}" > /dev/null && GIT_NO_LAZY_FETCH=1 "${sizes[@]}" > "$RUNNER_TEMP/sizes.txt"; then got=1; break; fi
+              sleep "$pause"
+            done
+            if [ -z "$got" ]; then
+              echo "tc-verify: status incomplete | the old side of the changed files could not be fetched"
+              echo "::error::tc-verify: incomplete, not a pass: git could not fetch the merge-base version of the changed files (its message is above)."
+              exit 1
+            fi
+            echo "tc-verify: both sides of the diff are here, $(wc -l < "$RUNNER_TEMP/sizes.txt") changed file(s)"
+          fi
       # Before any code of the pull request runs, so that such code cannot change what a later run restores.
       - name: Keep the git objects for later runs
         if: ${{ steps.gitcache.outputs.cache-hit != 'true' }}
@@ -263,6 +280,18 @@ jobs:
               LC_ALL=C grep -a -v -E $'^(\xe2\x9c\x94 |trace: )' "$log" | tail -n 40 | LC_ALL=C cut -c1-600 | sed 's/^/  | /'
             else
               echo "tc-verify: the verifier left no stage log"
+            fi
+            # The local checks keep their full output in a file of their own, named in the stage log: show its end as well.
+            if [ "$st" != too-big ]; then
+              tmp="${TMPDIR:-/tmp}"
+              { ls -t "$tmp"/tauceti-local-checks-*.log 2>/dev/null | sed -n 1p
+                [ -z "$log" ] || LC_ALL=C grep -a -o -E 'full output: [^ ]+' "$log" | cut -c14-; } | awk '!seen[$0]++' |
+              while IFS= read -r f; do
+                case "$f" in *..*) continue ;; "$tmp"/*|"$RUNNER_TEMP"/*) ;; *) continue ;; esac
+                if [ ! -f "$f" ] || [ -L "$f" ]; then echo "tc-verify: ${f##*/} cannot be read"; continue; fi
+                echo "tc-verify: the last 80 lines of ${f##*/}:"
+                tail -n 80 "$f" | LC_ALL=C cut -c1-300 | sed 's/^/  | /'
+              done
             fi
             [ "$rc" != 0 ] || rc=1
             exit "$rc"
