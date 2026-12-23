@@ -9,6 +9,8 @@
 #   secrets   none. Do not add any: the job runs pull-request code (`lake build`).
 #   verdict   exit 0 only when the verifier's own status is "success" on the exact head given. A cache
 #             failure or a deadline is "incomplete", never a pass.
+#             A head that does not merge into main is "incomplete" too: `tc-verify: status incomplete | merge
+#             conflict with main`, before any build.
 #   limits    `deadline_s` is the verifier's own deadline (the caller passes 1.5 x its size estimate); `lane` sets the
 #             job limit (normal 90 min, long 330 min; a hosted job ends at 6 h). Fail fast: the moment the verifier
 #             prints its `build:` line, a whole-library build, or more modules than fit the time left (9 CPU-s each,
@@ -83,6 +85,17 @@ jobs:
           git checkout -q --detach "$HEAD"
           echo "BASE=$(git rev-parse origin/main)" >> "$GITHUB_ENV"
           echo "tc-verify: base (origin/main) $(git rev-parse --short=10 origin/main), merge-base $(git merge-base origin/main HEAD | cut -c1-10)"
+          # A head that no longer merges into main cannot be verified against it: say so in plain words, at once.
+          mrc=0; git merge-tree --write-tree origin/main HEAD > "$RUNNER_TEMP/merge-tree.txt" 2>&1 || mrc=$?
+          if [ "$mrc" = 1 ]; then
+            echo "tc-verify: status incomplete | merge conflict with main: #$PR at ${HEAD:0:10} does not merge into origin/main $(git rev-parse --short=10 origin/main)"
+            echo "tc-verify: $(grep -a -c '^CONFLICT' "$RUNNER_TEMP/merge-tree.txt" || true) conflict(s); the first ones:"
+            grep -a '^CONFLICT' "$RUNNER_TEMP/merge-tree.txt" | cut -c1-200 | sed -n '1,10p' || true
+            echo "::error::tc-verify: incomplete, not a pass: merge conflict with main. Merge main into the branch (or rebase), then verify the new head."
+            exit 1
+          elif [ "$mrc" != 0 ]; then
+            echo "tc-verify: NOTE the merge check could not run (git merge-tree exit $mrc); the verifier decides"
+          fi
       # docs/verification.md, "Lazy build": the public cache service has to be named in Lake's configuration.
       - name: Lake cache service and Mathlib's oleans
         run: |
