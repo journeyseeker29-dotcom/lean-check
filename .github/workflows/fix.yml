@@ -130,6 +130,8 @@ jobs:
       - name: Mathlib cache
         run: lake exe cache get
       - uses: astral-sh/setup-uv@v6
+        with:
+          version: "0.14.0"          # fixed: no "latest" lookup, which can time out (run 51342293873)
       # Pinned to the versions the PC runs (claude 2.1.348, lean-lsp-mcp 0.33.0): bump them together with the PC.
       - name: Worker tools (Claude Code CLI, lean-lsp, fixrun.py)
         run: |

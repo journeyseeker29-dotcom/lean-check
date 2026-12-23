@@ -78,6 +78,8 @@ jobs:
           echo "JOB_START=$(date +%s)" >> "$GITHUB_ENV"
           echo "review: request accepted; job limit $JOB_MIN min, the engine is stopped 5 min before it"
       - uses: astral-sh/setup-uv@v6
+        with:
+          version: "0.14.0"          # fixed: no "latest" lookup, which can time out (run 51342293873)
       # Claude Code pinned to the version the PC and fix.yml run (2.1.348): bump them together.
       - name: Review tools (Claude Code CLI, reviewrun.py)
         run: |

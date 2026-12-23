@@ -89,6 +89,8 @@ jobs:
           bash "$RUNNER_TEMP/elan-init.sh" -y --default-toolchain none
           echo "$HOME/.elan/bin" >> "$GITHUB_PATH"
       - uses: astral-sh/setup-uv@v6
+        with:
+          version: "0.14.0"          # fixed: no "latest" lookup, which can time out (run 51342293873)
       # Claude Code pinned to the version the WSL worker runs (2.1.354); bump them together.
       - name: Claude Code CLI and the official Tau Ceti worker
         run: |

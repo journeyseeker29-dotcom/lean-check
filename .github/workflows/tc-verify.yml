@@ -18,12 +18,22 @@
 #             the rest of a step after a line over 64 KB (a lazy build's command line names every module).
 #             A head that does not merge into main is "incomplete" too: `tc-verify: status incomplete | merge
 #             conflict with main`, before any build.
+#   mode      full (default): everything above. fast: a quick compiler answer for a work in progress. It builds ONLY the
+#             modules the head changes against its merge base: no importers, no lint, no axiom / shim / module checks, no
+#             verifier. Its last line is `tc-verify: status fast-ok|fast-failed|incomplete | ...; not a full check; never
+#             licenses self-tested`, the compiler errors stand in one block above it, and its run is named
+#             "tc-verify fast | <PR> fast @ <head>", which no search for a full run of that head (`<PR> @ <head>`) finds.
+#             A fast run is never a stamp: whoever accepts a run as the full check must see "tc-verify | " in its name.
+#   newer run a dispatch for the same pull request and mode cancels the one before it (a superseded head); a fast and
+#             a full run never cancel each other.
+#   caches    git objects of the clone (one entry per day, saved before any pull-request code runs). A missing or broken
+#             entry = the plain clone; the head is compared with the commit asked for in both cases.
 #   limits    `deadline_s` is the verifier's own deadline (the caller passes 1.5 x its size estimate); `lane` sets the
 #             job limit (normal 90 min, long 330 min; a hosted job ends at 6 h). Fail fast: the moment the verifier
 #             prints its `build:` line, a whole-library build, or more modules than fit the time left (9 CPU-s each,
 #             4 cores), stops the job with `tc-verify: status too-big | N importers`. That is never a pass either.
 name: tc-verify
-run-name: "tc-verify | ${{ inputs.repo == 'TauCetiProject/TauCeti' && '#' || 'fork PR ' }}${{ inputs.pr }} @ ${{ inputs.head }}"
+run-name: "tc-verify${{ inputs.mode == 'fast' && ' fast' || '' }} | ${{ inputs.repo == 'TauCetiProject/TauCeti' && '#' || 'fork PR ' }}${{ inputs.pr }}${{ inputs.mode == 'fast' && ' fast' || '' }} @ ${{ inputs.head }}"
 on:
   workflow_dispatch:
     inputs:
@@ -44,11 +54,16 @@ on:
         type: choice
         options: [normal, long]
         default: normal
+      mode:
+        description: full (the official check) or fast (compile the changed modules only; never a full check)
+        type: choice
+        options: [full, fast]
+        default: full
 permissions:
   contents: read
 concurrency:
-  group: tc-verify-${{ inputs.repo }}-${{ inputs.pr }}
-  cancel-in-progress: false
+  group: tc-verify-${{ inputs.mode }}-${{ inputs.repo }}-${{ inputs.pr }}
+  cancel-in-progress: true
 jobs:
   verify:
     if: ${{ github.event_name == 'workflow_dispatch' && github.actor == github.repository_owner }}
@@ -59,6 +74,7 @@ jobs:
       HEAD: ${{ inputs.head }}
       DEADLINE_S: ${{ inputs.deadline_s }}
       LANE: ${{ inputs.lane }}
+      MODE: ${{ inputs.mode }}
     steps:
       - name: Input check
         env:
@@ -74,36 +90,66 @@ jobs:
           printf '%s' "$PR" | grep -Eq '^[0-9]{1,7}$' || refuse "malformed pull request number"
           printf '%s' "$HEAD" | grep -Eq '^[0-9a-f]{40}$' || refuse "head must be a full 40-character commit id"
           printf '%s' "$LANE" | grep -Eq '^(normal|long)$' || refuse "lane must be normal or long"
+          case "$MODE" in full|fast) ;; *) refuse "mode must be full or fast" ;; esac
           printf '%s' "$DEADLINE_S" | grep -Eq '^[1-9][0-9]{2,4}$' || refuse "deadline_s must be a whole number of seconds"
           max=4200; if [ "$LANE" = long ]; then max=18600; fi
           if [ "$DEADLINE_S" -lt 300 ] || [ "$DEADLINE_S" -gt "$max" ]; then refuse "deadline_s must be 300-$max in lane $LANE"; fi
           live=$(git ls-remote "https://github.com/$PR_REPO" "refs/pull/$PR/head" | cut -f1)
           [ "$live" = "$HEAD" ] || refuse "live head of #$PR is ${live:-unknown}, not the head given"
-          echo "tc-verify: #$PR at $HEAD (live head matches); lane $LANE, verifier deadline $DEADLINE_S s"
+          echo "tc-verify: #$PR at $HEAD (live head matches); mode $MODE, lane $LANE, deadline $DEADLINE_S s"
+      # The clean-up took 61-113 s of a run (12-23); a hosted runner has about 90 GB free without it, and Mathlib plus a
+      # normal-lane build use about 15 GB. The long lane, less than 40 GB or an unreadable number: cleaned as before.
       - name: Free disk
         run: |
+          avail=$(df --output=avail -BG / 2>/dev/null | tail -1 | tr -dc 0-9 || true)
+          if { [ "$LANE" = normal ] || [ "$MODE" = fast ]; } && [ "${avail:-0}" -ge 40 ]; then
+            echo "tc-verify: $avail GB free, clean-up skipped"; exit 0
+          fi
           sudo rm -rf /usr/share/dotnet /usr/local/lib/android /opt/ghc /opt/hostedtoolcache/CodeQL /usr/local/share/boost || true
           df -h / | tail -1
       - name: Install elan
         run: |
-          curl -sSfL https://raw.githubusercontent.com/leanprover/elan/master/elan-init.sh -o "$RUNNER_TEMP/elan-init.sh"
+          curl -sSfL https://raw.githubusercontent.com/leanprover/elan/master/elan-init.sh --retry 3 -o "$RUNNER_TEMP/elan-init.sh"
           bash "$RUNNER_TEMP/elan-init.sh" -y --default-toolchain none
           echo "$HOME/.elan/bin" >> "$GITHUB_PATH"
+      # A fixed version: without one the action asks GitHub for the latest release, and run 51342293873 died of that.
       - uses: astral-sh/setup-uv@v6
+        if: ${{ inputs.mode != 'fast' }}
+        with:
+          version: "0.14.0"
       - name: The official Tau Ceti worker (for `tauceti verify`)
+        if: ${{ inputs.mode != 'fast' }}
         run: |
           uv tool install git+https://github.com/TauCetiProject/TauCetiWorker
           echo "$HOME/.local/bin" >> "$GITHUB_PATH"
+      - name: Day
+        id: day
+        run: echo "day=$(date -u +%F)" >> "$GITHUB_OUTPUT"
+      - name: Git objects of an earlier clone
+        id: gitcache
+        continue-on-error: true
+        uses: actions/cache/restore@v4
+        with:
+          path: ${{ runner.temp }}/TauCeti/.git
+          key: tc-git-v1-${{ steps.day.outputs.day }}
+          restore-keys: tc-git-v1-
       - name: Clone the exact head (full history, public, no login)
         env:
           PR_REPO: ${{ inputs.repo }}
         run: |
-          git clone -q --filter=blob:none https://github.com/TauCetiProject/TauCeti "$RUNNER_TEMP/TauCeti"
-          cd "$RUNNER_TEMP/TauCeti"
+          T="$RUNNER_TEMP/TauCeti"; up=https://github.com/TauCetiProject/TauCeti; how="objects of an earlier clone"
+          if ! { [ -d "$T/.git" ] && [ "$(git -C "$T" remote get-url origin)" = "$up" ] &&
+                 git -C "$T" fetch -q origin +refs/heads/main:refs/remotes/origin/main; }; then
+            how="plain clone"; rm -rf "$T"
+            git clone -q --filter=blob:none "$up" "$T"
+          fi
+          cd "$T"
           from=origin; [ "$PR_REPO" = TauCetiProject/TauCeti ] || from="https://github.com/$PR_REPO"
           git fetch -q "$from" "pull/$PR/head"
           [ "$(git rev-parse FETCH_HEAD)" = "$HEAD" ] || { echo "::error::tc-verify: fetched head differs"; exit 1; }
-          git checkout -q --detach "$HEAD"
+          git checkout -q -f --detach "$HEAD"
+          [ -z "$(git status --porcelain | sed -n 1p)" ] || { echo "::error::tc-verify: the checkout differs from the head"; exit 1; }
+          echo "tc-verify: $how, $(du -sm .git | cut -f1) MB, $SECONDS s"
           echo "BASE=$(git rev-parse origin/main)" >> "$GITHUB_ENV"
           echo "tc-verify: base (origin/main) $(git rev-parse --short=10 origin/main), merge-base $(git merge-base origin/main HEAD | cut -c1-10)"
           # A head that no longer merges into main cannot be verified against it: say so in plain words, at once.
@@ -117,6 +163,14 @@ jobs:
           elif [ "$mrc" != 0 ]; then
             echo "tc-verify: NOTE the merge check could not run (git merge-tree exit $mrc); the verifier decides"
           fi
+      # Before any code of the pull request runs, so that such code cannot change what a later run restores.
+      - name: Keep the git objects for later runs
+        if: ${{ steps.gitcache.outputs.cache-hit != 'true' }}
+        continue-on-error: true
+        uses: actions/cache/save@v4
+        with:
+          path: ${{ runner.temp }}/TauCeti/.git
+          key: tc-git-v1-${{ steps.day.outputs.day }}
       # docs/verification.md, "Lazy build": the public cache service has to be named in Lake's configuration.
       - name: Lake cache service and Mathlib's oleans
         run: |
@@ -129,10 +183,63 @@ jobs:
           revisionEndpoint = "https://cache.taucetiproject.org/revisions"
           EOF
           cd "$RUNNER_TEMP/TauCeti"
+          lake --version; echo "tc-verify: toolchain installed after $SECONDS s"
           lake exe cache get > "$RUNNER_TEMP/mathlib-cache.log" 2>&1 || { tail -20 "$RUNNER_TEMP/mathlib-cache.log"; exit 1; }
           tail -2 "$RUNNER_TEMP/mathlib-cache.log"
           df -h / | tail -1
+      - name: Fast build (the changed modules only, not a full check)
+        if: ${{ inputs.mode == 'fast' }}
+        run: |
+          st=incomplete; why="the step ended early without a verdict"; log="$RUNNER_TEMP/fast.log"; : > "$log"
+          finish() {               # every way out of this step
+            rc=$?; trap - EXIT; trap '' TERM INT; set +e
+            if [ "$st" != fast-ok ] && [ -s "$log" ]; then
+              echo "tc-verify: compiler errors begin"
+              # an error line with its continuation lines, up to the next message of any kind
+              LC_ALL=C awk '/^error: TauCeti\//{p=1; n++; print; next} /^(error|warning|info|trace): |^[^ -~]+ \[|^Some required /{p=0} p
+                            END{exit !n}' "$log" > "$log.err" ||
+                LC_ALL=C grep -a -v -E $'^(\xe2\x9c\x94 |trace: )' "$log" | tail -n 40 > "$log.err"
+              LC_ALL=C cut -c1-600 "$log.err" | sed 's/^::/ ::/'
+              echo "tc-verify: compiler errors end"
+            fi
+            echo "tc-verify: status $st | $why; not a full check; never licenses self-tested"
+            [ "$st" != fast-ok ] || exit 0
+            [ "$rc" != 0 ] || rc=1
+            exit "$rc"
+          }
+          trap finish EXIT
+          trap 'st=incomplete; why="stopped by a signal (run cancelled, or the job limit)"; exit 143' TERM INT
+          cd "$RUNNER_TEMP/TauCeti"
+          git -c core.quotePath=false diff --no-renames --name-status "$(git merge-base origin/main HEAD)" HEAD > "$RUNNER_TEMP/changed.txt"
+          if cut -f2 "$RUNNER_TEMP/changed.txt" | grep -qxE 'lake-manifest\.json|lean-toolchain|lakefile\.(toml|lean)'; then
+            why="the change touches a pin or the lakefile: only the full check can judge it"; exit 1
+          fi
+          gone=$(grep -cE $'^D\t.*\\.lean$' "$RUNNER_TEMP/changed.txt" || true)
+          grep -vE $'^D\t' "$RUNNER_TEMP/changed.txt" | cut -f2 | grep -E '\.lean$' > "$RUNNER_TEMP/lean.txt" || true
+          if grep -vqE "^TauCeti(/[A-Za-z_][A-Za-z0-9_']*)+\.lean\$" "$RUNNER_TEMP/lean.txt"; then
+            why="a changed Lean file is no module of TauCeti/: only the full check can judge it"; exit 1
+          fi
+          mapfile -t mods < <(sed -e 's/\.lean$//' -e 's,/,.,g' -e 's/^/+/' "$RUNNER_TEMP/lean.txt")
+          if [ "${#mods[@]}" = 0 ]; then why="no changed module to build"; exit 1; fi
+          printf 'tc-verify: fast build of %s\n' "${mods[@]:0:50}"
+          ok=""
+          for pause in 5 60 0; do
+            if lake cache get --service tauceti-public --repo TauCetiProject/TauCeti --mappings-only --max-revs=100 > "$log.map" 2>&1; then ok=1; break; fi
+            sleep "$pause"
+          done
+          if [ -z "$ok" ]; then tail -n 5 "$log.map" | cut -c1-600; why="the published cache map could not be fetched"; exit 1; fi
+          brc=0; SECONDS=0
+          timeout -k 20 "$DEADLINE_S" lake build --iofail "${mods[@]}" > "$log" 2>&1 || brc=$?
+          echo "tc-verify: lake build exit $brc after $SECONDS s; fetched $(grep -a -c '\] Fetched ' "$log" || true), built $(grep -a -c '\] Built ' "$log" || true)"
+          what="${#mods[@]} changed module(s), importers not built"
+          if [ "$gone" != 0 ]; then what="$what, $gone deleted file(s) not judged"; fi
+          if [ "$brc" = 0 ]; then st=fast-ok; why="$what"
+          elif [ "$brc" = 124 ] || [ "$brc" = 137 ]; then why="the deadline of $DEADLINE_S s ended the build"; exit 1
+          elif grep -a -qE '^(error: TauCeti/|- TauCeti\.)' "$log"; then st=fast-failed; why="$(grep -a -c '^error: TauCeti/' "$log" || true) error(s) in $what"; exit 1
+          else why="lake build ended with exit $brc without an error in a TauCeti module"; exit 1
+          fi
       - name: tauceti verify (all stages, lazy build)
+        if: ${{ inputs.mode != 'fast' }}
         env:
           TAUCETI_VERIFY_DEADLINE_S: ${{ inputs.deadline_s }}
           TAUCETI_VERIFY_STATE: ${{ runner.temp }}/verify-state

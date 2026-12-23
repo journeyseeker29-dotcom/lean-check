@@ -148,6 +148,8 @@ jobs:
       # uv is only for scripts/lake-cache-get.sh and lint-env.sh, both whole-package.
       - uses: astral-sh/setup-uv@v6
         if: ${{ steps.disk.outputs.whole != 'false' }}
+        with:
+          version: "0.14.0"          # fixed: no "latest" lookup, which can time out (run 51342293873)
       # Keep the package's own compiled outputs (.lake/build) between runs: later runs only recompile
       # what changed. Unique key per run; restore the newest one saved for the same lake-manifest.json
       # and lean-toolchain. No fallback to other manifests or toolchains: such outputs are not valid
