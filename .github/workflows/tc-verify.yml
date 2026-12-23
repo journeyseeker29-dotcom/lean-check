@@ -1,0 +1,106 @@
+# The OFFICIAL Tau Ceti verification (`tauceti verify --stage all --lazy-build`, from the unchanged
+# github.com/TauCetiProject/TauCetiWorker) on one exact pull-request head, on a GitHub runner.
+# Read-only: it clones the public repository, checks the head and prints the verdict. It pushes nothing,
+# comments nowhere and holds NO secret.
+#
+# THIS REPOSITORY IS PUBLIC: logs can be read by anyone.
+#   trigger   workflow_dispatch only, by the repository owner. Never add pull_request(_target), push, schedule
+#             or issue events.
+#   secrets   none. Do not add any: the job runs pull-request code (`lake build`).
+#   verdict   exit 0 only when the verifier's own status is "success" on the exact head given. A cache
+#             failure or a deadline is "incomplete", never a pass.
+name: tc-verify
+run-name: "tc-verify | #${{ inputs.pr }} @ ${{ inputs.head }}"
+on:
+  workflow_dispatch:
+    inputs:
+      pr:
+        description: TauCetiProject/TauCeti pull request number
+        required: true
+      head:
+        description: the exact 40-character head commit to verify (refused if the PR head has moved)
+        required: true
+permissions:
+  contents: read
+concurrency:
+  group: tc-verify-${{ inputs.pr }}
+  cancel-in-progress: false
+jobs:
+  verify:
+    if: ${{ github.event_name == 'workflow_dispatch' && github.actor == github.repository_owner }}
+    runs-on: ubuntu-24.04
+    timeout-minutes: 90
+    env:
+      PR: ${{ inputs.pr }}
+      HEAD: ${{ inputs.head }}
+    steps:
+      - name: Input check
+        run: |
+          refuse() { echo "::error::tc-verify: REFUSED: $1"; exit 1; }
+          printf '%s' "$PR" | grep -Eq '^[0-9]{1,7}$' || refuse "malformed pull request number"
+          printf '%s' "$HEAD" | grep -Eq '^[0-9a-f]{40}$' || refuse "head must be a full 40-character commit id"
+          live=$(git ls-remote https://github.com/TauCetiProject/TauCeti "refs/pull/$PR/head" | cut -f1)
+          [ "$live" = "$HEAD" ] || refuse "live head of #$PR is ${live:-unknown}, not the head given"
+          echo "tc-verify: #$PR at $HEAD (live head matches)"
+      - name: Free disk
+        run: |
+          sudo rm -rf /usr/share/dotnet /usr/local/lib/android /opt/ghc /opt/hostedtoolcache/CodeQL /usr/local/share/boost || true
+          df -h / | tail -1
+      - name: Install elan
+        run: |
+          curl -sSfL https://raw.githubusercontent.com/leanprover/elan/master/elan-init.sh -o "$RUNNER_TEMP/elan-init.sh"
+          bash "$RUNNER_TEMP/elan-init.sh" -y --default-toolchain none
+          echo "$HOME/.elan/bin" >> "$GITHUB_PATH"
+      - uses: astral-sh/setup-uv@v6
+      - name: The official Tau Ceti worker (for `tauceti verify`)
+        run: |
+          uv tool install git+https://github.com/TauCetiProject/TauCetiWorker
+          echo "$HOME/.local/bin" >> "$GITHUB_PATH"
+      - name: Clone the exact head (full history, public, no login)
+        run: |
+          git clone -q --filter=blob:none https://github.com/TauCetiProject/TauCeti "$RUNNER_TEMP/TauCeti"
+          cd "$RUNNER_TEMP/TauCeti"
+          git fetch -q origin "pull/$PR/head"
+          [ "$(git rev-parse FETCH_HEAD)" = "$HEAD" ] || { echo "::error::tc-verify: fetched head differs"; exit 1; }
+          git checkout -q --detach "$HEAD"
+          echo "BASE=$(git rev-parse origin/main)" >> "$GITHUB_ENV"
+          echo "tc-verify: base (origin/main) $(git rev-parse --short=10 origin/main), merge-base $(git merge-base origin/main HEAD | cut -c1-10)"
+      # docs/verification.md, "Lazy build": the public cache service has to be named in Lake's configuration.
+      - name: Lake cache service and Mathlib's oleans
+        run: |
+          mkdir -p "$HOME/.lake"
+          cat > "$HOME/.lake/config.toml" <<'EOF'
+          [[cache.service]]
+          name = "tauceti-public"
+          kind = "s3"
+          artifactEndpoint = "https://cache.taucetiproject.org/artifacts"
+          revisionEndpoint = "https://cache.taucetiproject.org/revisions"
+          EOF
+          cd "$RUNNER_TEMP/TauCeti"
+          lake exe cache get > "$RUNNER_TEMP/mathlib-cache.log" 2>&1 || { tail -20 "$RUNNER_TEMP/mathlib-cache.log"; exit 1; }
+          tail -2 "$RUNNER_TEMP/mathlib-cache.log"
+          df -h / | tail -1
+      - name: tauceti verify (all stages, lazy build)
+        env:
+          TAUCETI_VERIFY_DEADLINE_S: "4200"
+          TAUCETI_VERIFY_STATE: ${{ runner.temp }}/verify-state
+        run: |
+          cd "$RUNNER_TEMP/TauCeti"
+          rc=0
+          tauceti verify --stage all --lazy-build --base "$BASE" --json > "$RUNNER_TEMP/verify.json" || rc=$?
+          python3 - "$RUNNER_TEMP/verify.json" <<'EOF'
+          import json, sys
+          try:
+              d = json.load(open(sys.argv[1]))
+          except Exception as e:
+              print("tc-verify: no readable result:", e); sys.exit(0)
+          print("tc-verify: status", d.get("status"), "| error", d.get("error"))
+          sc = d.get("scope") or {}
+          print("tc-verify: scope", sc.get("mode"), "|", sc.get("reason"), "| modules", len(sc.get("modules") or []))
+          for name, ph in (d.get("phases") or {}).items():
+              if isinstance(ph, dict):
+                  keep = {k: ph[k] for k in ("status", "state", "reason", "exit", "seconds") if k in ph}
+                  print("tc-verify: phase", name, keep)
+          EOF
+          echo "tc-verify: #$PR $HEAD verifier exit $rc"
+          exit $rc
