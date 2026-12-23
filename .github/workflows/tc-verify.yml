@@ -30,8 +30,9 @@
 #             entry = the plain clone; the head is compared with the commit asked for in both cases.
 #   limits    `deadline_s` is the verifier's own deadline (the caller passes 1.5 x its size estimate); `lane` sets the
 #             job limit (normal 90 min, long 330 min; a hosted job ends at 6 h). Fail fast: the moment the verifier
-#             prints its `build:` line, a whole-library build, or more modules than fit the time left (9 CPU-s each,
-#             4 cores), stops the job with `tc-verify: status too-big | N importers`. That is never a pass either.
+#             prints its `build:` line, a whole-library build, or more modules than fit the time left (`spm_ms` each), stops
+#             the job with `tc-verify: status too-big | N importers`. That is never a pass either.
+#   spm_ms    milliseconds per module in that size rule only, 500-2250 (default 2250 = 9 CPU-s on 4 cores); no other rule reads it.
 name: tc-verify
 run-name: "tc-verify${{ inputs.mode == 'fast' && ' fast' || '' }} | ${{ inputs.repo == 'TauCetiProject/TauCeti' && '#' || 'fork PR ' }}${{ inputs.pr }}${{ inputs.mode == 'fast' && ' fast' || '' }} @ ${{ inputs.head }}"
 on:
@@ -59,6 +60,9 @@ on:
         type: choice
         options: [full, fast]
         default: full
+      spm_ms:
+        description: milliseconds per module (importers + changed) in the size rule, 500-2250
+        default: "2250"
 permissions:
   contents: read
 concurrency:
@@ -75,6 +79,7 @@ jobs:
       DEADLINE_S: ${{ inputs.deadline_s }}
       LANE: ${{ inputs.lane }}
       MODE: ${{ inputs.mode }}
+      SPM_MS: ${{ inputs.spm_ms }}
     steps:
       - name: Input check
         env:
@@ -91,6 +96,8 @@ jobs:
           printf '%s' "$HEAD" | grep -Eq '^[0-9a-f]{40}$' || refuse "head must be a full 40-character commit id"
           printf '%s' "$LANE" | grep -Eq '^(normal|long)$' || refuse "lane must be normal or long"
           case "$MODE" in full|fast) ;; *) refuse "mode must be full or fast" ;; esac
+          case "$SPM_MS" in [1-9][0-9][0-9]|[1-9][0-9][0-9][0-9]) ;; *) refuse "spm_ms must be a whole number, 500-2250" ;; esac
+          if [ "$SPM_MS" -lt 500 ] || [ "$SPM_MS" -gt 2250 ]; then refuse "spm_ms must be 500-2250, not $SPM_MS"; fi
           printf '%s' "$DEADLINE_S" | grep -Eq '^[1-9][0-9]{2,4}$' || refuse "deadline_s must be a whole number of seconds"
           max=4200; if [ "$LANE" = long ]; then max=18600; fi
           if [ "$DEADLINE_S" -lt 300 ] || [ "$DEADLINE_S" -gt "$max" ]; then refuse "deadline_s must be 300-$max in lane $LANE"; fi
@@ -286,12 +293,12 @@ jobs:
                 toobig="whole-library build"; detail="whole-library build, importers not counted" ;;
               *)
                 if [ -n "$imp" ] && [ -n "$chg" ]; then
-                  need=$(( (imp + chg) * 9 / 4 ))
+                  need=$(( (imp + chg) * SPM_MS / 1000 ))
                   if [ "$need" -gt "$left" ]; then
-                    toobig="$((imp + chg)) modules need about $((need / 60)) min, $((left / 60)) min of the deadline are left"
+                    toobig="$((imp + chg)) modules need about $((need / 60)) min at spm_ms $SPM_MS, $((left / 60)) min of the deadline are left"
                     detail="$imp importers"
                   else
-                    echo "tc-verify: size fits | $imp importers, about $((need / 60)) min of building, $((left / 60)) min left"
+                    echo "tc-verify: size fits | $imp importers, about $((need / 60)) min of building at spm_ms $SPM_MS, $((left / 60)) min left"
                   fi
                 else
                   echo "tc-verify: NOTE the build line carries no module counts; no early stop, the deadline stands"
