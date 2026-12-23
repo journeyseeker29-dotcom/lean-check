@@ -12,7 +12,10 @@
 #             values. Only the head comes from it: the clone, `origin/main`, the merge check and the verifier's base
 #             (importers, lazy build) are TauCetiProject/TauCeti in both cases. Its runs are named "fork PR N", never "#N".
 #   verdict   exit 0 only when the verifier's own status is "success" on the exact head given. A cache
-#             failure or a deadline is "incomplete", never a pass.
+#             failure or a deadline is "incomplete", never a pass. However the verify step ends, it prints exactly one
+#             `tc-verify: status <pass|fail|incomplete|too-big> | <reason>`, and on a non-pass the end of the
+#             verifier's last stage log. Printed lines are cut at 2000 characters: `gh run view --log` silently drops
+#             the rest of a step after a line over 64 KB (a lazy build's command line names every module).
 #             A head that does not merge into main is "incomplete" too: `tc-verify: status incomplete | merge
 #             conflict with main`, before any build.
 #   limits    `deadline_s` is the verifier's own deadline (the caller passes 1.5 x its size estimate); `lane` sets the
@@ -134,13 +137,32 @@ jobs:
           TAUCETI_VERIFY_DEADLINE_S: ${{ inputs.deadline_s }}
           TAUCETI_VERIFY_STATE: ${{ runner.temp }}/verify-state
         run: |
+          st=""; why=""
+          finish() {               # every way out of this step
+            rc=$?; trap - EXIT; trap '' TERM INT; set +e
+            [ -n "$st" ] || { st=incomplete; why="the step ended early (exit $rc) without a verdict"; }
+            echo "tc-verify: status $st | $why"
+            [ "$st" != pass ] || exit 0
+            log=$(ls -t "$RUNNER_TEMP"/verify-state/verification/*/*.log 2>/dev/null | sed -n 1p)
+            if [ -n "$log" ]; then
+              echo "tc-verify: the end of the last stage log, ${log##*/} (without its progress and trace lines):"
+              LC_ALL=C grep -a -v -E $'^(\xe2\x9c\x94 |trace: )' "$log" | tail -n 40 | LC_ALL=C cut -c1-600 | sed 's/^/  | /'
+            else
+              echo "tc-verify: the verifier left no stage log"
+            fi
+            [ "$rc" != 0 ] || rc=1
+            exit "$rc"
+          }
+          trap finish EXIT
+          trap 'st=incomplete; why="stopped by a signal (run cancelled, or the job limit)"; exit 143' TERM INT
           cd "$RUNNER_TEMP/TauCeti"
           err="$RUNNER_TEMP/verify.err"; : > "$err"
+          verdict="$RUNNER_TEMP/verdict.txt"; rm -f "$verdict"
           start=$(date +%s)
           # Own session, so that a too-big stop ends the verifier together with every lake and lean child.
           setsid tauceti verify --stage all --lazy-build --base "$BASE" --json > "$RUNNER_TEMP/verify.json" 2> "$err" &
           vpid=$!
-          tail -n +1 -f --pid="$vpid" "$err" &
+          tail -n +1 -f --pid="$vpid" "$err" | LC_ALL=C sed -u -E 's/^(.{2000}).+$/\1 ... (line cut)/' &
           tpid=$!
           # Fail fast: read the verifier's own `build:` line the moment it is printed (it comes before any compiling).
           toobig=""; imp=""; detail=""
@@ -176,7 +198,7 @@ jobs:
             kill -KILL -- "-$vpid" 2>/dev/null || kill -KILL "$vpid" 2>/dev/null || true
             wait "$vpid" 2>/dev/null || true
             sleep 2; kill "$tpid" 2>/dev/null || true
-            echo "tc-verify: status too-big | $detail"
+            st=too-big; why="$detail"
             echo "::error::tc-verify: too big for this run ($toobig). Stopped $(( $(date +%s) - start )) s into the verifier; no verdict, not a pass."
             echo "tc-verify: #$PR $HEAD stopped as too-big"
             exit 1
@@ -184,19 +206,32 @@ jobs:
           rc=0
           wait "$vpid" || rc=$?
           wait "$tpid" 2>/dev/null || true
-          python3 - "$RUNNER_TEMP/verify.json" <<'EOF'
+          python3 - "$RUNNER_TEMP/verify.json" "$verdict" "$rc" <<'EOF' || true
           import json, sys
           try:
               d = json.load(open(sys.argv[1]))
+              status = d.get("status")
           except Exception as e:
-              print("tc-verify: no readable result:", e); sys.exit(0)
-          print("tc-verify: status", d.get("status"), "| error", d.get("error"))
+              d, status = {}, None
+              print("tc-verify: no readable result:", e)
           sc = d.get("scope") or {}
           print("tc-verify: scope", sc.get("mode"), "|", sc.get("reason"), "| modules", len(sc.get("modules") or []))
           for name, ph in (d.get("phases") or {}).items():
               if isinstance(ph, dict):
                   keep = {k: ph[k] for k in ("status", "state", "reason", "exit", "seconds") if k in ph}
                   print("tc-verify: phase", name, keep)
+          last = (d.get("commands") or [{}])[-1].get("phase")
+          error = " ".join(str(d.get("error") or "no reason given").split())[:300]
+          if status == "success" and sys.argv[3] == "0":
+              st, why = "pass", "every stage succeeded"
+          elif status == "failed":
+              st, why = "fail", f"{last}: {error}"
+          elif status == "incomplete":
+              st, why = "incomplete", error
+          else:
+              st, why = "incomplete", f"verifier exit {sys.argv[3]}, its result says {status}"
+          open(sys.argv[2], "w", newline="\n").write(f"{st}\n{why}\n")
           EOF
           echo "tc-verify: #$PR $HEAD verifier exit $rc"
-          exit $rc
+          if [ -s "$verdict" ]; then { read -r st; read -r why; } < "$verdict"; fi
+          exit "$rc"
