@@ -51,6 +51,12 @@ def signatures(text):
         i += 1
 
 
+def added(files, old):
+    """[(file, name, signature)] of the declarations that the texts `old` do not have"""
+    known = {f: {n for _, n, _ in signatures(old.get(f, ""))} for f in files}
+    return [(f, n, s) for f, text in files.items() for _, n, s in signatures(text) if n not in known[f]]
+
+
 def files(clone, commit, mathlib, k, n):
     """every n-th Lean file of main and of Mathlib, from the k-th on: (path, text)"""
     names = subprocess.run(["git", "-C", clone, "ls-tree", "-r", commit, "--", "TauCeti"], capture_output=True, check=True).stdout.decode()
@@ -111,10 +117,7 @@ class Library:
 
     def questions(self, files, old, answered, theirs=()):
         """for every new declaration: a statement close to it. NEAR = worth knowing, ASK = use it, or say why it does not give ours"""
-        out, asked = [], []
-        for f, text in files.items():
-            known = {n for _, n, _ in signatures(old.get(f, ""))}
-            asked += [(f, n, s) for _, n, s in signatures(text) if n not in known]
+        out, asked = [], added(files, old)
         for (_, name, _), rows in zip(asked, self.near(asked, theirs, k=2, least=0.6)):
             for v, r in rows:
                 if ("near", r[1]) in answered: continue

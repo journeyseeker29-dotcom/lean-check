@@ -7,8 +7,8 @@
 #             learned checks (piece/checks/) or searches the libraries runs in a box without login, home and network (piece/box.py); the step
 #             before tries to get out of that box, and Klaus does not start when it can. No checkout and no file holds a login.
 #   log       here: exit codes, minutes, links to runs. Everything else goes to the branch of the piece in the private repository.
-#   again     after 5 h 30 the run starts the next one itself, with the login of the owner, at most three times; the number is kept with the piece,
-#             the input is only shown. When the machine dies, job `again` does the same.
+#   again     when the time is over (5 h 30), or the machine died before Klaus came to an end, job `again` starts the next run, with the login of
+#             the owner and at most three times; the number is kept with the piece, the input is only shown.
 #   exit      0 done | 1 a person must look | 2 no verdict | the next run is started: green.
 name: klaus
 run-name: "klaus | ${{ inputs.piece }} | ${{ inputs.id }}"
@@ -103,6 +103,7 @@ jobs:
           GH_TOKEN: ${{ secrets.TC_GH_TOKEN }}
           KLAUS_STORE: ${{ secrets.KLAUS_STORE }}
           READ_TOKEN: ${{ github.token }}
+          ID: ${{ inputs.id }}
         run: python3 -I -X utf8 "$SRC/piece/conduct.py" run
       - name: Keep the statements for the next run
         if: always()
@@ -111,12 +112,13 @@ jobs:
         with:
           path: ${{ runner.temp }}/tmp/piece-open-prs.json
           key: open-prs-v1-${{ github.run_id }}
-  # Only when the machine died, or the way to Klaus broke off: no exit code, and nobody refused or cancelled.
+  # The time was over (code 5); or no code: the machine died or the way to Klaus broke off, and nobody refused or cancelled. It may wait here for
+  # the end of GitHub's limit.
   again:
     needs: klaus
-    if: ${{ always() && needs.klaus.result == 'failure' && needs.klaus.outputs.code == '' && needs.klaus.outputs.refused == '' && github.actor == github.repository_owner && github.triggering_actor == github.repository_owner }}
+    if: ${{ always() && (needs.klaus.outputs.code == '5' || needs.klaus.result == 'failure' && needs.klaus.outputs.code == '' && needs.klaus.outputs.refused == '') && github.actor == github.repository_owner && github.triggering_actor == github.repository_owner }}
     runs-on: ubuntu-24.04
-    timeout-minutes: 30
+    timeout-minutes: 90
     steps:
       - name: Start the next run
         env:

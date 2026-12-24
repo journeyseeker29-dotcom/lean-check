@@ -9,8 +9,9 @@ sh = lambda *a, **k: subprocess.run([str(x) for x in a], capture_output=True, te
 # the private repository and the program beside it
 P = T / "seed"; (P / "piece/tk").mkdir(parents=True); (P / "piece/checks").mkdir()
 (P / "piece/checks/old_copy.py").write_text("raise SystemExit('the private copy of a check was used')")
-(P / "piece/klaus.json").write_text(json.dumps({"on": False, "stub": True}))
-(P / "comms.py").write_text(f"import sys, pathlib\npathlib.Path({str(T / 'board')!r}).open('a').write(repr(sys.argv[1:]) + '\\n')\n")
+SAY = ["python3", "-I", "{private}/say.py", "{subject}", "{text}"]
+(P / "piece/klaus.json").write_text(json.dumps({"on": False, "stub": True, "person": SAY}))
+(P / "say.py").write_text(f"import sys, pathlib\npathlib.Path({str(T / 'board')!r}).open('a').write(repr(sys.argv[1:]) + '\\n')\n")
 (P / "piece/klaus.py").write_text(textwrap.dedent(f"""
     import json, os, pathlib, subprocess, sys, time
     T = pathlib.Path({str(T)!r}); plan = json.loads((T / "plan").read_text()); what = plan.pop(0); (T / "plan").write_text(json.dumps(plan))
@@ -25,6 +26,12 @@ P = T / "seed"; (P / "piece/tk").mkdir(parents=True); (P / "piece/checks").mkdir
               ["run", "view", "404", "-R", os.environ["GITHUB_REPOSITORY"]], ["pr", "create", "--title", "a b"], ["api", "repos/some-owner/other/pulls/1"], ["workflow", "run", "piece.yml", "-R", os.environ["GITHUB_REPOSITORY"]]):
         subprocess.run(["gh", *a], check=True, capture_output=True)
     if what == "sleep": time.sleep(300)
+    if what == "switch":                                                                                                              # turned on while it runs
+        (T / "turn").touch()
+        for i in range(60):
+            if json.loads(pathlib.Path(os.environ["PIECE_CONF"]).read_text())["on"] is True: print("the switch is seen"); what = 0; break
+            time.sleep(0.5)
+        else: what = 1
     if what == "crash": raise KeyError("{SECRET}")
     code, words = what if isinstance(what, list) else [what, ""]
     (d / "note.txt").write_text((d / "note.txt").read_text() + "x" if (d / "note.txt").exists() else "x"); print(words or "the end"); sys.exit(code)
@@ -40,7 +47,7 @@ P = T / "seed"; (P / "piece/tk").mkdir(parents=True); (P / "piece/checks").mkdir
     """))
 (P / "piece/klaus_start.py").write_text(textwrap.dedent(f"""
     import json, pathlib, sys
-    T = pathlib.Path({str(T)!r}); f = T / "restarts"; n = int(f.read_text() or 0) if f.exists() else 0
+    T = pathlib.Path({str(T)!r}); f = T / "restarts"; n = int(f.read_text() or 0) if f.exists() else 0; print("{SECRET}")
     with (T / "starts").open("a") as g: g.write(json.dumps(sys.argv[1:]) + "\\n")
     if n >= 3: sys.exit(1)
     f.write_text(str(n + 1))
@@ -49,28 +56,38 @@ sh("git", "init", "-q", "-b", "main", P); sh("git", "-C", P, "add", "-A"); sh("g
 (T / "gitconfig").write_text(f'[url "file://{T}/store.git"]\n\tinsteadOf = https://github.com/some-owner/private\n[url "file:///nowhere/"]\n\tinsteadOf = https://github.com/some-owner/nothing\n')
 (T / "bin").mkdir(); (T / "bin/gh").write_text(f'#!/bin/bash\necho "$GH_TOKEN $*" >> {T}/gh.log\n[[ "$GH_TOKEN $*" != "{READ} run view 404"* ]]\n'); (T / "bin/gh").chmod(0o755)
 (T / "drive.py").write_text(textwrap.dedent(f"""
-    import json, os, sys, time
+    import json, os, sys, threading, time
     sys.path.insert(0, {str(ROOT / 'piece')!r}); import conduct
-    slept = []; conduct.time = type("Time", (), dict(time=time.time, strftime=time.strftime, gmtime=time.gmtime, sleep=staticmethod(lambda s: slept.append(round(s)))))
+    slept, main = [], threading.current_thread(); wait = lambda s: slept.append(round(s)) if threading.current_thread() is main else time.sleep(s / 300)      # the switch is read every second
+    conduct.time = type("Time", (), dict(time=time.time, strftime=time.strftime, gmtime=time.gmtime, sleep=staticmethod(wait)))
     if os.environ.get("SHORT"): conduct.threading.Timer = lambda s, f, real=conduct.threading.Timer: real(3, f)
-    try: code = {{"run": conduct.run, "again": conduct.after_death}}[sys.argv[1]]()
-    except conduct.Stop as e: conduct.say(f"stopped: {{e}}"); code = 2
+    try: code = {{"run": conduct.run, "again": conduct.again}}[sys.argv[1]]()
+    except conduct.Stop as e: conduct.say(f"stopped: {{e}}"); code = 1 if e.final else ""
     open({str(T / 'result')!r}, "w").write(json.dumps([code, slept]))
     """))
 
 
-def case(name, plan, command="", stored=True, how="run", piece="a-piece", started=0, **env):
-    for f in ("calls", "starts", "restarts", "board", "gh.log", "result"): (T / f).unlink(missing_ok=True)
+def turn(on):
+    (P / "piece/klaus.json").write_text(json.dumps({"on": on, "stub": True, "person": SAY})); sh("git", "-C", P, "-c", "user.name=t", "-c", "user.email=t@localhost", "commit", "-q", "-a", "-m", "x"); sh("git", "-C", P, "push", "-q", T / "store.git", "main")
+
+
+def case(name, plan, command="", stored=True, how="run", piece="a-piece", started=0, start="", **env):
+    for f in ("calls", "starts", "restarts", "board", "gh.log", "result", "turn"): (T / f).unlink(missing_ok=True)
     shutil.rmtree(T / "branches", ignore_errors=True); shutil.rmtree(T / "k", ignore_errors=True)
     if stored: (T / "branches" / piece / "files").mkdir(parents=True); (T / "branches" / piece / "note.txt").write_text("")
+    if start: (T / "branches" / piece / ".piece").mkdir(); (T / "branches" / piece / ".piece/start.json").write_text(json.dumps({"id": start, "n": 0}))
     (T / "plan").write_text(json.dumps(plan)); (T / "restarts").write_text(str(started))
     e = {"PATH": f"{T}/bin:/usr/bin:/bin", "HOME": "/nowhere", "GIT_CONFIG_SYSTEM": str(T / "gitconfig"), "GH_TOKEN": LOGIN, "READ_TOKEN": READ, "KLAUS_STORE": "some-owner/private", "K": str(T / "k"), "PIECE": piece, "COMMAND": command,
          "GITHUB_REPOSITORY": "some-owner/some-ci", "GITHUB_REPOSITORY_OWNER": "some-owner", "GITHUB_STEP_SUMMARY": str(T / "summary"), "START": str(time.time() - 60 * float(env.pop("AGO", 0)))} | env
-    p = subprocess.run([sys.executable, "-X", "utf8", str(T / "drive.py"), how], env=e, capture_output=True, text=True, timeout=200)
+    p = subprocess.Popen([sys.executable, "-X", "utf8", str(T / "drive.py"), how], env=e, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True)
+    if plan == ["switch"]:
+        while not (T / "turn").exists(): time.sleep(0.2)
+        turn(True)
+    out = p.communicate(timeout=200)[0]
     code, slept = json.loads((T / "result").read_text()) if (T / "result").exists() else ("no result", [])
     calls = [json.loads(l) for l in (T / "calls").read_text().splitlines()] if (T / "calls").exists() else []
     starts = [json.loads(l) for l in (T / "starts").read_text().splitlines()] if (T / "starts").exists() else []
-    out = p.stdout + p.stderr; print(f"--- {name}: code {code}, waits {slept}, calls {[c[0] for c in calls]}, starts {starts}\n" + textwrap.indent(out, "    "), end="", flush=True)
+    print(f"--- {name}: code {code}, waits {slept}, calls {[c[0] for c in calls]}, starts {starts}\n" + textwrap.indent(out, "    "), end="", flush=True)
     for bad in (SECRET, LOGIN, READ, "private", "Traceback", str(T)): assert bad not in out.replace("the private tools could not be read", ""), f"{bad!r} in the public log"
     for l in out.splitlines(): assert l.startswith("klaus: "), l
     for f in (T / "k").rglob("*"):
@@ -84,25 +101,27 @@ code, slept, calls, *_ = case("a person has looked", [2, 0], "looked"); assert c
 code, slept, calls, starts, log, board = case("never a verdict", [2] * 9); assert code == 2 and slept == [180, 540, 1620] and len(calls) == 4 and not starts and "a person must look" in board
 soon = time.strftime("%H:%M:%SZ", time.gmtime(time.time() + 900)); code, slept, *_ = case("GitHub's limit", [[3, f"limit used up, run the same command again after {soon}"], 0]); assert code == 0 and 880 < slept[0] <= 900
 code, slept, *_ = case("Claude's limit", [3, 3, 0]); assert code == 0 and slept == [1800, 1800]
-code, slept, calls, starts, log, board = case("time is over", [5]); assert code == 5 and starts == [["again", "a-piece"]] and not board
-code, slept, calls, starts, log, board = case("time is over for the fourth time", [5], started=3); assert code == 1 and len(starts) == 1 and "a person must look" in board
-code, slept, calls, starts, *_ = case("a limit near the end", [3], AGO=280); assert code == 5 and slept == [] and calls[0][1] <= 50 and starts
-code, slept, calls, starts, log, board = case("a person must look", [1]); assert code == 1 and not starts and SECRET in board and "exit 1" in board
-code, slept, calls, starts, log, board = case("only a look", [1], "check"); assert code == 1 and not starts and not board
+code, slept, calls, starts, log, board = case("time is over", [5]); assert code == 5 and not starts and not board
+code, slept, calls, starts, *_ = case("a limit near the end", [3], AGO=280); assert code == 5 and slept == [] and calls[0][1] <= 50
+code, slept, calls, starts, log, board = case("a person must look", [1]); assert code == 1 and SECRET in board and "exit 1" in board
+code, slept, calls, starts, log, board = case("only a look", [1], "check"); assert code == 1 and not board
+code, *_ = case("only a look, time is over", [5], "check"); assert code == 2
 code, slept, calls, *_ = case("a fix, never stored", [0], "fix 12", stored=False, piece="fix-12"); assert code == 0 and calls[0][0] == ["fix", "12"] and (T / "branches/fix-12/.piece/klaus.log").exists()
-code, slept, calls, starts, *_ = case("a fix, looked, time is over", [5], "fix 12 looked", piece="fix-12"); assert code == 5 and starts == [["again", "fix-12", "fix", "12"]]
-code, *_, calls = case("nothing stored", [0], stored=False)[:3]; assert code == 2 and not calls
-code, slept, calls, starts, log, board = case("klaus crashes", ["crash"]); assert code == 1 and "KeyError" in log
-code, slept, calls, starts, log, board = case("klaus does not end", ["sleep"], SHORT="1"); assert code == 5 and starts
-(T / "store-broken").touch(); code, *_ = case("the store is broken", [0]); assert code == 2; (T / "store-broken").unlink()
-code, *_ = case("no private repository", [0], KLAUS_STORE="some-owner/nothing"); assert code == 2
-code, slept, calls, starts, *_ = case("the machine died", [], "looked", how="again"); assert code == 5 and starts == [["again", "a-piece"]] and not calls
-code, *_ = case("the machine died for the fourth time", [], how="again", started=3); assert code == 1
+code, slept, calls, *_ = case("nothing stored", [0], stored=False); assert code == 1 and not calls
+code, slept, calls, starts, log, board = case("klaus crashes", ["crash"]); assert code == 1 and "KeyError" in log and board
+code, slept, calls, *_ = case("klaus does not end", ["sleep"], SHORT="1"); assert code == 5
+(T / "store-broken").touch(); code, *_ = case("the store is broken", [0]); assert code == ""; (T / "store-broken").unlink()
+code, *_ = case("no private repository", [0], KLAUS_STORE="some-owner/nothing"); assert code == ""
+code, slept, calls, *_ = case("this start", [0], start="abc", ID="abc"); assert code == 0 and calls
+code, slept, calls, *_ = case("a late double start", [0], start="abc", ID="def"); assert code == 0 and not calls
+code, slept, calls, starts, log, *_ = case("the switch is turned meanwhile", ["switch"]); assert code == 0 and "the switch is seen" in log; turn(False)
+code, slept, calls, starts, log, board = case("the next run", [], "looked", how="again"); assert code == 0 and starts == [["again", "a-piece"]] and not calls and not board
+code, slept, calls, starts, *_ = case("the next run of a fix", [], "fix 12 looked", piece="fix-12", how="again"); assert code == 0 and starts == [["again", "fix-12", "fix", "12"]]
+code, slept, calls, starts, log, board = case("the fourth time", [], how="again", started=3); assert code == 1 and "a person must look" in board
 
 # the workflow: who sees a secret
-import yaml
-w = yaml.safe_load((ROOT / ".github/workflows/klaus.yml").read_text("utf8")); text = json.dumps(w)
-assert list(w[True]) == ["workflow_dispatch"] and w["permissions"] == {"contents": "read", "actions": "read"} and w["concurrency"]["cancel-in-progress"] is False
+w = json.loads(sh("ruby", "-ryaml", "-rjson", "-e", "puts YAML.load_file(ARGV[0]).to_json", ROOT / ".github/workflows/klaus.yml").stdout); text = json.dumps(w)
+assert list(w.get("true") or w["on"]) == ["workflow_dispatch"] and w["permissions"] == {"contents": "read", "actions": "read"} and w["concurrency"]["cancel-in-progress"] is False
 for n, j in w["jobs"].items():
     assert "github.actor == github.repository_owner" in j["if"] and "github.triggering_actor == github.repository_owner" in j["if"] and "secrets." not in json.dumps({k: v for k, v in j.items() if k != "steps"})
     held = [s["name"] for s in j["steps"] if any(str(v).startswith("${{ secrets.") and "!= ''" not in str(v) for v in s.get("env", {}).values())]; print(n, "- steps with a secret:", held); assert len(held) == 1

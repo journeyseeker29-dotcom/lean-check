@@ -55,6 +55,7 @@ def mend(files, body):
 
 def near(commit, files, old, answered, theirs):
     import near as n
+    if not n.added(files, old): return []
     lib = n.Library("/clone", commit, "/mathlib"); out = lib.questions(files, old, {tuple(a) for a in answered}, theirs); lib.close(); return out
 
 

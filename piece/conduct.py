@@ -1,15 +1,16 @@
 #!/usr/bin/env python3
 """conduct.py - the only program that klaus.yml gives the login to. It fetches the private tools and the stored piece, runs klaus.py until the
-piece is done, needs a person, or this machine's time is over, stores the piece, and starts the next run when one is needed.
+piece is done, needs a person, or this machine's time is over, and stores the piece.
 
 THIS REPOSITORY IS PUBLIC. What klaus.py and the other tools print goes into .piece/klaus.log of the piece, on its private branch. The public log
 gets exit codes, minutes and links to runs of this repository. An error in here is named by its kind only.
 
   conduct.py run      the piece PIECE with COMMAND ("" | check | looked | fix <n> | fix <n> check | fix <n> looked)
-  conduct.py again    after a machine that died: counts, and starts the next run
+  conduct.py again    on a machine of its own, when the time was over or the first machine got nowhere: counts, and starts the next run
 Env: GH_TOKEN = the login | KLAUS_STORE = <owner>/<name> of the private repository (tools in its folder piece/, branch klaus/<piece> per piece) |
-READ_TOKEN = the job's own token | K = an empty folder | START = when the job began | what setup.sh names.
+READ_TOKEN = the job's own token | K = an empty folder | START = when the job began | ID = the mark of this start | what setup.sh names.
 Exit codes of klaus.py: 0 done | 1 a person must look | 2 no verdict: 3 more tries | 3 a limit: wait, try again | 5 time is over: the next run.
+The output `code` of the step is the last of them; it stays empty when klaus.py did not get to its end or its result could not be stored.
 """
 import json, os, pathlib, re, shutil, signal, subprocess, sys, threading, time, traceback
 
@@ -27,7 +28,8 @@ exec REAL "$@"
 
 
 class Stop(Exception):
-    """said in public: no private word in it"""
+    """said in public: no private word in it. final: another machine would get no further"""
+    def __init__(self, text, final=False): super().__init__(text); self.final = final
 
 
 def minutes(): return (time.time() - T0) / 60
@@ -39,16 +41,17 @@ def say(text):
         with open(os.environ["GITHUB_STEP_SUMMARY"], "a", encoding="utf8") as f: f.write(text + "\n\n")
 
 
-KEEP = []                                                                           # what is said before the folder of the piece is here
+KEEP, LOCK = [], threading.Lock()                                                   # what is said before the folder of the piece is here
 
 
 def note(data):
     """into the private log"""
-    KEEP.append(data)
-    if not (K / "work" / PIECE).is_dir(): return
-    LOG.parent.mkdir(exist_ok=True)
-    with open(LOG, "ab") as f: f.write(b"".join(KEEP))
-    KEEP.clear()
+    with LOCK:
+        KEEP.append(data)
+        if not (K / "work" / PIECE).is_dir(): return
+        LOG.parent.mkdir(exist_ok=True)
+        with open(LOG, "ab") as f: f.write(b"".join(KEEP))
+        KEEP.clear()
 
 
 def quiet(cmd, tries=3, fine=(0,), timeout=900):
@@ -57,7 +60,7 @@ def quiet(cmd, tries=3, fine=(0,), timeout=900):
         if i: time.sleep(20 * i)
         try: p = subprocess.run([str(c) for c in cmd], stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, timeout=timeout); rc, out = p.returncode, p.stdout
         except subprocess.TimeoutExpired as e: rc, out = 124, e.stdout or b""
-        note(f"$ {' '.join(pathlib.Path(str(c)).name for c in cmd[:7])} .. exit {rc}\n".encode() + out)
+        if out or rc: note(f"$ {' '.join(pathlib.Path(str(c)).name for c in cmd[:7])} .. exit {rc}\n".encode() + out)
         if rc in fine: break
     return rc
 
@@ -76,16 +79,31 @@ def login():
         {f"GIT_{r}_{k}": v for r in ("AUTHOR", "COMMITTER") for k, v in (("NAME", OWNER), ("EMAIL", f"{OWNER}@users.noreply.github.com"))})
 
 
+def settings(own):
+    """the config of klaus.py: what the private klaus.json says (the switch, the commands for messages), and where things are on this machine"""
+    e, t = os.environ, K / "piece.new"
+    t.write_text(json.dumps(json.loads(own.replace("{private}", str(K / "private"))) | {
+        "work": str(K / "work"), "clone": e.get("DUPCHECK_REPO"), "mathlib": e.get("BODYNAMES_MATHLIB"), "roadmap": e.get("BODYNAMES_ROADMAP"), "tk": str(TOOLS / "tk"), "piece": str(HERE),
+        "store": [*PY, str(TOOLS / "klaus_store.py"), "store"], "start": [*PY, str(TOOLS / "klaus_start.py"), "start"]}), "utf8"); os.replace(t, K / "piece.json")
+
+
 def tools():
     """the private tools, and over them this folder: of a check there is one copy, the public one"""
-    if quiet(["git", "clone", "-q", "--depth", "1", "--single-branch", "--branch", "main", f"https://github.com/{os.environ['KLAUS_STORE']}", K / "private"]): raise Stop("the private tools could not be read")
-    shutil.copytree(K / "private/piece", TOOLS); shutil.rmtree(TOOLS / "checks", ignore_errors=True)
-    shutil.copytree(HERE, TOOLS, dirs_exist_ok=True); shutil.copy(HERE / "gate-rules.json", K)
-    f = K / "private/piece/klaus.json"; e = os.environ
-    (K / "piece.json").write_text(json.dumps((json.loads(f.read_text("utf8")) if f.exists() else {}) | {
-        "work": str(K / "work"), "clone": e.get("DUPCHECK_REPO"), "mathlib": e.get("BODYNAMES_MATHLIB"), "roadmap": e.get("BODYNAMES_ROADMAP"), "tk": str(TOOLS / "tk"), "piece": str(HERE),
-        "store": [*PY, str(TOOLS / "klaus_store.py"), "store"], "start": [*PY, str(TOOLS / "klaus_start.py"), "start"],
-        "tell": [*PY, str(K / "private/comms.py"), "--as", "claude", "send", "grok", "info", "{subject}", "{text}"]}), "utf8")
+    p = K / "private"; shutil.rmtree(p, ignore_errors=True)
+    if quiet(["git", "clone", "-q", "--depth", "1", "--single-branch", "--branch", "main", f"https://github.com/{os.environ['KLAUS_STORE']}", p]): raise Stop("the private tools could not be read")
+    if not all((p / "piece" / x).is_file() for x in ("klaus.py", "klaus.json", "klaus_store.py", "klaus_start.py")): raise Stop("the private tools are not complete", final=True)
+    shutil.copytree(p / "piece", TOOLS); shutil.rmtree(TOOLS / "checks", ignore_errors=True)
+    shutil.copytree(HERE, TOOLS, dirs_exist_ok=True); shutil.copy(HERE / "gate-rules.json", K); settings((p / "piece/klaus.json").read_text("utf8"))
+
+
+def switch(every=300):
+    """the switch may be turned while Klaus runs: klaus.json is read again every 5 minutes"""
+    git = ["git", "--git-dir", str(K / "switch")]; subprocess.run([*git, "init", "-q", "--bare"], capture_output=True)
+    while True:
+        time.sleep(every)
+        if quiet([*git, "fetch", "-q", "--depth", "1", f"https://github.com/{os.environ['KLAUS_STORE']}", "refs/heads/main"], tries=1, timeout=120): continue
+        try: settings(subprocess.run([*git, "show", "FETCH_HEAD:piece/klaus.json"], capture_output=True, timeout=120).stdout.decode())
+        except ValueError: note(b"klaus.json could not be read again\n")
 
 
 def klaus(words, shown):
@@ -93,7 +111,7 @@ def klaus(words, shown):
     left, late, tail = max(LAST - minutes(), 1), [], []
     note(f"\n=== {time.strftime('%F %H:%M:%SZ', time.gmtime())} run {os.environ.get('GITHUB_RUN_ID', '')}: klaus {' '.join(words)}, {left:.0f} minutes\n".encode())
     p = subprocess.Popen([*PY, str(TOOLS / "klaus.py"), *words], cwd=K, stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, start_new_session=True, env={**os.environ, "KLAUS_MINUTES": f"{left:.0f}"})
-    end = threading.Timer(60 * (left + 8), lambda: (late.append(1), os.killpg(p.pid, signal.SIGKILL))); end.daemon = True; end.start()
+    end = threading.Timer(60 * (left + 5), lambda: (late.append(1), os.killpg(p.pid, signal.SIGKILL))); end.daemon = True; end.start()
     for l in p.stdout:
         note(l); tail = [*tail[-39:], l.decode("utf8", "replace")]
         for u in re.findall(rf"https://github\.com/{re.escape(CI)}/actions/runs/\d+", tail[-1]):
@@ -109,12 +127,20 @@ def pause(code, tail, bad):
     return min(max((int(m[-1][0]) * 3600 + int(m[-1][1]) * 60 + int(m[-1][2]) - time.time()) % 86400, 60), 3900) if m else 1800
 
 
+def person(code, tail):
+    """a message, by the command in klaus.json: this piece stands still until somebody looks"""
+    cmd = json.loads((K / "piece.json").read_text("utf8")).get("person", []); words = {"{subject}": f"klaus {PIECE}: a person must look (exit {code})", "{text}": "Last output:\n" + tail.strip()[-3000:]}
+    if cmd: quiet([words.get(x, x) for x in cmd], timeout=200)
+
+
 def run():
-    login(); tools(); fix = COMMAND[:1] == ["fix"]
+    login(); tools(); fix, look, mark = COMMAND[:1] == ["fix"], COMMAND[-1:] == ["check"], K / "work" / PIECE / ".piece" / "start.json"
     rc = program("klaus_store.py", "load", PIECE, fine=(0, 4))
-    if rc == 4 and not fix: raise Stop("nothing is stored under this name")
+    if rc == 4 and not fix: raise Stop("nothing is stored under this name", final=True)
     if rc not in (0, 4): raise Stop("the stored piece could not be read")
+    if os.environ.get("ID") and mark.exists() and json.loads(mark.read_text("utf8")).get("id") != os.environ["ID"]: say("a later start has this piece, nothing to do here"); return 0
     if LOG.exists() and LOG.stat().st_size > 2_000_000: LOG.write_bytes(LOG.read_bytes()[-1_000_000:])
+    threading.Thread(target=switch, daemon=True).start()
     words, bad, shown = COMMAND if fix else [PIECE, *COMMAND], 0, set()
     while True:
         code, tail = klaus(words, shown); say(f"exit {code} after {minutes():.0f} minutes"); bad += code == 2
@@ -123,31 +149,31 @@ def run():
         wait = pause(code, tail, bad)
         if minutes() + wait / 60 > LAST - 40: code = 5; break
         time.sleep(wait)
-    if program("klaus_store.py", "store", PIECE): raise Stop("the piece could not be stored at the end")
-    if code == 5 and "check" not in words: code = again(" ".join(w for w in COMMAND if w != "looked"))
-    if code in (1, 2) and "check" not in words: program("../private/comms.py", "--as", "klaus", "send", "claude", "warn", f"klaus {PIECE}: a person must look (exit {code})", tail.strip()[-3000:] or "no output")
+    if look and code == 5: code = 2                                                 # a look is not gone on with
+    if code in (1, 2) and not look: person(code, tail)
+    if program("klaus_store.py", "store", PIECE, tries=2, timeout=200): raise Stop("the piece could not be stored at the end")
+    if code == 5: say("the time of this machine is over, the next run goes on")
     return code
 
 
-def again(command):
-    """-> 5 when the next run is started, 1 when it was the third already"""
-    rc = program("klaus_start.py", "again", PIECE, *command.split(), fine=(0, 1))
-    if rc not in (0, 1): raise Stop("the next run could not be started")
-    say("the next run is started" if rc == 0 else "started again three times already, a person must look"); return 1 if rc else 5
-
-
-def after_death():
+def again():
+    """counts in the stored state, then starts; the end of GitHub's limit is waited for in klaus_start.py"""
     login(); tools()
-    if program("klaus_store.py", "load", PIECE, fine=(0, 4)): raise Stop("the stored piece could not be read")
-    return again(" ".join(w for w in COMMAND if w != "looked"))
+    rc = program("klaus_start.py", "again", PIECE, *(w for w in COMMAND if w != "looked"), fine=(0, 1), timeout=4500, tries=1)
+    if rc: person(rc, b"".join(KEEP).decode("utf8", "replace"))
+    if rc not in (0, 1): raise Stop("the next run could not be started")
+    say("started again three times already, a person must look" if rc else "the next run is started"); return rc
 
 
 if __name__ == "__main__":
-    try: code = {"run": run, "again": after_death}[sys.argv[1]]()
-    except Stop as e: say(f"stopped: {e}"); code = 2
+    code, done = 2, ""
+    try: code = done = {"run": run, "again": again}[sys.argv[1]]()
+    except Stop as e:
+        say(f"stopped: {e}")
+        if e.final: code = done = 1
     except Exception as e:
-        say(f"stopped by an error of its own: {type(e).__name__}"); code = 2; note(traceback.format_exc().encode())
-        if (TOOLS / "klaus_store.py").exists(): program("klaus_store.py", "store", PIECE, tries=1)
+        say(f"stopped by an error of its own: {type(e).__name__}"); note(traceback.format_exc().encode())
+        if (TOOLS / "klaus_store.py").exists(): program("klaus_store.py", "store", PIECE, tries=1, timeout=200)
     if os.environ.get("GITHUB_OUTPUT"):
-        with open(os.environ["GITHUB_OUTPUT"], "a") as f: f.write(f"code={code}\n")
+        with open(os.environ["GITHUB_OUTPUT"], "a") as f: f.write(f"code={done}\n")
     sys.exit(0 if code == 5 else code)
