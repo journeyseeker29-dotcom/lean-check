@@ -5,7 +5,8 @@
 # are built (no importers, no lint, no verifier). Never a full check; never licenses self-tested.
 # Env: ITEMS ("<pull request>:<40-hex head>" separated by blanks), RUNNER_TEMP, GITHUB_REPOSITORY_OWNER, LIMIT_S (seconds for
 # one piece, everything included). Out: $RUNNER_TEMP/out-<k>/compile-<k>.txt (what was built, the compiler errors, the status line)
-# and result.json {pr, head, compile: "compiles" | "errors" | "no verdict", checks, why, seconds, note}.
+# and result.json {pr, head, compile: "compiles" | "errors" | "no verdict", checks: exit code of the text checks (0 | 1 | 2) or
+# null when they did not run, status, why, seconds, note}; the text checks' own files are in out-<k>/checks/ (prep-many-checks.sh).
 # The exit code is always 0: the answer is result.json, and a piece that fails or hangs must not stop the next one.
 set -u
 k=${1:?piece number}; T=$RUNNER_TEMP/TauCeti; out=$RUNNER_TEMP/out-$k; LIMIT=${LIMIT_S:-720}
@@ -21,6 +22,12 @@ strays() {                                  # nothing of this piece may run on i
   [ -z "$bp" ] || kill -KILL -- "-$bp" 2>/dev/null
   pkill -KILL -x lean 2>/dev/null; pkill -KILL -x lake 2>/dev/null; true
 }
+result() {                                  # result <exit code of the text checks, or null>
+  jq -n --arg pr "$PR" --arg head "$HEAD" --arg compile "$c" --arg status "$st" --arg why "$why" --arg note "$NOTE" \
+     --argjson seconds "$(( $(date +%s) - t0 ))" --argjson checks "$1" \
+     '{pr: ($pr | tonumber), head: $head, compile: $compile, checks: $checks, status: $status, why: $why, seconds: $seconds, note: $note}' \
+     > "$out/result.json.tmp" && mv "$out/result.json.tmp" "$out/result.json"
+}
 finish() {                                  # every way out of this script
   trap - EXIT; trap '' TERM INT; set +e
   strays
@@ -35,11 +42,17 @@ finish() {                                  # every way out of this script
   fi
   say "prep-many: status $st | $why; $NOTE"
   case "$st" in fast-ok) c=compiles ;; fast-failed) c=errors ;; *) c="no verdict" ;; esac
-  jq -n --arg pr "$PR" --arg head "$HEAD" --arg compile "$c" --arg status "$st" --arg why "$why" --arg note "$NOTE" \
-     --argjson seconds "$(( $(date +%s) - t0 ))" \
-     '{pr: ($pr | tonumber), head: $head, compile: $compile, checks: null, status: $status, why: $why, seconds: $seconds, note: $note}' \
-     > "$out/result.json"
-  echo "prep-many: piece $k, fork PR $PR at ${HEAD:0:10}: $c, $(( $(date +%s) - t0 )) s"
+  result null; echo "prep-many: piece $k, fork PR $PR at ${HEAD:0:10}: $c, $(( $(date +%s) - t0 )) s"
+  # The text checks of this piece run beside (prep-many-checks.sh): their answer is waited for, the compile's is written already.
+  C=$RUNNER_TEMP/checks
+  if [ -s "$C/pid" ]; then
+    w0=$(date +%s)
+    while [ ! -e "$C/rc-$k" ] && kill -0 "$(cat "$C/pid")" 2>/dev/null && [ $(( $(date +%s) - w0 )) -lt "${CHECK_WAIT_S:-660}" ]; do sleep 2; done
+    if [ -e "$C/rc-$k" ]; then crc=$(cat "$C/rc-$k"); case "$crc" in 0|1|2) ;; *) crc=2 ;; esac
+    else crc=2; mkdir -p "$out/checks"; echo "checks: ERROR - no result of the text checks $(( $(date +%s) - w0 )) s after the compile (no verdict)" >> "$out/checks/report.txt"; fi
+    LC_ALL=C cut -c1-600 "$out/checks/report.txt" | sed 's/^::/ ::/'
+    result "$crc"; echo "prep-many: piece $k, fork PR $PR: text checks exit $crc, waited $(( $(date +%s) - w0 )) s for them"
+  fi
   exit 0
 }
 trap finish EXIT
