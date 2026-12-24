@@ -119,6 +119,10 @@ def test(landed):
                         one = m.fix(dict(f), body)
                         if raw(m, *one): why.append(f"example {i} is still hit after its fix")
                         if m.fix(dict(one[0]), one[1]) != one: why.append(f"a second fix changes example {i} again")
+                quiet = getattr(m, "silent_on", None) or []
+                for i, e in enumerate(quiet if isinstance(quiet, list) else [quiet], 1):
+                    lean, body = (list(e) + [""])[:2] if isinstance(e, (list, tuple)) else (e, "")
+                    if raw(m, {"TauCeti/Example.lean": lean}, body): why.append(f"fires on its silent_on example {i}")
                 noisy = [i for i, x in enumerate(there, 1) if n in x]
                 if len(noisy) > {"ask": 2, "note": 3}.get(k, 0): why.append(f"hits {len(noisy)} of {len(landed)} landed pull requests")
             except Exception as e: why.append(f"{type(e).__name__} {e}"[:200])

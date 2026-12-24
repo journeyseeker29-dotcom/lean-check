@@ -200,7 +200,8 @@ def scripts(sha, files):
     def one(x):
         rc, o = run(env + x[1], 120, box=True)                          # they run git in .lake too, which the box can write
         got = [(x[0], l if l.startswith("FAIL ") else re.sub(r"^\w+ ", "", l)) for l in o.split("\n") if re.match(r"(WARN|FAIL|CONTRADICTION) ", l)]
-        return got + ([(x[0], f"could not run (exit {rc})")] if rc not in (0, 1) else [])
+        why = next((l.strip() for l in reversed(o.split("\n")) if l.strip()), "no output")     # a refusal says in its last line what it could not read
+        return got + ([(x[0], f"NOTE could not run: {x[0]} (exit {rc}): {why[:300]}")] if rc not in (0, 1) else [])
     with cf.ThreadPoolExecutor() as ex: return [l for r in ex.map(one, todo.items()) for l in r]
 
 
