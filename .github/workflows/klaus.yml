@@ -107,7 +107,7 @@ jobs:
           ID: ${{ inputs.id }}
         run: |
           get() { git -c credential.helper= -c credential.https://github.com.helper='!f() { echo username=x-access-token; echo "password=$GH_TOKEN"; }; f' clone -q --depth 1 "https://github.com/$KLAUS_STORE" "$K/private" 2> /dev/null; }
-          get || { sleep 20; get; } || { sleep 60; get; } || { echo "klaus: the private tools could not be read"; exit 2; }
+          get || { sleep 20; get; } || { sleep 60; get; } || { echo "::error::klaus: the private tools could not be read"; exit 2; }
           python3 -I -X utf8 "$K/private/piece/conduct.py" run
       - name: Keep the statements for the next run
         if: always()
@@ -132,5 +132,5 @@ jobs:
         run: |
           export K="$RUNNER_TEMP/klaus"
           get() { git -c credential.helper= -c credential.https://github.com.helper='!f() { echo username=x-access-token; echo "password=$GH_TOKEN"; }; f' clone -q --depth 1 "https://github.com/$KLAUS_STORE" "$K/private" 2> /dev/null; }
-          get || { sleep 20; get; } || { sleep 60; get; } || { echo "klaus: the private tools could not be read"; exit 2; }
+          get || { sleep 20; get; } || { sleep 60; get; } || { echo "::error::klaus: the private tools could not be read"; exit 2; }
           python3 -I -X utf8 "$K/private/piece/conduct.py" again
