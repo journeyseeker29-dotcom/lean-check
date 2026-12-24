@@ -1,0 +1,7 @@
+What reviewers have sent back before, so write it this way from the start:
+- Hypotheses: drop each one the proof does not use; for each one it does use, ask whether the statement still holds without it. "The proof uses it" is no reason. State the result for the general object, but add no parameter that nothing uses.
+- Reuse: a general step inside a special proof is a lemma of its own; first look for it in both libraries by name and by shape. If a special case of your theorem is already there, derive it or say in the description why not. No local `have` that repeats a lemma.
+- Names: every conjunct of the conclusion and every `_of_` hypothesis is in the name, and nothing else. A `private` lemma that others could use is public, in the file of its subject.
+- Docstrings: they say what the statement gives, with all its hypotheses, and nothing about the proof or about later work. After a statement changes, read every sentence of the file header again.
+- Description: only what is in this change or already in the library. If the proof goes another way than the roadmap, say so plainly. Hypotheses line: name each theorem in backticks, each hypothesis it keeps and a concrete counterexample to the statement without it; a check you did not make reads exactly `declined — not run`.
+- After fixing one finding, look for the same thing in the whole change, and read what you just wrote as new code.
