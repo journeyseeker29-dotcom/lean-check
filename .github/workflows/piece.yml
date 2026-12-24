@@ -4,8 +4,8 @@
 # THIS REPOSITORY IS PUBLIC: logs and artifacts can be read by anyone.
 #   trigger   workflow_dispatch only, by the repository owner. Never add pull_request(_target), push, schedule or issue events.
 #   request   branch wip/prove-<name>-<first 8 of sha> of <owner>/TauCeti: one commit on its base, with the Lean files and
-#             .piece/{steps.md,body.md,title.txt}. Nothing in it is run except by Lean, in a box: no secret, no other process, only
-#             the checkout writable.
+#             .piece/{steps.md,body.md,title.txt,findings.md}. Nothing in it is run except by Lean, in a box: no secret, no other process, only
+#             the checkout without its .git writable.
 #   job prove holds CLAUDE_CODE_OAUTH_TOKEN, in one step. Claude has Read, Edit, Write, Grep and Glob and no shell; it may write
 #             in TauCeti/ and .piece/ only. Its stream stays in a file that is neither printed nor uploaded.
 #   job push  holds TC_GH_TOKEN, on a machine of its own, and runs nothing from the branch or from job prove: it checks paths and
@@ -96,8 +96,11 @@ jobs:
           [ "$(git rev-parse FETCH_HEAD)" = "$SHA" ] || { echo "::error::piece: fetched head differs"; exit 1; }
           git checkout -q -f --detach "$SHA"
           git diff --no-renames --name-status HEAD^ HEAD > "$RUNNER_TEMP/changed.txt"
-          if grep -vqE $'^[AM]\t(TauCeti(/[A-Za-z_][A-Za-z0-9_\']*)+\\.lean|\\.piece/(steps\\.md|body\\.md|title\\.txt))$' "$RUNNER_TEMP/changed.txt"; then
+          if grep -vqE $'^[AM]\t(TauCeti(/[A-Za-z_][A-Za-z0-9_\']*)+\\.lean|\\.piece/(steps\\.md|body\\.md|title\\.txt|findings\\.md))$' "$RUNNER_TEMP/changed.txt"; then
             echo "::error::piece: REFUSED: the request changes something else than Lean files of TauCeti/"; exit 1
+          fi
+          if git diff --no-renames --raw HEAD^ HEAD | awk '$2 != "100644" { bad = 1 } END { exit !bad }'; then
+            echo "::error::piece: REFUSED: something that is no plain file"; exit 1
           fi
           if ! git diff --quiet "$(git merge-base origin/main HEAD)" HEAD -- lakefile.toml lean-toolchain lake-manifest.json scripts .github; then
             echo "::error::piece: REFUSED: the base changes the build files of main"; exit 1
@@ -175,7 +178,7 @@ jobs:
           git read-tree "$SHA"
           while IFS= read -r -d '' f; do
             if [[ "$f" =~ ^TauCeti(/[A-Za-z_][A-Za-z0-9_\']*)+\.lean$ ]]; then to=$f
-            elif [[ "$f" =~ ^piece/(body\.md|title\.txt|notes\.md|unfinished\.md|result\.json)$ ]]; then to=".$f"
+            elif [[ "$f" =~ ^piece/(steps\.md|body\.md|title\.txt|notes\.md|unfinished\.md|result\.json)$ ]]; then to=".$f"
             else refuse "unexpected path in the result"; fi
             git update-index --add --cacheinfo "100644,$(git hash-object -w --no-filters "$out/$f"),$to"
           done < <(cd "$out" && find . -type f -printf '%P\0')
