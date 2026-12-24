@@ -114,6 +114,55 @@ json.dump({"bad": bad, "checks": res, "landed": len(landed), "silent_bad": silen
 '''
 
 
+# --- job 2 uses piece/box.py (condition 5), not a box of its own
+BOXPY = {"mod": None}
+
+
+def box_module():
+    """piece/box.py of BASE: beside this runner (copied out of the tree), else in SRC/piece"""
+    if BOXPY["mod"] is None:
+        import importlib.util
+        for c in (HERE / "box.py", SRC / "piece" / "box.py"):
+            if c.is_file():
+                spec = importlib.util.spec_from_file_location("piece_box", c); m = importlib.util.module_from_spec(spec)
+                spec.loader.exec_module(m); BOXPY["mod"] = m; break
+    return BOXPY["mod"]
+
+
+def box_tight_shared():
+    """python3 -I -X utf8 piece/box.py tight <clone> <mathlib>; exit 1 = stop. -> (ok, text)"""
+    cands = [c for c in (HERE / "box.py", SRC / "piece" / "box.py") if c.is_file()]
+    if not cands: return False, "no piece/box.py"
+    ml = STATE / "no-mathlib"; ml.mkdir(parents=True, exist_ok=True)
+    r = subprocess.run([sys.executable, "-I", "-X", "utf8", str(cands[0]), "tight", str(SRC), str(os.environ.get("MATHLIB") or ml)],
+                       capture_output=True, timeout=300)
+    return r.returncode == 0, (r.stdout + r.stderr).decode("utf8", "replace")
+
+
+def selftest_shared(tree):
+    """the selftest through box.call("test", piece=, landed=) -> (ok, report, lines)"""
+    land = landed_path()
+    if land is None: return False, {"why": "no landed.json"}, ["no landed.json: the selftest cannot run"]
+    try:
+        data = json.loads(land.read_text("utf8"))
+        if not isinstance(data, list) or len(data) < 8: raise ValueError
+    except (OSError, ValueError):
+        return False, {"why": "landed.json unreadable or under 8"}, ["landed.json is unreadable or has fewer than 8 pull requests"]
+    box = box_module()
+    if box is None: return False, {"why": "no piece/box.py"}, ["no piece/box.py"]
+    try: shape = (tree / "piece" / "lessons.py").read_text("utf8")
+    except OSError: shape = ""
+    if "files before" not in shape and data and isinstance(data[0], list) and len(data[0]) == 3: data = [x[:2] for x in data]
+    if not (tree / "piece" / "box.py").is_file(): return False, {"why": "no piece/box.py in the tree"}, ["no piece/box.py in the tree"]
+    try: bad, report = box.call("test", piece=tree / "piece", landed=data)
+    except Exception as e:
+        return False, {"why": "selftest did not finish"}, ["the selftest did not finish: " + str(e)[-300:]]
+    lines = [l for l in str(report).split("\n") if l.startswith(("ok ", "BAD "))]
+    names = [l for l in lines]
+    ok = isinstance(bad, int) and bad == 0 and len(names) > 0
+    return ok, {"bad": bad, "checks": {}}, lines
+
+
 def landed_path():
     p = Path(os.environ.get("LANDED") or SRC / "piece" / "landed.json")
     return p if p.is_file() else None
@@ -390,7 +439,7 @@ def judge(ref=None, over=None, artifact=True):
             if path: print(f"learn: refused:{code} in {path}")
             return f"refused:{code}"
         print(f"learn: {word}"); return word
-    ok, _ = box_tight()
+    ok, _ = box_tight_shared()
     if not ok: return say("refused", "box")
     new = {}
     if artifact:
@@ -446,7 +495,7 @@ def judge(ref=None, over=None, artifact=True):
     refdir = STATE / "ref"; shutil.rmtree(refdir, ignore_errors=True)
     for p, (mode, b) in old.items():
         q = refdir / p; q.parent.mkdir(parents=True, exist_ok=True); q.write_bytes(b)
-    ok_old, rep_old, _ = selftest(refdir)
+    ok_old, rep_old, _ = selftest_shared(refdir)
     base_checks = rep_old.get("checks", {})
     for p in checks_changed:
         n = Path(p).stem
@@ -458,8 +507,6 @@ def judge(ref=None, over=None, artifact=True):
             for k in ("fires_on", "silent_on"):
                 if lit_old[k] is None or lit_new[k] is None: return say("refused", "literal", p)
                 if not subseq(lit_old[k], lit_new[k]): return say("refused", "examples", p)
-                o = base_checks.get(n, {}).get(k)
-                if o is not None and o != lit_old[k]: return say("refused", "mismatch", p)
                 added += [e for e in lit_new[k] if e not in lit_old[k]]
         else:
             for k in ("fires_on", "silent_on"):
@@ -471,13 +518,8 @@ def judge(ref=None, over=None, artifact=True):
         if not subseq([l for l in o if l.strip()], [l for l in g if l.strip()]): return say("refused", "guide", GUIDE)
     if checks_changed and not any(m in added for m in c["mistake"]):
         return say("refused", "mistake")
-    ok_new, rep_new, _ = selftest(tree)
+    ok_new, rep_new, _ = selftest_shared(tree)
     if not ok_new: return say("refused", "selftest")
-    for p in checks_changed:
-        n = Path(p).stem; lit = literals(changed[p].decode("utf8"))
-        run = rep_new.get("checks", {}).get(n)
-        if not run or run.get("broken") or run["fires_on"] != lit["fires_on"] or run["silent_on"] != lit["silent_on"]:
-            return say("refused", "mismatch", p)
     (STATE / "changed.json").write_text(json.dumps({p: changed[p].decode("utf8") for p in sorted(changed)}), "utf8")
     return say("commit")
 

@@ -47,6 +47,7 @@ MISTAKE = ["theorem m : True := foo bar\n", ""]
 repo = T / "repo"; (repo / "piece" / "checks").mkdir(parents=True)
 shutil.copy(BR / "piece" / "lessons.py", repo / "piece" / "lessons.py")
 shutil.copy(BR / "piece" / "learnrun.py", repo / "piece" / "learnrun.py")
+shutil.copy(BR / "piece" / "box.py", repo / "piece" / "box.py")
 (repo / "piece" / "checks" / "aaa.py").write_text(CHECK_A)
 (repo / "piece" / "checks" / "bbb.py").write_text(CHECK_B)
 (repo / "piece" / "guide.md").write_text("Guide:\n- old line\n")

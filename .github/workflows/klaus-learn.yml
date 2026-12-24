@@ -163,6 +163,7 @@ jobs:
           } >> "$GITHUB_ENV"
           mkdir -p "$RUNNER_TEMP/land-state" "$RUNNER_TEMP/landed"
           cp "$SRC/piece/learnrun.py" "$RUNNER_TEMP/learnrun.py"
+          cp "$SRC/piece/box.py" "$RUNNER_TEMP/box.py" || { echo "::error::learn: REFUSED: no piece/box.py at base"; exit 1; }
       - name: landed.json for the selftest
         env:
           GH_TOKEN: ${{ github.token }}
