@@ -32,7 +32,7 @@ shallow "$D/roadmap" https://github.com/TauCetiProject/TauCetiRoadmap refs/heads
   git -C "$L" checkout -q --detach FETCH_HEAD; rm -rf "$L/.git"
   mkdir -p "$HOME/.elan/toolchains/source/src"; ln -sfn "$L/src" "$HOME/.elan/toolchains/source/src/lean" ) & c=$!
 missing $M > "$D/missing"; n=$(wc -l < "$D/missing")
-[ "$n" = 0 ] || g fetch -q --no-tags --no-write-fetch-head --filter=blob:none origin --stdin < "$D/missing"
+[ "$n" = 0 ] || g -c fetch.negotiationAlgorithm=noop fetch -q --no-tags --no-write-fetch-head --filter=blob:none origin --stdin < "$D/missing"
 wait $a; wait $b; wait $c
 echo '{}' > "$D/tags.json"; mkdir -p "$HERE/../prereview-bodies"                       # the lists of working names stay private: empty here
 printf '%s\n' "DUPCHECK_REPO=$R" "BODYNAMES_MATHLIB=$D/mathlib" "BODYNAMES_ROADMAP=$D/roadmap/TauCetiRoadmap" "BODYNAMES_TAGS=$D/tags.json" > "$D/env"
