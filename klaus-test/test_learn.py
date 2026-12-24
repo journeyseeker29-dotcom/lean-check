@@ -5,6 +5,9 @@ import json, os, shutil, subprocess, sys, tempfile
 from pathlib import Path
 
 BR = Path(__file__).resolve().parent.parent
+if not shutil.which("bwrap"):
+    subprocess.run("sudo apt-get update -q && sudo apt-get install -y -q bubblewrap", shell=True, capture_output=True)
+    subprocess.run(["sudo", "sysctl", "-q", "-w", "kernel.apparmor_restrict_unprivileged_userns=0"], capture_output=True)
 T = Path(tempfile.mkdtemp(prefix="learn-test-"))
 res = []
 
