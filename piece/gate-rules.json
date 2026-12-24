@@ -1,0 +1,126 @@
+{
+  "version": 5,
+  "changed": "2026-12-23 full_build: size limit and time rule of a full build (tools/s0.sh)",
+  "limits": {
+    "decl_cap": null,
+    "pr_lines_aim": 120,
+    "pr_lines_hard_cap": 150,
+    "line_length": 100,
+    "serial_lane_importers": 300,
+    "hot_importers": 8000,
+    "parallel_queue_wait_s": 60,
+    "long_lane_max_s": 18600
+  },
+  "seconds_per_module": 2.25,
+  "full_build": {
+    "max_modules": 3600,
+    "seconds_per_module": 1,
+    "setup_s": 420,
+    "setup_long_s": 600
+  },
+  "delta_classes": {
+    "description_only": [
+      "quality-pass"
+    ],
+    "docstring_comment": [
+      "documentation",
+      "quality-pass"
+    ],
+    "rename_only": [
+      "naming",
+      "documentation",
+      "quality-pass"
+    ],
+    "proof_text_only": [
+      "proof-quality",
+      "reuse",
+      "quality-pass"
+    ],
+    "statement_hypothesis": [
+      "correctness",
+      "generality",
+      "naming",
+      "api-design",
+      "documentation",
+      "quality-pass"
+    ],
+    "new_decl_moved_file_merge": [
+      "correctness",
+      "reuse",
+      "scope",
+      "attribution",
+      "api-design",
+      "generality",
+      "placement",
+      "naming",
+      "documentation",
+      "proof-quality",
+      "quality-pass"
+    ]
+  },
+  "stamps": {
+    "fast_title": "tc-verify fast",
+    "full_title_prefix": "tc-verify | "
+  },
+  "q3": {
+    "weak_patterns": [
+      "defining condition",
+      "pins? down",
+      "is the statement",
+      "statement is about",
+      "what (?:it|they) (?:is|are) about",
+      "needed since",
+      "is used\\b",
+      "are used\\b",
+      "only a mechanism"
+    ],
+    "proof_reasons": [
+      "the proof uses",
+      "is needed for the proof",
+      "is proved for finite",
+      "the proof rests on",
+      "proof needs",
+      "used in the proof",
+      "by the example above",
+      "by the example in the entry above",
+      "same example as"
+    ],
+    "concrete_marks": [
+      "=",
+      "≠",
+      "∉",
+      "∈",
+      "<",
+      "≤",
+      "∤",
+      "∣"
+    ],
+    "concrete_phrases": [
+      "argument of",
+      "needed to state",
+      "No hypothes"
+    ],
+    "instance_exempt": [
+      "Add", "AddCommGroup", "AddCommMonoid", "AddGroup", "AddMonoid", "AddSemigroup", "Algebra",
+      "BooleanAlgebra", "Bornology", "Bot", "Category", "CommGroup", "CommGroupWithZero", "CommMonoid",
+      "CommRing", "CommSemiring", "CompleteLattice", "ConditionallyCompleteLattice",
+      "ConditionallyCompleteLinearOrder", "DecidableEq", "DecidablePred", "DecidableRel", "DenselyNormedField",
+      "Dist", "DistribLattice", "DistribMulAction", "Div", "DivInvMonoid", "DivisionRing", "EDist",
+      "EMetricSpace", "ENorm", "Field", "Fintype", "FunLike", "Group", "GroupWithZero", "Inf", "Inhabited",
+      "Inner", "InnerProductSpace", "Inv", "LE", "LT", "Lattice", "LieAlgebra", "LieModule", "LieRing",
+      "LieRingModule", "LinearOrder", "Max", "MeasurableSpace", "MeasureSpace", "MetricSpace", "Min", "Module",
+      "Monoid", "MonoidWithZero", "Mul", "MulAction", "NNNorm", "Neg", "NonAssocSemiring", "NonUnitalRing",
+      "NonUnitalSemiring", "NontriviallyNormedField", "Norm", "NormedAddCommGroup", "NormedAddGroup",
+      "NormedAlgebra", "NormedCommGroup", "NormedCommRing", "NormedDivisionRing", "NormedField", "NormedGroup",
+      "NormedRing", "NormedSpace", "One", "PartialOrder", "Pow", "Preorder", "PseudoEMetricSpace",
+      "PseudoMetricSpace", "Quiver", "RCLike", "Ring", "SMul", "Semifield", "Semigroup", "SemilatticeInf",
+      "SemilatticeSup", "SeminormedAddCommGroup", "SeminormedAddGroup", "SeminormedCommGroup",
+      "SeminormedCommRing", "SeminormedGroup", "SeminormedRing", "Semiring", "Star", "Sub", "Sup", "Top",
+      "TopologicalSpace", "UniformSpace", "VAdd", "Zero"
+    ]
+  },
+  "q4": {
+    "no_variable_phrase": "no variable blocks in the changed files",
+    "variable_word": "variable"
+  }
+}
