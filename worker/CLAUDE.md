@@ -20,8 +20,8 @@ documentation, quality pass, proof quality, API design. Each one avoids a review
    not clear a finding.
 7. Do not grow the pull request: add no public declaration that no finding asks for. Reason: each one is new surface
    to review.
-8. If a finding asks for a general lemma, put it in a NEW small file in the right topic directory, not in a widely
-   imported file. That file is part of the fix. Reason: editing a file with many importers rebuilds all of them.
+8. If a finding asks for a general lemma, put it in the existing file of its subject, however many files import that
+   one; a new file only if no file on the subject exists. Reason: the placement rubric judges by subject.
 
 ## B. Before every push (new pull request or fix)
 Generality
@@ -64,8 +64,8 @@ Naming
   misleads. If no good name covers all of it, split the theorem.
 
 Placement
-- Put new material in a new leaf file, in the right topic directory, when the alternative is to edit a file with many
-  importers. Reason: shorter builds and fewer conflicts.
+- Put each declaration in the file of its subject, however many files import that one. Make a new file only for a new
+  subject. Reason: the placement rubric judges by subject.
 
 Description and working tree
 - The description names every changed Lean file. Check the list again after any move or rename. Reason: a stale list
@@ -79,9 +79,8 @@ Description and working tree
 2. At most about 120 changed Lean lines (hard limit 150), 6 public declarations, 1 new definition and 2 private
    helpers; the prompt's operator guidance sets the same numbers. If the target is larger, submit its first complete
    piece and say in the description what remains. Reason: small diffs get fewer findings and shorter reviews.
-3. Do not edit an existing file with more than 300 importers, direct or indirect. Count the direct ones with
-   `grep -rlE "import (all )?<Module>" TauCeti | wc -l`; an importer that is itself widely imported means "too many".
-   Reason: each edit rebuilds all of them.
+3. Do not edit an existing file if more than 3600 modules would have to be rebuilt; choose another step instead.
+   Reason: the full build has a time limit.
 4. Never build on an unmerged pull request. If a prerequisite is not on `main`, choose another step as the round's
    prompt describes; if there is none, stop and name the missing prerequisite. Reason: a stacked one waits for both.
 
