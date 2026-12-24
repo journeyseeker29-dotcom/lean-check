@@ -17,14 +17,16 @@ OURS_RE="^$OWNER <|<([0-9]+\\+)?$OWNER@users\\.noreply\\.github\\.com>\$"
 CACHE_MAX=600
 
 die() { echo "dupcheck: $* (no verdict)"; exit 2; }
-# retry <command..>: up to 4 tries (a TLS timeout on a busy PC is no reason to give up); output only of the good try
+# retry <command..>: up to 4 tries (a TLS timeout is no reason to give up); output only of the good try. A used-up request limit of GitHub
+# is waited out (at most 65 minutes) and is no try.
 retry() {
-  local i out
-  for i in 1 2 3 4; do
-    if out=$("$@"); then printf '%s\n' "$out"; return 0; fi
-    sleep $((i * 3))
+  local i=1 out err t=$SECONDS; err=$(mktemp) || return 1
+  while [ $i -le 4 ]; do
+    if out=$("$@" 2> "$err"); then rm -f "$err"; printf '%s\n' "$out"; return 0; fi
+    if grep -qiE 'rate limit|HTTP 429' "$err" && [ $((SECONDS - t)) -lt 3900 ]; then sleep 120; continue; fi
+    cat "$err" >&2; sleep $((i * 3)); i=$((i + 1))
   done
-  return 1
+  rm -f "$err"; return 1
 }
 # files_of <main> <head>: the files the PR changes; kept per (main, head), since both are fixed commits
 files_of() {
