@@ -1,0 +1,35 @@
+# Runs one test file of the branch it is started on, klaus-test/<test>. Public or made-up data only.
+#   trigger   workflow_dispatch only, by the repository owner. Never add pull_request(_target), push, schedule or issue events.
+#   rights    no secret; the job's own token can only read.
+name: try
+run-name: "try | ${{ inputs.test }} @ ${{ github.ref_name }}"
+on:
+  workflow_dispatch:
+    inputs:
+      test:
+        description: file name in klaus-test/
+        required: true
+permissions:
+  contents: read
+jobs:
+  try:
+    if: ${{ github.event_name == 'workflow_dispatch' && github.actor == github.repository_owner && github.triggering_actor == github.repository_owner }}
+    runs-on: ubuntu-24.04
+    timeout-minutes: 40
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - name: Git objects of an earlier clone
+        continue-on-error: true
+        uses: actions/cache/restore@v4
+        with:
+          path: ${{ runner.temp }}/TauCeti/.git
+          key: tc-git-v1-none
+          restore-keys: tc-git-v1-
+      - name: Test
+        env:
+          TEST: ${{ inputs.test }}
+        run: |
+          [[ $TEST =~ ^test_[a-z_]+\.py$ ]]
+          python3 -I -X utf8 "klaus-test/$TEST"
