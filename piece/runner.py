@@ -8,14 +8,15 @@
   runner.py pack     copy the result, and nothing else, to the folder that the workflow uploads
 
 Env: ROOT (the Tau Ceti checkout: HEAD = the request, HEAD^ = its base), STATE (a private folder), OUT, NAME, MODEL, EFFORT,
-PROVER_MIN. The checks are checks/*.py beside this file, read by lessons.py.
+PROVER_MIN. The checks are checks/*.py beside this file; they and the search run in box.py, never in here: the hooks are children of Claude,
+whose environment holds its token.
 """
 import concurrent.futures as cf, fcntl, hashlib, json, os, re, shutil, signal, subprocess, sys, time
 from pathlib import Path
 
 HERE = Path(__file__).resolve().parent
 sys.path.insert(0, str(HERE))
-import lessons
+import box, lessons, near                                                      # of the last two only what loads no check and no library
 ROOT, STATE = Path(os.environ["ROOT"]), Path(os.environ["STATE"])
 W = ROOT / ".piece"
 LEAN = re.compile(r"TauCeti(/[A-Za-z_][A-Za-z0-9_']*)+\.lean")
@@ -172,7 +173,8 @@ def build(files, limit=900):
 # --- the checks that need no compiler
 def checks(files, body, old):
     """[(check, line)]; a line that starts with FAIL or ASK must be settled before the end"""
-    found, broken = lessons.open_hits(files, body, text(W / "steps.md"), old)
+    try: found, broken, _ = box.call("hits", files=files, body=body, steps=text(W / "steps.md"), old=old, memory={})
+    except Exception as e: found, broken = [], [f"NOTE could not run: the learned checks: {type(e).__name__} {e}"[:400]]
     return [(l.split()[1].strip(":"), l) for l in found] + [("checks", l) for l in broken]
 
 
@@ -185,19 +187,42 @@ def commit():
 
 
 def scripts(sha, files):
-    base, out = git("rev-parse", "HEAD^").strip(), []
-    env = ["env", f"BODYNAMES_MATHLIB={ROOT}/.lake/packages/mathlib", sys.executable, "-I", "-X", "utf8"]
-    for name, args in (("names", [HERE / "nscheck.py", base, sha]), ("imports", [HERE / "redundant_imports.py", sha, *map(module, files)])):
-        rc, o = run(env + args, 120, box=True)                          # they run git in .lake too, which the box can write
-        out += [(name, l[5:]) for l in o.split("\n") if l.startswith("WARN ")]
-        if rc != 0: out.append((name, f"could not run (exit {rc})"))
-    return out
+    """the checks that read commits, at the same time; what the description says is compared with the files when there is one"""
+    base, body = git("rev-parse", "HEAD^").strip(), W / "body.md"
+    env = ["env", f"BODYNAMES_MATHLIB={ROOT}/.lake/packages/mathlib", f"DUPCHECK_REPO={ROOT}", sys.executable, "-I", "-X", "utf8"]
+    todo = {"names": [HERE / "nscheck.py", base, sha], "imports": [HERE / "redundant_imports.py", sha, *map(module, files)]}
+    if text(body).strip() and sha != base:
+        todo |= {"hypotheses": [HERE / "q3cover.py", base, sha, body], "words": [HERE / "bodynames.py", base, sha, body],
+                 "description": [HERE / "describe.py", sha, "--base", base, "--body", body]}
+    def one(x):
+        rc, o = run(env + x[1], 120, box=True)                          # they run git in .lake too, which the box can write
+        got = [(x[0], l if l.startswith("FAIL ") else re.sub(r"^\w+ ", "", l)) for l in o.split("\n") if re.match(r"(WARN|FAIL|CONTRADICTION) ", l)]
+        return got + ([(x[0], f"could not run (exit {rc})")] if rc not in (0, 1) else [])
+    with cf.ThreadPoolExecutor() as ex: return [l for r in ex.map(one, todo.items()) for l in r]
+
+
+def close(files, old):
+    """statements of both libraries that are near ours; asked again only for a statement that changed"""
+    seen = load("near.json", {"key": "", "lines": []})
+    key = hashlib.sha256(json.dumps([[n, s] for t in files.values() for _, n, s in near.signatures(t)]).encode()).hexdigest()
+    if key != seen["key"]:
+        try: lines = box.call("near", clone=ROOT, mathlib=ROOT / ".lake/packages/mathlib", commit=git("rev-parse", "HEAD^").strip(), files=files, old=old, answered=[], theirs=[])
+        except Exception as e: return [("near", f"NOTE could not run: the search: {type(e).__name__} {e}"[:400])]
+        seen = {"key": key, "lines": lines}; save("near.json", seen)
+    said = {f"ask near {n}:" for c, n in lessons.answers(text(W / "steps.md")) if c == "near"}
+    return [("near", l) for l in seen["lines"] if not any(a in l for a in said)]
+
+
+def size(sha):
+    n = sum(int(l.split("\t")[0]) for l in git("diff", "--numstat", "HEAD^", sha, "--", "TauCeti").split("\n") if l[:1].isdigit())
+    if n <= 150 or text(W / "findings.md").strip() or ("size", "piece") in lessons.answers(text(W / "steps.md")): return []
+    return [("size", f"""ASK size: the change adds over 150 lines. Put every result that the rest does not need, and that needs nothing of the rest, into .piece/parts/<1, 2, ..>/ (files/TauCeti/.., title.txt, body.md, steps.md) and take it out here: it becomes a pull request of its own. If everything hangs together it stays one pull request: answer in .piece/steps.md: ask size piece: <what hangs on what>""")]
 
 
 def static(files):
     old = {n: git("show", "HEAD^:" + n) for n in files if git("ls-tree", "HEAD^", "--", n)}
     known = {tuple(x) for x in load("known.json", [])}
-    now = checks(files, text(W / "body.md"), old) + scripts(commit(), files)
+    sha = commit(); now = checks(files, text(W / "body.md"), old) + scripts(sha, files) + close(files, old) + size(sha)
     return [x for x in now if x not in known]
 
 
@@ -285,6 +310,7 @@ def warm():
     if not files: print("piece: no Lean file in the request"); return 1
     if not tight(): print("::error::piece: REFUSED: the box for Lean lets something out"); return 1
     save("heads.json", {n: heads(s) for n, s in files.items()})
+    box.fill(ROOT, git("rev-parse", "HEAD^").strip())                                 # for the search; in the box nothing can be fetched
     for n in files:
         if git("ls-tree", "HEAD^", "--", n): git("show", "HEAD^:" + n)                # the old side: later scripts do not fetch
     d = W / "scratch"; d.mkdir(parents=True, exist_ok=True); hints = []
@@ -300,6 +326,7 @@ def warm():
         p.unlink(); print(f"piece: first compile of file {i + 1} of {len(files)}: {secs} s, {len(errs)} message(s), {len(tries)} closed by exact?")
     old = [n for n in files if git("ls-tree", "HEAD^", "--", n)]
     save("known.json", scripts(git("rev-parse", "HEAD^").strip(), old) if old else [])
+    hints += [l for _, l in close(files, {n: git("show", "HEAD^:" + n) for n in old})]
     save("hints.json", hints)
     return 0
 
@@ -373,7 +400,8 @@ def prove():
             if time.time() - said > 180:
                 said, s = time.time(), stream(); print(f"piece: minute {(said - t0) / 60:.0f}: {s['turns']} messages, {s['tools']} tool calls, {len(load('log.json', {'hook': []})['hook'])} compiles", flush=True)
     subprocess.run(["pkill", "-KILL", "-x", "bwrap"])                                   # a compile that outlived Claude
-    files, body, _ = lessons.mend(changed(), text(W / "body.md"))
+    try: files, body, _ = box.call("mend", files=changed(), body=text(W / "body.md"))
+    except Exception as e: files, body = {}, ""; print(f"piece: the repairs could not run: {type(e).__name__}")       # klaus repairs once more
     for n, t in files.items(): (ROOT / n).write_text(t, "utf8")
     if body: (W / "body.md").write_text(body, "utf8")
     used, s, v, log = time.time() - t0, stream(), verdict(), load("log.json", {"seconds": [], "hook": [], "caught": []})
@@ -395,6 +423,7 @@ def pack():
     """the Lean files and the five texts; a file that holds the token, or anything like one, stops everything"""
     out = Path(os.environ["OUT"]); shutil.rmtree(out, ignore_errors=True)
     want = [ROOT / n for n in changed()] + [W / n for n in ("steps.md", "body.md", "title.txt", "notes.md", "unfinished.md", "result.json")]
+    want += [p for p in (W / "parts").rglob("*") if p.is_file()]
     tok = os.environ.get("CLAUDE_CODE_OAUTH_TOKEN", "").strip().encode()
     for p in want:
         if not p.is_file() or p.is_symlink(): continue
