@@ -45,6 +45,7 @@ def fill(clone, commit):
 # --- inside
 def hits(files, body, steps, old, memory):
     import lessons
+    if not any(True for _ in lessons.load()): raise RuntimeError("there is no learned check in this folder")      # nothing found by nobody is no verdict
     return [*lessons.open_hits(files, body, steps, old, memory), memory]
 
 
