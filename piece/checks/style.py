@@ -1,4 +1,4 @@
-"""The style faults that the project's own lint or a reviewer always finds: long line, blanks at the end, tab, `have _x` (first seen 2026-12-12)."""
+"""The style faults that the project's own lint or a reviewer always finds: long line, blanks at the end, tab, `have _x`."""
 import re
 level = "warn"
 fires_on = ("theorem t : True := by\n  have _h : 0 = 0 := rfl\n  trivial\n", "")
