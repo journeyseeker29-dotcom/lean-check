@@ -4,8 +4,10 @@
 # THIS REPOSITORY IS PUBLIC: logs and artifacts can be read by anyone.
 #   trigger   workflow_dispatch only, by the repository owner. Never add pull_request(_target), push, schedule or issue events.
 #   rights    no secret; the job's own token can only read.
-#   result    the report: job summary, log and artifact checks-out (report.txt, s0.log, body.md, result.json). The run is green for exit 0;
-#             red for 1 (a check fails) and 2 (something could not be checked): the number is in result.json and in the last line of the report.
+#   result    the report: job summary, log and artifact checks-out (report.txt, s0.log, body.md, result.json, setup.log). There is always a
+#             report. The run is green for exit 0; red for 1 (a check fails) and 2 (something could not be checked): the number is in
+#             result.json and in the last line of the report.
+#   time      about 6 min; the limit is long because a used-up GitHub request limit is waited out (at most 65 min), not reported as a fault.
 name: checks
 run-name: "checks | fork PR ${{ inputs.pr }} @ ${{ inputs.head }}"
 on:
@@ -25,18 +27,25 @@ permissions:
 concurrency:
   group: checks-${{ inputs.pr }}
   cancel-in-progress: true
+defaults:
+  run:
+    shell: bash
 jobs:
   checks:
     if: ${{ github.event_name == 'workflow_dispatch' && github.actor == github.repository_owner && github.triggering_actor == github.repository_owner }}
     runs-on: ubuntu-24.04
-    timeout-minutes: 45
+    timeout-minutes: 100
+    env:
+      PR: ${{ inputs.pr }}
+      HEAD: ${{ inputs.head }}
+      SELF: ${{ inputs.self }}
     steps:
       - name: Day
         id: day
         run: |
-          echo "day=$(date -u +%F)" >> "$GITHUB_OUTPUT"
-          mkdir -p "$RUNNER_TEMP/tmp"; echo "TMPDIR=$RUNNER_TEMP/tmp" >> "$GITHUB_ENV"
-      # Read only: tc-verify.yml writes this entry.
+          echo "day=$(date -u +%F)" >> "$GITHUB_OUTPUT"; mkdir -p "$RUNNER_TEMP/tmp" "$RUNNER_TEMP/out"
+          printf '%s\n' "TMPDIR=$RUNNER_TEMP/tmp" "OUT=$RUNNER_TEMP/out" >> "$GITHUB_ENV"
+      # Read only: tc-verify.yml writes this entry. Without it, or when it is of no use, setup.sh fetches everything anew.
       - name: Git objects of an earlier clone
         continue-on-error: true
         uses: actions/cache/restore@v4
@@ -52,17 +61,15 @@ jobs:
           key: open-prs-v1-${{ github.run_id }}
           restore-keys: open-prs-v1-
       - name: This repository's piece/, the clones
+        timeout-minutes: 15
         run: |
-          src=$RUNNER_TEMP/src; git init -q "$src"; git -C "$src" fetch -q --depth 1 "https://github.com/$GITHUB_REPOSITORY" "$GITHUB_SHA"
+          src=$RUNNER_TEMP/src; git init -q "$src"
+          for i in 1 2 3; do git -C "$src" fetch -q --depth 1 "https://github.com/$GITHUB_REPOSITORY" "$GITHUB_SHA" && break; sleep 5; done
           git -C "$src" checkout -q FETCH_HEAD
-          bash "$src/piece/setup.sh" "$RUNNER_TEMP/clones"; cat "$RUNNER_TEMP/clones/env" >> "$GITHUB_ENV"
+          bash "$src/piece/setup.sh" "$RUNNER_TEMP/clones" 2>&1 | tee "$OUT/setup.log"; cat "$RUNNER_TEMP/clones/env" >> "$GITHUB_ENV"
       - name: Checks and search
         env:
           GH_TOKEN: ${{ github.token }}
-          PR: ${{ inputs.pr }}
-          HEAD: ${{ inputs.head }}
-          SELF: ${{ inputs.self }}
-          OUT: ${{ runner.temp }}/out
         run: python3 -I -X utf8 "$RUNNER_TEMP/src/piece/look.py"
       - name: Keep the statements for the next run
         if: always()
@@ -71,6 +78,14 @@ jobs:
         with:
           path: ${{ runner.temp }}/tmp/piece-open-prs.json
           key: open-prs-v1-${{ github.run_id }}
+      - name: A report in any case
+        if: always()
+        run: |
+          [ ! -s "$OUT/report.txt" ] || exit 0
+          { echo "checks: ERROR - could not check: the job stopped before it had a report (no verdict). The last lines of the setup:"
+            tail -n 12 "$OUT/setup.log" 2> /dev/null || true; echo "checks: exit 2, something could not be checked"; } | tee "$OUT/report.txt"
+          jq -n --arg head "$HEAD" '{exit: 2, static: 2, head: $head}' > "$OUT/result.json"
+          printf '### fork PR %s: could not be checked\n\n````text\n%s\n````\n' "$PR" "$(cat "$OUT/report.txt")" >> "$GITHUB_STEP_SUMMARY"
       - name: Report
         if: always()
         uses: actions/upload-artifact@v4
