@@ -22,7 +22,7 @@ rc, out = sh([*PY, str(PIECE / "box.py"), "tight", clone, lib]); print(rc, out, 
 src = (PIECE / "box.py").read_text("utf8")
 holes = {"the environment of the caller": [("env=ENV)\n    if p.returncode", "env=os.environ)\n    if p.returncode")],
          "the network": [('"--unshare-all"', '"--unshare-user", "--unshare-pid", "--unshare-ipc"')],
-         "the processes": [('"--unshare-all"', '"--unshare-user", "--unshare-net"')],
+         "the processes": [('"--proc", "/proc"', '"--ro-bind", "/proc", "/proc"')],
          "the home folder": [('"--tmpfs", "/tmp"]', '"--tmpfs", "/tmp", "--ro-bind", "/home", "/home"]')],
          "a writable clone": [('cmd += ["--ro-bind", str(folder), at]', 'cmd += ["--bind", str(folder), at]')],
          "a variable": [('"--clearenv", ', '"--clearenv", "--setenv", "CANARY", os.environ.get("CANARY", "x"), ')]}
@@ -61,7 +61,7 @@ ours = {"TauCeti/New.lean": decl + " := by\n  sorry\n"}
 b0 = time.time(); lines = box.call("near", clone=clone, mathlib=lib, commit=main, files=ours, old={}, answered=[], theirs=[["#1 x", "other_name", decl[:200]]]); print(f"search in the box: {time.time() - b0:.0f} s, {len(lines)} line(s): {lines[0][:160] if lines else ''}", flush=True)
 assert any(name in l for l in lines), lines
 gone = T / "bare"; sh(["git", "init", "-q", str(gone)]); sh(["git", "-C", str(gone), "remote", "add", "origin", "https://github.com/TauCetiProject/TauCeti"])
-sh(["git", "-C", str(gone), "config", "extensions.partialClone", "origin"]); sh(["git", "-C", str(gone), "config", "core.repositoryformatversion", "1"]); sh(["git", "-C", str(gone), "config", "remote.origin.promisor", "true"])
+sh(["git", "-C", str(gone), "config", "core.repositoryformatversion", "1"]); sh(["git", "-C", str(gone), "config", "extensions.partialClone", "origin"]); sh(["git", "-C", str(gone), "config", "remote.origin.promisor", "true"])
 sh(["git", "-C", str(gone), "fetch", "-q", "--depth", "1", "--filter=blob:none", "origin", main]); b0 = time.time(); box.fill(gone, main); print(f"fill, everything missing: {time.time() - b0:.0f} s")
 n = subprocess.run(["git", "-C", str(gone), "cat-file", "--batch-all-objects", "--batch-check=%(objecttype)"], capture_output=True, text=True).stdout.count("blob"); print(n, "files"); assert n > 50_000
 print("OK", at())

@@ -8,10 +8,10 @@ SAME = "theorem {} {{α : Type*}} [MeasurableSpace α] (μ : Measure α) [IsFini
 def put(n, t): (R / n).parent.mkdir(parents=True, exist_ok=True); (R / n).write_text(t, "utf8")
 git = lambda *a: sh("git", "-C", R, "-c", "user.name=t", "-c", "user.email=t@localhost", *a)
 put("TauCeti/Old.lean", "module\n\npublic import Mathlib.X\n\n" + SAME.format("norm_integral_bound", "exact foo")); put(".lake/packages/mathlib/Mathlib/X.lean", "theorem other_thing (n : ℕ) : n + 0 = n := by simp\n"); put(".gitignore", ".lake\n.piece\n")
-sh("git", "init", "-q", R); git("add", "-A"); git("commit", "-q", "-m", "base"); put("TauCeti/New.lean", "module\n\npublic import Mathlib.X\n\n" + SAME.format("integral_norm_le", "sorry")); git("add", "-A"); git("commit", "-q", "-m", "request")
+sh("git", "init", "-q", R); git("add", "-A"); git("commit", "-q", "-m", "base"); put("TauCeti/New.lean", "module\n\npublic import Mathlib.X\n\n" + SAME.format("norm_integral_bound_le", "sorry")); git("add", "-A"); git("commit", "-q", "-m", "request")
 os.environ |= {"ROOT": str(R), "STATE": str(S), "NAME": "a-piece", "LAKE_CACHE_DIR": str(T / "cache"), "CLAUDE_CODE_OAUTH_TOKEN": "not-a-token-4711"}; S.mkdir(); (T / "cache").mkdir(); sys.path.insert(0, str(HERE)); import runner, box, lessons
 files = runner.changed(); assert list(files) == ["TauCeti/New.lean"]
-t0 = time.time(); near = runner.close(files, {}); print(f"search: {time.time() - t0:.1f} s", near); assert len(near) == 1 and "norm_integral_bound" in near[0][1] and near[0][1].startswith("ASK near")
+t0 = time.time(); near = runner.close(files, {}); print(f"search: {time.time() - t0:.1f} s", near); assert len(near) == 1 and "TauCeti/Old.lean" in near[0][1] and near[0][1].startswith("ASK near")
 t0 = time.time(); assert runner.close(files, {}) == near and time.time() - t0 < 0.5, "asked again without a changed statement"
 put(".piece/steps.md", "ask near norm_integral_bound: the hypothesis there is stronger than ours\n"); assert runner.close(files, {}) == []
 bad = next(lessons.examples(m)[0] for n, m in lessons.load() if lessons.kind(m) in ("block", "fix") and lessons.examples(m)[0][0]); f = {"TauCeti/New.lean": bad[0]}
