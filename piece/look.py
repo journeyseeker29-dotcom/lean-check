@@ -8,7 +8,7 @@ OUT: report.txt, s0.log (every check in full), body.md (the text that was checke
 Exit as s0.sh: 1 = a check fails | 2 = none fails, but something could not be checked | 0 = neither. A statement close to ours is a
 question, it never changes the exit code.
 """
-import concurrent.futures as cf, json, os, pathlib, re, shutil, subprocess, sys, time
+import concurrent.futures as cf, json, os, pathlib, re, shutil, subprocess, sys, tempfile, time
 
 HERE = pathlib.Path(__file__).resolve().parent
 sys.path.insert(0, str(HERE))                                                       # python -I leaves it out
@@ -21,7 +21,7 @@ class Stop(Exception):
     """nothing can be judged"""
 
 
-def run(cmd, timeout=1500, **kw):
+def run(cmd, timeout=5400, **kw):
     p = subprocess.run([str(c) for c in cmd], capture_output=True, timeout=timeout, **kw)
     return p.returncode, p.stdout.decode("utf8", "replace"), p.stderr.decode("utf8", "replace")
 
@@ -34,15 +34,18 @@ def git(*a):
 
 def request(pr, head):
     """the description, when the pull request is open at exactly this commit"""
-    rc, out, err = run(["gh", "api", f"repos/{FORK}/pulls/{pr}"])
-    if rc: raise Stop(f"pull request {pr} of the fork could not be read: {err.strip()[-200:]}")
-    d = json.loads(out)
+    try: d = json.loads(open_prs.gh("api", f"repos/{FORK}/pulls/{pr}"))
+    except RuntimeError as e: raise Stop(f"pull request {pr} of the fork could not be read: {e}")
     if d["state"] != "open" or d["head"]["sha"] != head: raise Stop(f"pull request {pr} of the fork is {d['state']} at {d['head']['sha']}, not open at {head}")
     return (d["body"] or "").replace("\r\n", "\n")
 
 
 def static(pr, head, body):
-    """-> (exit code of s0.sh, its lines)"""
+    """-> (exit code of s0.sh, its lines). dupcheck finds the list of all open pull requests where it would keep its own"""
+    try:
+        L = sorted(open_prs.github_list(), key=lambda r: int(r[0])); f = pathlib.Path(tempfile.gettempdir()) / f"dupcheck-open-prs.{os.getuid()}"
+        f.write_text("".join(" ".join(r) + "\n" for r in L) + f"end {len(L)}\n", "utf8")
+    except RuntimeError as e: print(f"the open list for dupcheck: {e}; it asks for itself")
     rc, out, err = run(["bash", HERE / "s0.sh", head, body], env={**os.environ, "FORK_PR": pr}, cwd=CLONE)
     log = re.search(r"; log (\S+)\s*$", out)
     if log and os.path.isfile(log[1]): shutil.copy(log[1], OUT / "s0.log")
@@ -87,7 +90,7 @@ def main():
             except Exception as e: whole, lines = False, [f"search: ERROR - {type(e).__name__}: {e}"[:500]]
             report += lines; print("\n".join(l[:600] for l in lines), flush=True)
         res["exit"] = res["static"] or (0 if whole else 2)
-    except Stop as e: report.append(f"checks: ERROR - {e} (no verdict)"); print(report[-1])
+    except Exception as e: report.append(f"checks: ERROR - {'' if isinstance(e, Stop) else type(e).__name__ + ': '}{str(e)[:500]} (no verdict)"); print(report[-1])
     end = f"checks: exit {res['exit']}, " + ("nothing fails", "a check FAILS", "something could not be checked")[res["exit"]] + f", {time.time() - T0:.0f} s"
     print(end); (OUT / "report.txt").write_text("\n".join([*report, end]) + "\n", "utf8"); (OUT / "result.json").write_text(json.dumps(res), "utf8")
     if os.environ.get("GITHUB_STEP_SUMMARY"):
