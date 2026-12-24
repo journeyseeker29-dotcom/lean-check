@@ -309,7 +309,7 @@ check("land: commit has Learn-Id", "Learn-Id: l1" in sh("git", "-C", wk, "log", 
 check("land: parent is base", sh("git", "-C", wk, "rev-parse", "HEAD~1"), BASE)
 check("land: job 2 prints its minutes", "learn: job 2 took" in out, True)
 # retry after a crash: same id again does not land twice
-e, d = env("l1"); e.update(REMOTE=str(remote), BRANCH="main", ID="l1"); widened(Path(e["ROOT"])); run(e, "pack")
+e, d = env("l1-retry"); e.update(REMOTE=str(remote), BRANCH="main", ID="l1"); widened(Path(e["ROOT"])); run(e, "pack")
 rc, out = run(e, "land")
 check("land: retry of a landed id returns the same commit", [l for l in out.split("\n") if l.startswith("learn: ")][-1], f"learn: landed {head}")
 check("land: retry did not move main", sh("git", "-C", remote, "rev-parse", "main"), head)
