@@ -34,7 +34,8 @@ def run(cmd, timeout, cwd=ROOT, box=False, data=None):
     """-> (exit code or None at the time limit, output). box: no other process is visible, and only build outputs (.lake, the cache)
     are writable. Everything that runs outside the box (git, the hooks, Claude) reads only what the box cannot write."""
     if box:
-        cmd = ["bwrap", "--ro-bind", "/", "/", "--tmpfs", "/tmp", "--bind", str(ROOT / ".lake"), str(ROOT / ".lake"),
+        dns = "/run/systemd/resolve"                                       # a read-only bind does not stop a connect to a socket in /run
+        cmd = ["bwrap", "--ro-bind", "/", "/", "--tmpfs", "/tmp", "--tmpfs", "/run", *(["--ro-bind", dns, dns] if os.path.isdir(dns) else []), "--bind", str(ROOT / ".lake"), str(ROOT / ".lake"),
                "--bind", os.environ["LAKE_CACHE_DIR"], os.environ["LAKE_CACHE_DIR"], "--dev", "/dev", "--unshare-pid", "--proc", "/proc",
                "--die-with-parent", *cmd]
     p = subprocess.Popen([str(c) for c in cmd], cwd=cwd, env=clean(), stdin=subprocess.PIPE if data else subprocess.DEVNULL,
@@ -49,7 +50,9 @@ def run(cmd, timeout, cwd=ROOT, box=False, data=None):
 def tight():
     """tried at every start: a command in the box can change nothing that is read outside it, and sees no other process"""
     spots = [ROOT / ".git" / "config", ROOT / "TauCeti" / "x", W / "x", STATE / "x", HERE / "x", Path.home() / "x"]
-    rc, out = run(["sh", "-c", 'for f; do ( : >> "$f" ) 2>/dev/null && echo "wrote $f"; done; ls /proc | grep -c "^[0-9]"', "sh", *spots], 30, box=True)
+    rc, out = run(["sh", "-c", 'for f; do ( : >> "$f" ) 2>/dev/null && echo "wrote $f"; done; '
+                   'for f in /run/docker.sock /var/run/docker.sock /run/containerd/containerd.sock; do [ -e "$f" ] && echo "wrote $f"; done; '
+                   'sudo -n true 2>/dev/null && echo "wrote as root"; ls /proc | grep -c "^[0-9]"', "sh", *spots], 30, box=True)
     n = out.split()[-1:] or ["99"]
     return "wrote" not in out and n[0].isdigit() and int(n[0]) < 8
 
@@ -82,7 +85,11 @@ def strip_comments(s):
         elif d and two == "-/": d -= 1; i += 2
         elif d: out.append("\n" * (s[i] == "\n")); i += 1
         elif two == "--": i = s.find("\n", i) if "\n" in s[i:] else len(s)
-        elif s[i] == '"' and s[i - 1:i + 2] != "'\"'":
+        elif s.startswith(("'\"'", "'\\\"'"), i): i = s.index('"', i) + 2                 # the character "
+        elif raw := re.compile(r'(?<![\w\'])r(#*)"').match(s, i):
+            j = s.find('"' + raw[1], raw.end()); j = len(s) if j < 0 else j
+            out.append('""' + "\n" * s.count("\n", i, j)); i = j + 1 + len(raw[1])
+        elif s[i] == '"':
             j = i + 1
             while j < len(s) and s[j] != '"': j += 1 + (s[j] == "\\")
             out.append('""' + "\n" * s.count("\n", i, j)); i = j + 1
