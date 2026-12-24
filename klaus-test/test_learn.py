@@ -287,7 +287,7 @@ def land_case(n, edit, before=None, hook=None):
     elif hp.exists(): hp.unlink()
     if before:
         wk = T / (n + "-main"); shutil.rmtree(wk, ignore_errors=True)
-        sh("git", "clone", "-q", remote, wk); before(wk)
+        sh("git", "clone", "-q", "--branch", "main", remote, wk); before(wk)
     e, d = env(n); e["LEARN_TEST_HASHES"] = os.environ["LEARN_TEST_HASHES"]
     e.update(REMOTE=str(remote), BRANCH="main", ID=n)
     edit(Path(e["ROOT"])); run(e, "pack")
@@ -298,7 +298,7 @@ def land_case(n, edit, before=None, hook=None):
 
 
 def main_files():
-    wk = T / "read"; shutil.rmtree(wk, ignore_errors=True); sh("git", "clone", "-q", remote, wk); return wk
+    wk = T / "read"; shutil.rmtree(wk, ignore_errors=True); sh("git", "clone", "-q", "--branch", "main", remote, wk); return wk
 
 
 last, head, out, rc = land_case("l1", widened)
@@ -360,7 +360,7 @@ mover = T / "mover"
 HOOK = f'''#!/bin/bash
 if [ ! -f "{remote}/moved-once" ]; then
   touch "{remote}/moved-once"
-  rm -rf "{mover}"; git clone -q "{remote}" "{mover}" && cd "{mover}" && echo x > raced.txt && git add -A && \\
+  rm -rf "{mover}"; git clone -q --branch main "{remote}" "{mover}" && cd "{mover}" && echo x > raced.txt && git add -A && \\
     git -c user.name=t -c user.email=t@t commit -qm race && git push -q origin HEAD:main
   exit 1
 fi
