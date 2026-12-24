@@ -356,30 +356,38 @@ check("land: refused keeps its code", last, "learn: refused:examples")
 last, head, out, rc = land_case("l8", lambda r: None)
 check("land: nothing changed = ledger", last, "learn: ledger")
 
-# push rejected once because main moved between fetch and push: a hook moves main on the first push
-mover = T / "mover"
-HOOK = f'''#!/bin/bash
-# the first push is rejected, and main moves first: a new commit is written straight into the bare repository
-if [ ! -f "{remote}/moved-once" ]; then
-  touch "{remote}/moved-once"
-  cd "{remote}"
-  old=$(git rev-parse main)
-  blob=$(echo x | git hash-object -w --stdin)
-  idx=$(mktemp); rm -f "$idx"
-  GIT_INDEX_FILE=$idx git read-tree "$old"
-  GIT_INDEX_FILE=$idx git update-index --add --cacheinfo "100644,$blob,raced.txt"
-  tree=$(GIT_INDEX_FILE=$idx git write-tree)
-  new=$(git -c user.name=t -c user.email=t@t commit-tree "$tree" -p "$old" -m race)
-  git update-ref refs/heads/main "$new" "$old"
-  exit 1
+# push rejected once because main moved between fetch and push: a git wrapper in front of PATH moves main on the first push,
+# then lets the real push run, which is rejected because it is no longer a fast-forward
+real_git = shutil.which("git")
+wrap = T / "wrap"; wrap.mkdir()
+race_hook = """#!/bin/bash
+if { [ "$3" = push ] || [ "$4" = push ]; } && ! printf '%s\n' "$@" | grep -qx -- -f; then
+  if [ ! -f "{remote}/moved-once" ]; then
+    touch "{remote}/moved-once"
+    cd "{remote}"
+    old=$({real} rev-parse main)
+    blob=$(echo x | {real} hash-object -w --stdin)
+    idx=$(mktemp); rm -f "$idx"
+    export GIT_INDEX_FILE=$idx
+    {real} read-tree "$old"
+    {real} update-index --add --cacheinfo "100644,$blob,raced.txt"
+    tree=$({real} write-tree)
+    unset GIT_INDEX_FILE
+    new=$({real} -c user.name=t -c user.email=t@t commit-tree "$tree" -p "$old" -m race)
+    {real} update-ref refs/heads/main "$new" "$old"
+    cd - > /dev/null
+  fi
 fi
-exit 0
-'''
-last, head, out, rc = land_case("l9", widened, None, HOOK)
+exec {real} "$@"
+""".replace("{remote}", str(remote)).replace("{real}", real_git)
+(wrap / "git").write_text(race_hook); (wrap / "git").chmod(0o755)
+_env_saved = dict(os.environ)
+os.environ["PATH"] = str(wrap) + os.pathsep + os.environ["PATH"]
+last, head, out, rc = land_case("l9", widened)
+os.environ.clear(); os.environ.update(_env_saved)
 wk = main_files()
 check("land: rejected push, main moved, repeated once = landed", last, f"learn: landed {head}")
 check("land: the racing commit stays", (wk / "raced.txt").exists(), True)
-(remote / "moved-once").unlink(missing_ok=True)
 
 print(f"{sum(res)} of {len(res)} pass")
 shutil.rmtree(T, ignore_errors=True)
