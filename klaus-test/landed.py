@@ -99,7 +99,7 @@ def main():
     L, idx, looked = [], [], 0
     for d in candidates():
         n = d["number"]; looked += 1
-        fs = [x["path"] for x in pr_files(n) if LEAN.fullmatch(x["path"])]
+        fs = [x["filename"] for x in pr_files(n) if LEAN.fullmatch(x["filename"])]
         body = get(f"/repos/{UP}/pulls/{n}")["body"] or ""
         if not fs or len(fs) > 4 or "Quality pass" not in body or "redteam" in body:
             print(f"landed: #{n} skipped ({len(fs)} Lean files{'' if 'Quality pass' in body else ', no Quality pass'}{', redteam' if 'redteam' in body else ''})"); continue
