@@ -1,0 +1,19 @@
+piece: new-68613
+pr: TauCetiProject/TauCeti #68613 (open, not merged)
+source commit (first and only filed commit): 403b9f8becff9fa25a97801cedf072212e5ae165  (committed 2026-12-24 08:42:56Z, PR created 08:52:52Z)
+parent = pinned base: 60d20a3f9e61779462285003ca03dae654693043  (on main; the piece was written on it)
+files: the two files the commit changes, whole, as at 403b9f8b, with the proofs of the three declarations the commit adds replaced by sorry:
+  - MeasureTheory.lintegral_rpow_enorm_mul_eq_eLpNorm_withDensity_rpow (WithDensity.lean, new)
+  - lintegral_mul_le_of_factored_weight (RubioDeFrancia.lean, new, private)
+  - TauCeti.lintegral_rpow_mul_le_of_extrapolation (RubioDeFrancia.lean, new)
+left as filed: the proof of the private lintegral_mul_rubioDeFrancia_dual_le, which the commit changed in one step (hrew) to use the new lemma.
+  It is not sorry, so the bench copy still holds that rewritten step.
+proofs already on main in these files are unchanged.
+steps.md: the step table from the writer's notes (see its header), not reconstructed.
+title.txt, body.md: the PR title and body as they are now; the PR timeline shows no edit.
+
+BENCH NOTES for a later run (not done now):
+- Pinned base: main must be read as 60d20a3f9e61779462285003ca03dae654693043 (file base here). klaus.py main() calls fetch_main and
+  Piece uses refs/remotes/origin/main, so without a pin in stub mode the bench would see a newer main.
+- #68613 is still open, so klaus search (open_statements) and dupcheck would find #68613 itself as a rival. #68613 must be left out of
+  the open pull request list in stub mode. klaus.py has no such switch today.

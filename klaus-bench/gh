@@ -1,0 +1,88 @@
+#!/usr/bin/env python3
+"""gh - the bench's made-up GitHub. First on PATH for klaus. Never calls the real gh, never uses the network.
+Every call is written to $BENCH_GH_LOG. BENCH_GH_403=<text>: the first call whose arguments contain <text> fails with HTTP 403.
+The writer (piece.yml) is played here: a dispatch of piece.yml writes the result branch wip/proved-<name>-<sha8> into the local fork."""
+import hashlib, json, os, pathlib, re, subprocess, sys, time
+
+A = sys.argv[1:]
+STATE = pathlib.Path(os.environ["BENCH_GH_STATE"]); STATE.mkdir(parents=True, exist_ok=True)
+FORK = pathlib.Path(os.environ["BENCH_FORK_GIT"])
+CASE = os.environ.get("BENCH_CASE", "")
+
+def log(extra=""):
+    with open(os.environ["BENCH_GH_LOG"], "a", encoding="utf8") as f:
+        f.write(json.dumps({"t": round(time.time(), 2), "pid": os.getpid(), "case": CASE, "args": A[:6], "note": extra}) + "\n")
+
+def out(s=""):
+    sys.stdout.write(s if s.endswith("\n") or not s else s + "\n"); sys.exit(0)
+
+def fail(msg, code=1):
+    sys.stderr.write(msg + "\n"); sys.exit(code)
+
+def opt(name, default=None):
+    return A[A.index(name) + 1] if name in A and A.index(name) + 1 < len(A) else default
+
+def git(*a, data=None, env=None, cwd=None):
+    r = subprocess.run(["git", *a], input=data, capture_output=True, cwd=cwd, env={**os.environ, **(env or {})})
+    if r.returncode: raise RuntimeError(f"git {a[0]}: " + r.stderr.decode("utf8", "replace")[-300:])
+    return r.stdout.decode("utf8", "replace")
+
+def runs():
+    f = STATE / "runs.json"
+    return json.loads(f.read_text()) if f.exists() else {}
+
+log()
+bad = os.environ.get("BENCH_GH_403", "")
+if bad and any(bad in a for a in A):
+    log("403"); fail("HTTP 403: Resource not accessible by integration (bench: made-up 403)")
+
+if A[:2] == ["workflow", "run"]:
+    fields = dict(A[i + 1].split("=", 1) for i, a in enumerate(A) if a == "-f")
+    name, sha = fields.get("name", ""), fields.get("sha", "")
+    R = runs(); rid = str(900000 + len(R) + 1)
+    R[rid] = {"name": name, "sha": sha, "title": f"piece | {name} @ {sha}", "done_at": time.time() + float(os.environ.get("BENCH_WRITER_SECONDS", "0"))}
+    (STATE / "runs.json").write_text(json.dumps(R))
+    out(f"https://github.com/made-up/lean-check/actions/runs/{rid}")
+
+if A[:2] == ["run", "list"]:
+    jq = opt("--jq", "")
+    m = re.search(r'endswith\("@ ([0-9a-f]{40})"\)', jq)
+    hit = [k for k, r in runs().items() if m and r["sha"] == m[1]]
+    out(hit[0] if hit else "")
+
+if A[:1] == ["api"] and any("/actions/runs/" in a for a in A):
+    rid = next(a for a in A if "/actions/runs/" in a).rsplit("/", 1)[1]
+    r = runs().get(rid)
+    if not r: fail("HTTP 404: Not Found")
+    done = time.time() >= r["done_at"]
+    if done and not (STATE / f"wrote-{rid}").exists():
+        (STATE / f"wrote-{rid}").write_text("1")
+        sys.path.insert(0, str(pathlib.Path(__file__).resolve().parent))
+        import writer
+        writer.play(FORK, r["name"], r["sha"], CASE, STATE)
+    jq = opt("--jq", "")
+    if "conclusion" in jq: out(("completed success " if done else "in_progress  ") + "2026-12-24T00:00:00Z")
+    out("completed" if done else "in_progress")
+
+if A[:2] == ["run", "view"]:
+    rid = A[2]
+    sha = (STATE / f"build-{rid}").read_text().strip() if (STATE / f"build-{rid}").exists() else ""
+    out(json.dumps({"displayTitle": f"tc-verify | fork PR 1 @ {sha}", "conclusion": "success", "workflowName": "tc-verify"}))
+
+if A[:2] == ["pr", "list"]:
+    out("[]" if "url" in (opt("--json", "")) else "")
+
+if A[:2] == ["pr", "create"]:
+    n = STATE / "prnum"; k = int(n.read_text()) + 1 if n.exists() else 1; n.write_text(str(k))
+    out(f"https://github.com/made-up/TauCeti/pull/{k}")
+
+if A[:1] == ["api"] and any("/git/trees/" in a for a in A):
+    out(json.dumps({"tree": []}))
+
+if A[:1] == ["api"] and "graphql" in A:
+    out("n 0")
+
+if A[:1] == ["api"]:
+    log("unhandled api"); out("{}")
+
+log("unhandled"); fail("bench gh: unhandled call " + " ".join(A[:3]))

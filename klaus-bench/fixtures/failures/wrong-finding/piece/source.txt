@@ -1,0 +1,11 @@
+piece: red-68697  (Claude's pull request: read only, never push, never comment)
+pr: TauCetiProject/TauCeti #68697
+frozen head: 5c8aff33c5bb59ea1f4e54ed0ce333b255198d93  (committed 2026-12-24 10:01:47Z; the head the 10:42Z documentation review judged)
+not frozen: 73ca9ccac706e2a672b317f9af5428b9ab8dc403, live since 10:47:10Z, "docs: state only what the theorem gives", already the fix
+parent / merge base: f55e3bd6b47cc7c07822fbe7aeca57efcf54ec92 (on main)
+files: the three files the commit changes against f55e3bd6, whole, as at 5c8aff33. Proofs kept: this is a fix input, not a new piece.
+findings: review comment 5045224950 (review 6494942566, submitted 2026-12-24 10:42:29Z, original_commit_id 5c8aff33), rubric documentation,
+  request_changes, two findings: Rational.lean:40 and Cayley.lean:102. Full text in findings-thread.md; the two lines as klaus reads them in findings.md.
+state-live.json: the state klaus fix would write for this head and these findings (since left out). klaus fix reads the live PR, so today it
+  would fetch 73ca9cca, the fix, and not this copy. A frozen fix input needs klaus to accept it in stub mode; that is not in klaus.py today.
+title.txt, body.md: the PR title and body as they are now; the PR timeline shows no edit.

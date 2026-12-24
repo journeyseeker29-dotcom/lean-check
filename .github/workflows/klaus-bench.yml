@@ -1,0 +1,40 @@
+# klaus-bench: the Klaus test bench with a made-up GitHub. Every failure path is one line, PASS or FAIL.
+#
+# THIS REPOSITORY IS PUBLIC: logs can be read by anyone. The log shows only PASS/FAIL lines and numbers.
+#   trigger   workflow_dispatch only, by the repository owner.
+#   secrets   none. No login is given to any step; gh is the bench's made-up GitHub, and the git remotes are local folders.
+#   data      the frozen bench copies only. Nothing is pushed, filed or commented on any Tau Ceti pull request.
+#   klaus     the file under test, klaus-bench/under-test/<klaus>. Swap klaus.new.py in for the final run.
+name: klaus-bench
+run-name: "klaus-bench | ${{ inputs.klaus }}"
+on:
+  workflow_dispatch:
+    inputs:
+      klaus:
+        description: file in klaus-bench/under-test/ to test (klaus.py or klaus.new.py)
+        required: false
+        default: klaus.py
+      only:
+        description: one case only (optional)
+        required: false
+        default: ""
+permissions:
+  contents: read
+jobs:
+  bench:
+    if: ${{ github.event_name == 'workflow_dispatch' && github.actor == github.repository_owner }}
+    runs-on: ubuntu-24.04
+    timeout-minutes: 60
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - name: Bench
+        env:
+          KLAUS: ${{ inputs.klaus }}
+          ONLY: ${{ inputs.only }}
+        run: |
+          [[ "$KLAUS" =~ ^klaus[a-z.]*\.py$ ]] || { echo "bench: bad klaus file name"; exit 2; }
+          args=(--klaus "klaus-bench/under-test/$KLAUS" --engine klaus-bench/under-test)
+          [ -z "$ONLY" ] || args+=(--only "$ONLY")
+          python3 -I -X utf8 klaus-bench/bench_gh.py "${args[@]}"
