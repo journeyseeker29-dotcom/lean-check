@@ -331,12 +331,12 @@ check("land: main moved in piece/ = judge again, land", last, f"learn: landed {h
 
 
 def same_file_ok(wk):
-    p = wk / "piece" / "checks" / "aaa.py"; p.write_text(p.read_text() + "\n# tail comment from main\n"); commit(wk, "same file, other place")
+    p = wk / "piece" / "checks" / "aaa.py"; p.write_text("# top comment from main\n" + p.read_text()); commit(wk, "same file, other place")
 last, head, out, rc = land_case("l4", widened, same_file_ok)
 wk = main_files()
 txt = (wk / "piece" / "checks" / "aaa.py").read_text()
 check("land: same file moved = three-way merge", last, f"learn: landed {head}")
-check("land: merge keeps both changes", "tail comment from main" in txt and "foo bar" in txt, True)
+check("land: merge keeps both changes", "top comment from main" in txt and "foo bar" in txt, True)
 
 
 def same_file_conflict(wk):
@@ -359,10 +359,18 @@ check("land: nothing changed = ledger", last, "learn: ledger")
 # push rejected once because main moved between fetch and push: a hook moves main on the first push
 mover = T / "mover"
 HOOK = f'''#!/bin/bash
+# the first push is rejected, and main moves first: a new commit is written straight into the bare repository
 if [ ! -f "{remote}/moved-once" ]; then
   touch "{remote}/moved-once"
-  rm -rf "{mover}"; git clone -q --branch main "{remote}" "{mover}" && cd "{mover}" && echo x > raced.txt && git add -A && \\
-    git -c user.name=t -c user.email=t@t commit -qm race && git push -q origin HEAD:main
+  cd "{remote}"
+  old=$(git rev-parse main)
+  blob=$(echo x | git hash-object -w --stdin)
+  idx=$(mktemp); rm -f "$idx"
+  GIT_INDEX_FILE=$idx git read-tree "$old"
+  GIT_INDEX_FILE=$idx git update-index --add --cacheinfo "100644,$blob,raced.txt"
+  tree=$(GIT_INDEX_FILE=$idx git write-tree)
+  new=$(git -c user.name=t -c user.email=t@t commit-tree "$tree" -p "$old" -m race)
+  git update-ref refs/heads/main "$new" "$old"
   exit 1
 fi
 exit 0
