@@ -16,7 +16,7 @@ on:
   workflow_dispatch:
     inputs:
       piece:
-        description: name of the stored piece (a-z, 0-9, -); a fix of pull request n is called fix-n
+        description: name of the stored piece (a-z, 0-9, -, at most 60); a fix of pull request n is called fix-n
         required: true
       command:
         description: empty = everything; check; looked; fix <n>; fix <n> check; fix <n> looked
@@ -57,7 +57,7 @@ jobs:
           HAVE_STORE: ${{ secrets.KLAUS_STORE != '' }}
         run: |
           refuse() { echo "refused=1" >> "$GITHUB_OUTPUT"; echo "::error::klaus: REFUSED: $1"; exit 1; }
-          [[ "$PIECE" =~ ^[a-z0-9][a-z0-9-]{0,80}$ ]] || refuse "malformed name"
+          [[ "$PIECE" =~ ^[a-z0-9][a-z0-9-]{0,59}$ ]] || refuse "malformed name"
           [[ "$COMMAND" =~ ^(check|looked|fix\ [1-9][0-9]{0,6}(\ (check|looked))?)?$ ]] || refuse "unknown command"
           n=${COMMAND#fix }; n=${n%% *}
           if [[ "$COMMAND" == fix* || "$PIECE" =~ ^fix-[0-9]+$ ]]; then [[ "$COMMAND" == fix* && "$PIECE" = "fix-$n" ]] || refuse "a fix of pull request n has the name fix-n and the command fix n"; fi

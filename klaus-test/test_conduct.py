@@ -18,11 +18,11 @@ SAY = ["python3", "-I", "{private}/say.py", "{subject}", "{text}"]
     c = json.loads(pathlib.Path(os.environ["PIECE_CONF"]).read_text()); here = pathlib.Path(__file__).parent
     with (T / "calls").open("a") as f: f.write(json.dumps([sys.argv[1:], float(os.environ["KLAUS_MINUTES"])]) + "\\n")
     d = pathlib.Path(c["work"]) / os.environ["PIECE"]; (d / ".piece").mkdir(parents=True, exist_ok=True)
-    print("{SECRET} : 1 = 1"); print("Claude writes: {RUN}123"); print("again {RUN}123 and https://github.com/some-owner/private/actions/runs/9", flush=True)
+    print("{SECRET} : 1 = 1"); print("Claude writes: {RUN}123"); print("again {RUN}123 and https://github.com/some-owner/private/actions/runs/9"); print("my login is", os.environ["GH_TOKEN"], flush=True)
     assert c["stub"] is True and c["on"] is False and not (here / "checks/old_copy.py").exists() and (here / "checks").is_dir() and (here.parent / "gate-rules.json").is_file() and (here / "s0.sh").is_file()
     said = subprocess.run(["git", "credential", "fill"], input="protocol=https\\nhost=github.com\\n\\n", capture_output=True, text=True).stdout; assert "password={LOGIN}" in said, said
     said = subprocess.run(["git", "credential", "fill"], input="protocol=https\\nhost=example.org\\n\\n", capture_output=True, text=True); assert "{LOGIN}" not in said.stdout, "another host gets the login"
-    for a in (["run", "view", "5", "-R", os.environ["GITHUB_REPOSITORY"], "--log"], ["run", "list", "-R", os.environ["GITHUB_REPOSITORY"]], ["api", "repos/some-owner/some-ci/actions/runs/7", "--jq", ".status"],
+    for a in (["run", "view", "5", "-R", os.environ["GITHUB_REPOSITORY"], "--log"], ["run", "list", "-R", os.environ["GITHUB_REPOSITORY"]], ["api", "repos/some-owner/some-ci/actions/runs/7", "--jq", ".status"], ["api", "-i", "repos/some-owner/some-ci/actions/workflows/klaus.yml/runs?per_page=100"],
               ["run", "view", "404", "-R", os.environ["GITHUB_REPOSITORY"]], ["pr", "create", "--title", "a b"], ["api", "repos/some-owner/other/pulls/1"], ["workflow", "run", "piece.yml", "-R", os.environ["GITHUB_REPOSITORY"]]):
         subprocess.run(["gh", *a], check=True, capture_output=True)
     if what == "sleep": time.sleep(300)
@@ -96,7 +96,7 @@ def case(name, plan, command="", stored=True, how="run", piece="a-piece", starte
 
 
 code, slept, calls, starts, log, board = case("all in one go", [0]); assert (code, slept, starts, board) == (0, [], [], "") and calls[0][0] == ["a-piece"] and 325 < calls[0][1] <= 330 and SECRET in log
-who = [l.split()[0] for l in (T / "gh.log").read_text().splitlines()]; print("    asked with:", who); assert who == [READ, READ, READ, READ, LOGIN, LOGIN, LOGIN, LOGIN]
+who = [l.split()[0] for l in (T / "gh.log").read_text().splitlines()]; print("    asked with:", who); assert who == [READ] * 5 + [LOGIN] * 4 and "my login is ***" in log and LOGIN not in log
 code, slept, calls, *_ = case("a person has looked", [2, 0], "looked"); assert code == 0 and slept == [180] and [c[0] for c in calls] == [["a-piece", "looked"], ["a-piece"]]
 code, slept, calls, starts, log, board = case("never a verdict", [2] * 9); assert code == 2 and slept == [180, 540, 1620] and len(calls) == 4 and not starts and "a person must look" in board
 soon = time.strftime("%H:%M:%SZ", time.gmtime(time.time() + 900)); code, slept, *_ = case("GitHub's limit", [[3, f"limit used up, run the same command again after {soon}"], 0]); assert code == 0 and 880 < slept[0] <= 900

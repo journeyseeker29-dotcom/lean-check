@@ -42,10 +42,12 @@ def say(text):
 
 
 KEEP, LOCK = [], threading.Lock()                                                   # what is said before the folder of the piece is here
+HIDE = [v.encode() for v in (os.environ.get("GH_TOKEN", ""), os.environ.get("READ_TOKEN", "")) if len(v) > 7]
 
 
 def note(data):
-    """into the private log"""
+    """into the private log, without a login should a program ever print one"""
+    for v in HIDE: data = data.replace(v, b"***")
     with LOCK:
         KEEP.append(data)
         if not (K / "work" / PIECE).is_dir(): return
