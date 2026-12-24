@@ -9,8 +9,10 @@
 #             network, home or token. Its stream stays in a file that is neither printed nor uploaded.
 #   job land  on a machine of its own, without Claude and without a login. It reads the artifact itself: only piece/checks/*.py
 #             and piece/guide.md, plain files, no new folder; old examples of fires_on / silent_on all still there, in order;
-#             the new mistake among the added examples when a check changed; the selftest in the box. Then it commits with the
-#             repository's own short-lived token to the branch learn/landed-<id>. It never pushes to main and never forces.
+#             the new mistake among the added examples when a check changed; the selftest in the box; the word filter and the
+#             code rule on every changed check. Then it puts a passed result on main ITSELF with the repository's own short-lived
+#             token (contents: write): fast-forward, or a rebase / three-way merge of exactly the judged files, never force.
+#             Last line of the log: "learn: landed <sha>" | "learn: ledger" | "learn: refused:<code>". No such line = run failed.
 #   log       numbers, codes and links only: no finding text, no piece text.
 name: klaus-learn
 run-name: "klaus-learn | ${{ inputs.id }} (${{ inputs.kind }})"
@@ -33,9 +35,6 @@ on:
         required: true
 permissions:
   contents: read
-concurrency:
-  group: klaus-learn-${{ inputs.id }}
-  cancel-in-progress: false
 defaults:
   run:
     shell: bash
@@ -43,7 +42,7 @@ jobs:
   learn:
     if: ${{ github.event_name == 'workflow_dispatch' && github.actor == github.repository_owner && github.triggering_actor == github.repository_owner }}
     runs-on: ubuntu-24.04
-    timeout-minutes: 60
+    timeout-minutes: 20
     permissions:
       contents: read
     outputs:
@@ -54,6 +53,8 @@ jobs:
       BASE: ${{ inputs.base }}
       CASE: ${{ inputs.case }}
     steps:
+      - name: Job clock
+        run: 'echo "JOB_T0=$(date +%s)" >> "$GITHUB_ENV"'
       - name: Input check
         env:
           HAVE_CLAUDE: ${{ secrets.CLAUDE_CODE_OAUTH_TOKEN != '' }}
@@ -106,7 +107,7 @@ jobs:
       - name: Claude learns
         env:
           CLAUDE_CODE_OAUTH_TOKEN: ${{ secrets.CLAUDE_CODE_OAUTH_TOKEN }}
-          LEARN_MIN: "30"
+          LEARN_MIN: "12"
         run: |
           rc=0; python3 -I -X utf8 "$RUNNER_TEMP/learnrun.py" learn || rc=$?
           echo "learn: exit $rc"
@@ -125,11 +126,14 @@ jobs:
           path: ${{ runner.temp }}/learn-out
           if-no-files-found: error
           retention-days: 3
+      - name: Minutes of job 1
+        if: always()
+        run: 'echo "learn: job 1 took $(( ($(date +%s) - ${JOB_T0:-$(date +%s)}) / 60 )) min"'
   land:
     needs: learn
     if: ${{ always() && needs.learn.result == 'success' && github.event_name == 'workflow_dispatch' && github.actor == github.repository_owner && github.triggering_actor == github.repository_owner }}
     runs-on: ubuntu-24.04
-    timeout-minutes: 30
+    timeout-minutes: 10
     permissions:
       contents: write
     env:
@@ -167,35 +171,16 @@ jobs:
           elif [ -f "$SRC/piece/landed.py" ]; then python3 -I -X utf8 "$SRC/piece/landed.py" "$LANDED" > /dev/null 2>&1 || true
           fi
           [ -s "$LANDED" ] || { echo "::error::learn: REFUSED: no landed.json for the selftest"; exit 1; }
-      - name: Compare, test
-        id: judge
-        run: |
-          out=$(python3 -I -X utf8 "$RUNNER_TEMP/learnrun.py" judge) || true
-          echo "$out" | grep -E '^learn: (commit|nothing|ledger|refused)' || { echo "::error::learn: judge gave no answer"; exit 1; }
-          word=$(echo "$out" | sed -nE 's/^learn: (commit|nothing|ledger|refused).*/\1/p' | tail -1)
-          echo "word=$word" >> "$GITHUB_OUTPUT"
-          echo "learn: decision $word"
-          [ "$word" != refused ]
-      - name: One commit to learn/landed-<id>
-        if: steps.judge.outputs.word == 'commit'
+      - name: Job clock
+        run: 'echo "JOB_T0=$(date +%s)" >> "$GITHUB_ENV"'
+      - name: Judge, and land a passed result on main
         env:
-          TOKEN: ${{ github.token }}
+          PUSH_TOKEN: ${{ github.token }}
         run: |
-          cd "$TREE"
-          git init -q .; git fetch -q --depth 1 "https://github.com/$GITHUB_REPOSITORY" "$BASE"
-          git read-tree "$BASE"
-          while IFS= read -r p; do
-            git update-index --add --cacheinfo "100644,$(git hash-object -w --no-filters "$p"),$p"
-          done < <(python3 -I -c 'import json,sys; print("\n".join(json.load(open(sys.argv[1]))))' "$STATE/changed.json")
-          export GIT_AUTHOR_NAME="github-actions[bot]" GIT_AUTHOR_EMAIL="41898282+github-actions[bot]@users.noreply.github.com"
-          export GIT_COMMITTER_NAME="$GIT_AUTHOR_NAME" GIT_COMMITTER_EMAIL="$GIT_AUTHOR_EMAIL"
-          new=$(printf 'learn %s: checks and guide after a %s\n' "$ID" "$KIND" | git commit-tree "$(git write-tree)" -p "$BASE")
-          if git ls-remote --exit-code "https://github.com/$GITHUB_REPOSITORY" "refs/heads/learn/landed-$ID" > /dev/null 2>&1; then
-            echo "::error::learn: REFUSED: learn/landed-$ID exists already"; exit 1
-          fi
-          git -c credential.helper= -c credential.helper='!f() { echo username=x-access-token; echo "password=$TOKEN"; }; f' \
-            push -q "https://github.com/$GITHUB_REPOSITORY" "$new:refs/heads/learn/landed-$ID"
-          echo "learn: committed $new on learn/landed-$ID"
-      - name: Ledger row needed
-        if: steps.judge.outputs.word == 'ledger'
-        run: 'echo "learn: nothing changed, decision ledger (the conductor writes the ledger row if the finding stands)"'
+          export REMOTE="https://github.com/$GITHUB_REPOSITORY" BRANCH=main
+          rc=0; python3 -I -X utf8 "$RUNNER_TEMP/learnrun.py" land > "$RUNNER_TEMP/land.log" 2>&1 || rc=$?
+          grep -E '^learn: ' "$RUNNER_TEMP/land.log" || true
+          last=$(grep -E '^learn: ' "$RUNNER_TEMP/land.log" | tail -1)
+          if [[ "$last" =~ ^learn:\ (landed\ [0-9a-f]{40}|ledger|refused:[a-z]+)$ ]]; then exit 0; fi
+          echo "::error::learn: no answer line (exit $rc): the run failed and is retried, no ledger row"
+          exit 1
