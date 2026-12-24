@@ -1,0 +1,201 @@
+# The learn job of Klaus (DESIGN point 10): after every fix and every conflict, the learned checks and the guide learn from it.
+#
+# THIS REPOSITORY IS PUBLIC: logs and artifacts can be read by anyone.
+#   trigger   workflow_dispatch only, by the repository owner. Never add pull_request(_target), push, schedule or issue events.
+#   case      branch learn/<id> of this repository: one commit on <base>, adding only .learn/case.json (the findings and the
+#             new mistake as examples). The conductor writes it.
+#   job learn holds CLAUDE_CODE_OAUTH_TOKEN, in one step, and no GitHub login. Claude has Read, Edit, Write, Grep and Glob and no
+#             shell; it may write only piece/checks/*.py and piece/guide.md. After every save the selftest runs in a box without
+#             network, home or token. Its stream stays in a file that is neither printed nor uploaded.
+#   job land  on a machine of its own, without Claude and without a login. It reads the artifact itself: only piece/checks/*.py
+#             and piece/guide.md, plain files, no new folder; old examples of fires_on / silent_on all still there, in order;
+#             the new mistake among the added examples when a check changed; the selftest in the box. Then it commits with the
+#             repository's own short-lived token to the branch learn/landed-<id>. It never pushes to main and never forces.
+#   log       numbers, codes and links only: no finding text, no piece text.
+name: klaus-learn
+run-name: "klaus-learn | ${{ inputs.id }} (${{ inputs.kind }})"
+on:
+  workflow_dispatch:
+    inputs:
+      id:
+        description: id of this learn run (a-z, 0-9, -)
+        required: true
+      kind:
+        description: fix or conflict
+        required: true
+        type: choice
+        options: [fix, conflict]
+      base:
+        description: the exact 40-character commit of this repository whose piece/ is learned from
+        required: true
+      case:
+        description: the exact 40-character head of branch learn/<id>
+        required: true
+permissions:
+  contents: read
+concurrency:
+  group: klaus-learn-${{ inputs.id }}
+  cancel-in-progress: false
+defaults:
+  run:
+    shell: bash
+jobs:
+  learn:
+    if: ${{ github.event_name == 'workflow_dispatch' && github.actor == github.repository_owner && github.triggering_actor == github.repository_owner }}
+    runs-on: ubuntu-24.04
+    timeout-minutes: 60
+    permissions:
+      contents: read
+    outputs:
+      decision: ${{ steps.pack.outputs.decision }}
+    env:
+      ID: ${{ inputs.id }}
+      KIND: ${{ inputs.kind }}
+      BASE: ${{ inputs.base }}
+      CASE: ${{ inputs.case }}
+    steps:
+      - name: Input check
+        env:
+          HAVE_CLAUDE: ${{ secrets.CLAUDE_CODE_OAUTH_TOKEN != '' }}
+        run: |
+          refuse() { echo "::error::learn: REFUSED: $1"; exit 1; }
+          [[ "$ID" =~ ^[a-z0-9][a-z0-9-]{0,60}$ ]] || refuse "malformed id"
+          [[ "$KIND" =~ ^(fix|conflict)$ ]] || refuse "kind must be fix or conflict"
+          [[ "$BASE" =~ ^[0-9a-f]{40}$ ]] && [[ "$CASE" =~ ^[0-9a-f]{40}$ ]] || refuse "base and case must be full 40-character commit ids"
+          [ "$HAVE_CLAUDE" = true ] || refuse "secret CLAUDE_CODE_OAUTH_TOKEN is missing"
+          live=$(git ls-remote "https://github.com/$GITHUB_REPOSITORY" "refs/heads/learn/$ID" | cut -f1)
+          [ "$live" = "$CASE" ] || refuse "the case branch is not at the sha given"
+          {
+            echo "SRC=$RUNNER_TEMP/src"; echo "ROOT=$RUNNER_TEMP/root"; echo "STATE=$RUNNER_TEMP/learn-state"
+            echo "OUT=$RUNNER_TEMP/learn-out"; echo "LANDED=$RUNNER_TEMP/landed/landed.json"
+          } >> "$GITHUB_ENV"
+          mkdir -p "$RUNNER_TEMP/learn-state" "$RUNNER_TEMP/landed"
+      - name: bubblewrap, Claude Code
+        run: |
+          { command -v bwrap || { sudo apt-get update -q; sudo apt-get install -y -q bubblewrap; }; } > "$RUNNER_TEMP/apt.log" 2>&1
+          npm install -g --no-fund --no-audit --prefix "$HOME/.npm-global" @anthropic-ai/claude-code@2.1.354 > "$RUNNER_TEMP/npm.log" 2>&1 \
+            || { tail -5 "$RUNNER_TEMP/npm.log"; exit 1; }
+          sudo sysctl -q -w kernel.apparmor_restrict_unprivileged_userns=0 || true
+          echo "$HOME/.npm-global/bin" >> "$GITHUB_PATH"
+      - name: Base and case, no credentials kept
+        run: |
+          git init -q "$SRC"
+          git -C "$SRC" fetch -q --depth 2 "https://github.com/$GITHUB_REPOSITORY" "$BASE" "$CASE"
+          [ "$(git -C "$SRC" rev-parse "$BASE")" = "$BASE" ] || { echo "::error::learn: REFUSED: base not found"; exit 1; }
+          [ "$(git -C "$SRC" rev-parse "$CASE^")" = "$BASE" ] || { echo "::error::learn: REFUSED: the case is not one commit on base"; exit 1; }
+          git -C "$SRC" diff --no-renames --raw "$BASE" "$CASE" > "$RUNNER_TEMP/case.txt"
+          grep -qxE ':000000 100644 0+ [0-9a-f]+ A\t\.learn/case\.json' "$RUNNER_TEMP/case.txt" \
+            || { echo "::error::learn: REFUSED: the case commit adds something else than .learn/case.json"; exit 1; }
+          git -C "$SRC" checkout -q --detach "$BASE"
+          git clone -q --no-hardlinks "$SRC" "$ROOT"
+          git -C "$ROOT" checkout -q --detach "$CASE"
+          python3 -I -c 'import json,os,sys; d=json.load(open(sys.argv[1])); sys.exit(0 if d.get("kind")==os.environ["KIND"] else 1)' \
+            "$ROOT/.learn/case.json" || { echo "::error::learn: REFUSED: the case is unreadable or of another kind"; exit 1; }
+          [ -f "$SRC/piece/lessons.py" ] || { echo "::error::learn: REFUSED: no piece/lessons.py at base"; exit 1; }
+          cp "$SRC/piece/learnrun.py" "$RUNNER_TEMP/learnrun.py"      # the runner of BASE, outside the tree Claude can reach
+      - name: landed.json for the selftest
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          if [ -f "$SRC/piece/landed.json" ]; then cp "$SRC/piece/landed.json" "$LANDED"
+          elif [ -f "$SRC/piece/landed.py" ]; then python3 -I -X utf8 "$SRC/piece/landed.py" "$LANDED" > /dev/null 2>&1 || true
+          fi
+          [ -s "$LANDED" ] || { echo "::error::learn: REFUSED: no landed.json for the selftest"; exit 1; }
+          echo "learn: landed.json ready"
+      # The ONLY step with the Claude token. It prints numbers.
+      - name: Claude learns
+        env:
+          CLAUDE_CODE_OAUTH_TOKEN: ${{ secrets.CLAUDE_CODE_OAUTH_TOKEN }}
+          LEARN_MIN: "30"
+        run: |
+          rc=0; python3 -I -X utf8 "$RUNNER_TEMP/learnrun.py" learn || rc=$?
+          echo "learn: exit $rc"
+          exit "$rc"
+      - name: Hand over the changed checks and guide
+        id: pack
+        if: always()
+        run: |
+          python3 -I -X utf8 "$RUNNER_TEMP/learnrun.py" pack
+          echo "decision=packed" >> "$GITHUB_OUTPUT"
+      - name: Upload
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: learn-out
+          path: ${{ runner.temp }}/learn-out
+          if-no-files-found: error
+          retention-days: 3
+  land:
+    needs: learn
+    if: ${{ always() && needs.learn.result == 'success' && github.event_name == 'workflow_dispatch' && github.actor == github.repository_owner && github.triggering_actor == github.repository_owner }}
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    permissions:
+      contents: write
+    env:
+      ID: ${{ inputs.id }}
+      KIND: ${{ inputs.kind }}
+      BASE: ${{ inputs.base }}
+      CASE: ${{ inputs.case }}
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          name: learn-out
+          path: ${{ runner.temp }}/learn-out
+      - name: bubblewrap
+        run: |
+          { command -v bwrap || { sudo apt-get update -q; sudo apt-get install -y -q bubblewrap; }; } > "$RUNNER_TEMP/apt.log" 2>&1
+          sudo sysctl -q -w kernel.apparmor_restrict_unprivileged_userns=0 || true
+      - name: Base and case, the runner of base
+        run: |
+          [[ "$ID" =~ ^[a-z0-9][a-z0-9-]{0,60}$ ]] && [[ "$BASE" =~ ^[0-9a-f]{40}$ ]] && [[ "$CASE" =~ ^[0-9a-f]{40}$ ]] \
+            || { echo "::error::learn: REFUSED: malformed input"; exit 1; }
+          SRC=$RUNNER_TEMP/src; git init -q "$SRC"
+          git -C "$SRC" fetch -q --depth 2 "https://github.com/$GITHUB_REPOSITORY" "$BASE" "$CASE"
+          git -C "$SRC" checkout -q --detach "$BASE"
+          {
+            echo "SRC=$SRC"; echo "STATE=$RUNNER_TEMP/land-state"; echo "TREE=$RUNNER_TEMP/tree"; echo "ART=$RUNNER_TEMP/learn-out"
+            echo "LANDED=$RUNNER_TEMP/landed/landed.json"
+          } >> "$GITHUB_ENV"
+          mkdir -p "$RUNNER_TEMP/land-state" "$RUNNER_TEMP/landed"
+          cp "$SRC/piece/learnrun.py" "$RUNNER_TEMP/learnrun.py"
+      - name: landed.json for the selftest
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          if [ -f "$SRC/piece/landed.json" ]; then cp "$SRC/piece/landed.json" "$LANDED"
+          elif [ -f "$SRC/piece/landed.py" ]; then python3 -I -X utf8 "$SRC/piece/landed.py" "$LANDED" > /dev/null 2>&1 || true
+          fi
+          [ -s "$LANDED" ] || { echo "::error::learn: REFUSED: no landed.json for the selftest"; exit 1; }
+      - name: Compare, test
+        id: judge
+        run: |
+          out=$(python3 -I -X utf8 "$RUNNER_TEMP/learnrun.py" judge) || true
+          echo "$out" | grep -E '^learn: (commit|nothing|ledger|refused)' || { echo "::error::learn: judge gave no answer"; exit 1; }
+          word=$(echo "$out" | sed -nE 's/^learn: (commit|nothing|ledger|refused).*/\1/p' | tail -1)
+          echo "word=$word" >> "$GITHUB_OUTPUT"
+          echo "learn: decision $word"
+          [ "$word" != refused ]
+      - name: One commit to learn/landed-<id>
+        if: steps.judge.outputs.word == 'commit'
+        env:
+          TOKEN: ${{ github.token }}
+        run: |
+          cd "$TREE"
+          git init -q .; git fetch -q --depth 1 "https://github.com/$GITHUB_REPOSITORY" "$BASE"
+          git read-tree "$BASE"
+          while IFS= read -r p; do
+            git update-index --add --cacheinfo "100644,$(git hash-object -w --no-filters "$p"),$p"
+          done < <(python3 -I -c 'import json,sys; print("\n".join(json.load(open(sys.argv[1]))))' "$STATE/changed.json")
+          export GIT_AUTHOR_NAME="github-actions[bot]" GIT_AUTHOR_EMAIL="41898282+github-actions[bot]@users.noreply.github.com"
+          export GIT_COMMITTER_NAME="$GIT_AUTHOR_NAME" GIT_COMMITTER_EMAIL="$GIT_AUTHOR_EMAIL"
+          new=$(printf 'learn %s: checks and guide after a %s\n' "$ID" "$KIND" | git commit-tree "$(git write-tree)" -p "$BASE")
+          if git ls-remote --exit-code "https://github.com/$GITHUB_REPOSITORY" "refs/heads/learn/landed-$ID" > /dev/null 2>&1; then
+            echo "::error::learn: REFUSED: learn/landed-$ID exists already"; exit 1
+          fi
+          git -c credential.helper= -c credential.helper='!f() { echo username=x-access-token; echo "password=$TOKEN"; }; f' \
+            push -q "https://github.com/$GITHUB_REPOSITORY" "$new:refs/heads/learn/landed-$ID"
+          echo "learn: committed $new on learn/landed-$ID"
+      - name: Ledger row needed
+        if: steps.judge.outputs.word == 'ledger'
+        run: echo "learn: nothing changed; the conductor writes the ledger row if the finding stands (decision ledger)"
