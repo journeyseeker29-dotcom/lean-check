@@ -143,9 +143,12 @@ jobs:
             if printf '%s' "$AREA" | grep -Eq '^fix[0-9]{1,7}$'; then args+=(--pr "${AREA#fix}"); fi
           else
             # any1, any2, ...: the worker's own free choice (an empty --roadmap-only); the number only keeps runs apart
-            only=$AREA; if printf '%s' "$AREA" | grep -Eq '^any[0-9]{1,2}$'; then only=; fi
+            only=$AREA; wid=(); if printf '%s' "$AREA" | grep -Eq '^any[0-9]{1,2}$'; then only=; wid=(--worker-id "worker${AREA#any}"); fi
+            # Each run is alone on its machine, so all would call themselves worker1, and the claims store would take
+            # another run's claim for its own (two runs then prove the same target). Hence one official id per run number.
             args=(--only roadmap --roadmap-only "$only" --max-open-prs 200 --self-tested --agent claude --author-model "$MODEL" --author-effort "$EFFORT" --quota-cmd "echo claude")
             if [ -z "$only" ] && [ -n "$SKIP" ]; then args+=(--roadmap-skip "$SKIP"); fi
+            args+=("${wid[@]}")
             [ "$INSTRUCTIONS" = true ] && args+=(--extra-roadmap-prompt "$(cat "$RUNNER_TEMP/worker/new-pr-prompt.txt")")
           fi
           [ "$DRY" = true ] && args+=(--dry-run)
