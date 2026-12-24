@@ -1,4 +1,4 @@
-# Up to 3 reviews in ONE job: the same dry run as review.yml (same reviewrun.py, same engine, same rules), for private
+# Up to 6 reviews in ONE job: the same dry run as review.yml (same reviewrun.py, same engine, same rules), for private
 # reviews of pull requests INSIDE OUR FORK only. A review mostly waits for the model, and only 20 jobs run at once.
 #
 # NOTHING IS WRITTEN TO TauCetiProject: this file accepts no other repository than <owner of this repository>/TauCeti, and
@@ -8,14 +8,14 @@
 #               schedule or issue events: the job holds a subscription token.
 #   secret      CLAUDE_CODE_OAUTH_TOKEN goes to ONE step (the reviews). No `set -x`, no env dump.
 #   separate    every review has its own HOME, work and output folder: reviewrun.py deletes its credential copy at the end.
-#   result      artifacts review-out-1 .. review-out-3, in the order of `items`; judge each by its own result.json.
+#   result      artifacts review-out-1 .. review-out-6, in the order of `items`; judge each by its own result.json.
 name: tauceti-review-many
 run-name: "review many | ${{ inputs.tag }}"
 on:
   workflow_dispatch:
     inputs:
       items:
-        description: "1 to 3 of <pull request>:<40-hex head>:<rubrics joined by +, or empty>, separated by blanks"
+        description: "1 to 6 of <pull request>:<40-hex head>:<rubrics joined by +, or empty>, separated by blanks"
         required: true
       tag:
         description: name the client gives this run to find it again
@@ -38,7 +38,7 @@ jobs:
         run: |
           refuse() { echo "::error::review: REFUSED: $1"; exit 1; }
           one='[0-9]{1,9}:[0-9a-f]{40}:([a-z][a-z-]*([+][a-z][a-z-]*)*)?'
-          [[ "$ITEMS" =~ ^$one(\ $one){0,2}$ ]] || refuse "malformed items"
+          [[ "$ITEMS" =~ ^$one(\ $one){0,5}$ ]] || refuse "malformed items"
           [[ "$TAG_INPUT" =~ ^[A-Za-z0-9._-]{1,60}$ ]] || refuse "malformed tag"
           [ "$HAVE_TOKEN" = true ] || refuse "the repository secret CLAUDE_CODE_OAUTH_TOKEN is missing or empty"
           echo "JOB_START=$(date +%s)" >> "$GITHUB_ENV"
@@ -74,3 +74,6 @@ jobs:
       - { name: Upload 1, if: always(), uses: actions/upload-artifact@v4, with: { name: review-out-1, path: "${{ runner.temp }}/review-out-1", if-no-files-found: warn, retention-days: 3 } }
       - { name: Upload 2, if: always(), uses: actions/upload-artifact@v4, with: { name: review-out-2, path: "${{ runner.temp }}/review-out-2", if-no-files-found: ignore, retention-days: 3 } }
       - { name: Upload 3, if: always(), uses: actions/upload-artifact@v4, with: { name: review-out-3, path: "${{ runner.temp }}/review-out-3", if-no-files-found: ignore, retention-days: 3 } }
+      - { name: Upload 4, if: always(), uses: actions/upload-artifact@v4, with: { name: review-out-4, path: "${{ runner.temp }}/review-out-4", if-no-files-found: ignore, retention-days: 3 } }
+      - { name: Upload 5, if: always(), uses: actions/upload-artifact@v4, with: { name: review-out-5, path: "${{ runner.temp }}/review-out-5", if-no-files-found: ignore, retention-days: 3 } }
+      - { name: Upload 6, if: always(), uses: actions/upload-artifact@v4, with: { name: review-out-6, path: "${{ runner.temp }}/review-out-6", if-no-files-found: ignore, retention-days: 3 } }
