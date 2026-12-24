@@ -1,0 +1,77 @@
+--- open_prs.pc.py	2026-12-24 14:59:43.537794045 +0200
++++ open_prs.leancheck.py	2026-12-24 14:59:35.865793089 +0200
+@@ -5,15 +5,18 @@
+   rows(clone, main) -> [(where, name, signature)]      where = "#<number> <author>" or "forge <number> <author>"
+   open_prs.py <clone> <main>                           refresh and print the counts
+ """
+-import concurrent.futures as cf, json, os, pathlib, pickle, re, subprocess, sys, tempfile, time, urllib.request
++import concurrent.futures as cf, functools, json, os, pathlib, re, subprocess, sys, tempfile, threading, time, urllib.request
+ import near
+ 
+ UP = "TauCetiProject/TauCeti"; FORGE = f"https://git.taucetiproject.org/api/v1/repos/{UP}"
+-KEEP = pathlib.Path(tempfile.gettempdir()) / "piece-open-prs.pkl"; FRESH = 1200          # one reading of the lists serves 20 minutes
++KEEP = pathlib.Path(tempfile.gettempdir()) / "piece-open-prs.json"; FRESH = 1200         # one reading of the lists serves 20 minutes; plain data, no pickle: a cache may bring it
+ Q = ('query($endCursor:String){repository(owner:"TauCetiProject",name:"TauCeta"){pullRequests(states:OPEN,first:100,after:$endCursor)'
+      '{totalCount pageInfo{hasNextPage endCursor} nodes{number headRefOid author{login}}}}}').replace("TauCeta", "TauCeti")
+ 
+ 
++ONCE = threading.Lock()
++
++
+ def git(c, *a, data=None, check=True):
+     p = subprocess.run(["git", "-C", c, *a], input=data, capture_output=True, timeout=600)
+     if check and p.returncode: raise RuntimeError(f"git {a[0]}: {p.stderr.decode('utf8', 'replace')[-300:]}")
+@@ -29,11 +32,29 @@
+             time.sleep(3 * (i + 1))
+ 
+ 
++def gh(*a, most=3900):
++    """what gh prints. A used-up request limit is waited out (at most `most` seconds), any other failure is tried three times"""
++    t0, bad = time.time(), 0
++    while True:
++        p = subprocess.run(["gh", *a], capture_output=True, timeout=600)
++        if not p.returncode: return p.stdout.decode("utf8")
++        e = p.stderr.decode("utf8", "replace").strip()
++        if re.search(r"rate limit|HTTP 429", e, re.I) and time.time() - t0 < most: print("GitHub's request limit is used up, waiting", flush=True); time.sleep(120); continue
++        bad += 1
++        if bad == 3 or "HTTP 404" in e: raise RuntimeError(e[-300:])
++        time.sleep(5 * bad)
++
++
+ def github_list():
+-    p = subprocess.run(["gh", "api", "graphql", "--paginate", "-f", "query=" + Q, "--jq", ".data.repository.pullRequests | "
+-                        r'"n \(.totalCount)", (.nodes[] | "\(.number) \(.headRefOid) \(.author.login // "ghost")")'], capture_output=True, timeout=300)
+-    if p.returncode: raise RuntimeError("open list: " + p.stderr.decode()[-200:])
+-    L = p.stdout.decode().splitlines(); rows = {tuple(l.split()) for l in L if not l.startswith("n ")}; n = int(L[0].split()[1])
++    """[(number, head, author)] of every open pull request, read once per process"""
++    with ONCE: return _github_list()
++
++
++@functools.lru_cache(None)
++def _github_list():
++    L = gh("api", "graphql", "--paginate", "-f", "query=" + Q, "--jq", ".data.repository.pullRequests | "
++           r'"n \(.totalCount)", (.nodes[] | "\(.number) \(.headRefOid) \(.author.login // "ghost")")').splitlines()
++    rows = {tuple(l.split()) for l in L if not l.startswith("n ")}; n = int(L[0].split()[1])
+     if abs(len(rows) - n) > 20: raise RuntimeError(f"open list incomplete: {len(rows)} of {n}")
+     return sorted(rows)
+ 
+@@ -113,8 +134,8 @@
+ 
+ 
+ def _rows(c, main):
+-    try: k = pickle.loads(KEEP.read_bytes())
+-    except (OSError, pickle.PickleError, EOFError): k = {"time": 0, "decl": {}, "list": []}
++    try: k = json.loads(KEEP.read_text("utf8"))
++    except (OSError, ValueError): k = {"time": 0, "decl": {}, "list": []}
+     if time.time() - k["time"] > FRESH:
+         with cf.ThreadPoolExecutor() as ex: a, b = ex.submit(github_list), ex.submit(forge_list); g, f = a.result(), b.result()
+         k["decl"] |= from_git(c, main, [r for r in g if r[1] not in k["decl"]])
+@@ -123,7 +144,7 @@
+             for r, d in zip(new, ex.map(lambda r: from_diff(web(f"https://git.taucetiproject.org/{UP}/pulls/{r[0]}.diff").decode("utf8", "replace")), new)): k["decl"][r[1]] = d
+         k["list"] = [("#" + n, h, w) for n, h, w in g] + [("forge " + n, h, w) for n, h, w in f]
+         live = {h for _, h, _ in k["list"]}; k["decl"] = {h: d for h, d in k["decl"].items() if h in live}; k["time"] = time.time()
+-        t = KEEP.with_suffix(f".{os.getpid()}"); t.write_bytes(pickle.dumps(k, 5)); os.replace(t, KEEP)
++        t = KEEP.with_suffix(f".{os.getpid()}"); t.write_text(json.dumps(k, ensure_ascii=False), "utf8"); os.replace(t, KEEP)
+     return [(f"{n} {w}", name, sig) for n, h, w in k["list"] for name, sig in k["decl"].get(h, [])], [f"{n} {w}" for n, h, w in k["list"] if h not in k["decl"]]
+ 
+ 

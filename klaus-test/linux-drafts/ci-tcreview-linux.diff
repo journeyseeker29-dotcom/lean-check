@@ -1,0 +1,39 @@
+--- a/tk/ci.py	2026-12-24 15:03:42.361824936 +0200
++++ b/tk/ci.py	2026-12-24 15:03:42.369824937 +0200
+@@ -31,12 +31,14 @@
+ 
+ sys.path.insert(0, str(Path(__file__).parent))   # python -I does not add the script's folder (lazy `import lk`, `import cost`)
+ 
+-GH = "C:/Program Files/GitHub CLI/gh.exe"
++# Paths: each from the environment, today's Windows value when it is not set (empty counts as not set), so that nothing
++# changes where they are not set. On Linux: OMA_GH=gh (the name on PATH), and the folders below under the job's folders.
++GH = os.environ.get("OMA_GH") or "C:/Program Files/GitHub CLI/gh.exe"
+ CI_REPO = "journeyseeker29-dotcom/lean-check"
+ WORKFLOW = "build.yml"
+ OWNER = "journeyseeker29-dotcom"          # only forks of this account are ever pushed to
+-CI_LOG = Path("C:/Users/user/open-math-agents/.oma/ci-runs.log")
+-LOG_DIR = Path("C:/Users/user/.lk-logs")
++CI_LOG = Path(os.environ.get("OMA_CI_LOG") or "C:/Users/user/open-math-agents/.oma/ci-runs.log")
++LOG_DIR = Path(os.environ.get("LK_LOG_DIR") or "C:/Users/user/.lk-logs")
+ POLL_S = 60                               # no loop asks GitHub faster: 5000 REST calls per hour for the whole account
+ WATCH_TIMEOUT_S = 3 * 3600
+ REMOTE_TIMEOUT_S = 75 * 60                # lk offload: cancel the run after this
+--- a/tk/tcreview.py	2026-12-24 15:03:42.365824937 +0200
++++ b/tk/tcreview.py	2026-12-24 15:03:42.369824937 +0200
+@@ -61,13 +61,14 @@
+ FORK = f"{ci.OWNER}/TauCeti"  # the only repository this tool ever writes to (one pull request inside it)
+ FORK_TITLE = "[pre-review, not for merge]"
+ FORK_BODY = "Internal pre-review of this branch inside our own fork (`tcreview --fork`); not for merge."
+-UP_CLONE = "C:/Users/user/tauceti"        # only named in the printed fast-forward command
++# Paths from the environment, today's Windows value when it is not set (empty counts as not set). gh comes from ci (OMA_GH).
++UP_CLONE = os.environ.get("TCREVIEW_UP_CLONE") or "C:/Users/user/tauceti"   # only named in the printed fast-forward command
+ PHASED = "quality-pass"       # the rubric the engine runs unasked only on PRs of UP (its admission_policy.py)
+ WORKFLOW = "review.yml"
+ WORKFLOW_NAME = "tauceti-review"
+ ARTIFACT = "review-out"
+ STATE = "tcreview.json"
+-RUNS = Path("C:/Users/user/open-math-agents/.oma/runs/_tcreview")
++RUNS = Path(os.environ.get("TCREVIEW_RUNS") or "C:/Users/user/open-math-agents/.oma/runs/_tcreview")
+ JOB_MIN = 45                  # review.yml's job limit
+ SAY_S = 600
+ EST = "11 rubrics, one Claude call each on the subscription; about 15-30 min"

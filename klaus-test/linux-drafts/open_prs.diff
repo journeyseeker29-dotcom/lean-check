@@ -1,0 +1,163 @@
+--- a/piece/open_prs.py	2026-12-24 15:03:42.373824938 +0200
++++ b/piece/open_prs.py	2026-12-24 15:03:42.373824938 +0200
+@@ -3,7 +3,9 @@
+ 
+ Kept per head commit in one file, so a second call reads only what is new. Git for GitHub's side, plain .diff pages for the forge.
+   rows(clone, main) -> [(where, name, signature)]      where = "#<number> <author>" or "forge <number> <author>"
+-  open_prs.py <clone> <main>                           refresh and print the counts
++  open_prs.py <clone> <main>                           refresh and print the counts; exit 2 when the list is incomplete
++An incomplete list (a pull request missing from the list, or one whose statements could not be read) is never a result:
++rows() raises Incomplete, so the caller cannot take it as "no duplicate".
+ """
+ import concurrent.futures as cf, functools, json, os, pathlib, re, subprocess, sys, tempfile, threading, time, urllib.request
+ import near
+@@ -55,7 +57,7 @@
+     L = gh("api", "graphql", "--paginate", "-f", "query=" + Q, "--jq", ".data.repository.pullRequests | "
+            r'"n \(.totalCount)", (.nodes[] | "\(.number) \(.headRefOid) \(.author.login // "ghost")")').splitlines()
+     rows = {tuple(l.split()) for l in L if not l.startswith("n ")}; n = int(L[0].split()[1])
+-    if abs(len(rows) - n) > 20: raise RuntimeError(f"open list incomplete: {len(rows)} of {n}")
++    if len(rows) != n or any(len(r) != 3 for r in rows): raise Incomplete(f"open list incomplete: {len(rows)} of {n}")
+     return sorted(rows)
+ 
+ 
+@@ -118,36 +120,120 @@
+     return out
+ 
+ 
++class Incomplete(RuntimeError):
++    """the open pull requests are not all known: nothing may be concluded from the list (exit 2)"""
++
++
++LOCK_WAIT = 2400          # a live holder may read for this long (a first reading takes about 13 min); then the waiter gives up
++NO_OWNER = 60             # a lock without a readable owner (the old form, or a holder killed before it wrote one) is stale after this
++
++
++def _started(pid):
++    """when process pid started (Linux: field 22 of /proc/<pid>/stat), None when there is no such process, "?" when unknown"""
++    if os.name != "posix" or not pathlib.Path("/proc/self/stat").exists(): return "?"
++    try: t = pathlib.Path(f"/proc/{pid}/stat").read_text()
++    except FileNotFoundError: return None
++    except OSError: return "?"
++    return t[t.rfind(")") + 2:].split()[19]
++
++
++def _boot():
++    try: return pathlib.Path("/proc/sys/kernel/random/boot_id").read_text().strip()
++    except OSError: return "?"
++
++
++def _owner():
++    return f"{os.getpid()} {_started(os.getpid())} {_boot()} {time.time():.0f}\n"
++
++
++def _alive(text):
++    """is the holder named in the lock's owner line still the process that made it? None = the line cannot be read"""
++    try: pid, start, boot = text.split()[:3]; pid = int(pid)
++    except ValueError: return None
++    if boot != "?" and _boot() != "?" and boot != _boot(): return False          # from before a restart of the machine
++    now = _started(pid)
++    if now == "?":
++        try: os.kill(pid, 0); return True
++        except ProcessLookupError: return False
++        except OSError: return True
++    return now is not None and now == start                                       # gone, or the number belongs to a newer process
++
++
++def _stale(lock):
++    try: text = (lock / "owner").read_text("utf8")
++    except OSError: text = ""
++    try: age = time.time() - lock.stat().st_mtime
++    except FileNotFoundError: return False
++    live = _alive(text) if text.strip() else None
++    return live is False or (live is None and age > NO_OWNER)
++
++
++def _drop(lock):
++    """remove a stale lock; one waiter at a time does it, so nobody removes a new lock that another waiter just made"""
++    guard = lock.with_name(lock.name + ".drop")
++    try: guard.mkdir()
++    except FileExistsError:
++        try:
++            if time.time() - guard.stat().st_mtime > NO_OWNER: guard.rmdir()
++        except (FileNotFoundError, OSError): pass
++        return
++    try:
++        if _stale(lock):
++            try: (lock / "owner").unlink()
++            except OSError: pass
++            try: lock.rmdir()
++            except OSError: pass
++    finally:
++        try: guard.rmdir()
++        except OSError: pass
++
++
+ def rows(c, main):
+-    """one reader at a time: the others wait and take its result"""
+-    lock = KEEP.with_suffix(".lock"); t0 = time.time()
++    """one reader at a time: the others wait and take its result. A lock whose holder is gone is taken over at once"""
++    lock = KEEP.with_suffix(".lock"); t0 = time.time(); me = _owner()
+     while True:
+-        try: lock.mkdir(); break
++        try: lock.mkdir()
+         except FileExistsError:
+-            try: old = time.time() - lock.stat().st_mtime > 2400                    # its owner was killed
+-            except FileNotFoundError: continue
+-            if old: lock.rmdir()
+-            elif time.time() - t0 > 2400: raise RuntimeError("another reading of the open pull requests does not end")
+-            else: time.sleep(5)
++            if _stale(lock):
++                _drop(lock)
++                if _stale(lock): time.sleep(0.5)                                  # another waiter is removing it
++                continue
++            if time.time() - t0 > LOCK_WAIT: raise RuntimeError("another reading of the open pull requests does not end")
++            time.sleep(2); continue
++        try: (lock / "owner").write_text(me, "utf8"); break
++        except OSError:
++            try: lock.rmdir()
++            except OSError: pass
++            raise
+     try: return _rows(c, main)
+-    finally: lock.rmdir()
++    finally:                                                                      # only our own lock: a later holder keeps its
++        try:
++            if (lock / "owner").read_text("utf8") == me:
++                (lock / "owner").unlink(); lock.rmdir()
++        except OSError: pass
+ 
+ 
+ def _rows(c, main):
+     try: k = json.loads(KEEP.read_text("utf8"))
+     except (OSError, ValueError): k = {"time": 0, "decl": {}, "list": []}
+-    if time.time() - k["time"] > FRESH:
+-        with cf.ThreadPoolExecutor() as ex: a, b = ex.submit(github_list), ex.submit(forge_list); g, f = a.result(), b.result()
+-        k["decl"] |= from_git(c, main, [r for r in g if r[1] not in k["decl"]])
+-        new = [r for r in f if r[1] not in k["decl"]]
+-        with cf.ThreadPoolExecutor(4) as ex:
+-            for r, d in zip(new, ex.map(lambda r: from_diff(web(f"https://git.taucetiproject.org/{UP}/pulls/{r[0]}.diff").decode("utf8", "replace")), new)): k["decl"][r[1]] = d
+-        k["list"] = [("#" + n, h, w) for n, h, w in g] + [("forge " + n, h, w) for n, h, w in f]
+-        live = {h for _, h, _ in k["list"]}; k["decl"] = {h: d for h, d in k["decl"].items() if h in live}; k["time"] = time.time()
+-        t = KEEP.with_suffix(f".{os.getpid()}"); t.write_text(json.dumps(k, ensure_ascii=False), "utf8"); os.replace(t, KEEP)
+-    return [(f"{n} {w}", name, sig) for n, h, w in k["list"] for name, sig in k["decl"].get(h, [])], [f"{n} {w}" for n, h, w in k["list"] if h not in k["decl"]]
++    lost = lambda: [h for _, h, _ in k["list"] if h not in k["decl"]]
++    for again in (False, True):                                                   # a kept list with unreadable pull requests is read once more
++        if time.time() - k["time"] > FRESH or (again and lost()):
++            with cf.ThreadPoolExecutor() as ex: a, b = ex.submit(github_list), ex.submit(forge_list); g, f = a.result(), b.result()
++            k["decl"] |= from_git(c, main, [r for r in g if r[1] not in k["decl"]])
++            new = [r for r in f if r[1] not in k["decl"]]
++            with cf.ThreadPoolExecutor(4) as ex:
++                for r, d in zip(new, ex.map(lambda r: from_diff(web(f"https://git.taucetiproject.org/{UP}/pulls/{r[0]}.diff").decode("utf8", "replace")), new)): k["decl"][r[1]] = d
++            k["list"] = [("#" + n, h, w) for n, h, w in g] + [("forge " + n, h, w) for n, h, w in f]
++            live = {h for _, h, _ in k["list"]}; k["decl"] = {h: d for h, d in k["decl"].items() if h in live}; k["time"] = time.time()
++            t = KEEP.with_suffix(f".{os.getpid()}"); t.write_text(json.dumps(k, ensure_ascii=False), "utf8"); os.replace(t, KEEP)
++    bad = [f"{n} {w}" for n, h, w in k["list"] if h not in k["decl"]]
++    if bad: raise Incomplete(f"{len(bad)} open pull requests could not be read: {' '.join(x.split()[0] if not x.startswith('forge') else ' '.join(x.split()[:2]) for x in bad[:8])}")
++    return [(f"{n} {w}", name, sig) for n, h, w in k["list"] for name, sig in k["decl"].get(h, [])], bad
+ 
+ 
+ if __name__ == "__main__":
+-    t = time.time(); r, bad = rows(*sys.argv[1:3])
++    t = time.time()
++    try: r, bad = rows(*sys.argv[1:3])
++    except Incomplete as e: print(f"open list incomplete, could not decide: {e}"); sys.exit(2)
+     print(f"{len(r)} new statements in {len({x[0] for x in r})} open pull requests, {len(bad)} unreadable {bad[:8]}, {time.time() - t:.0f} s")
