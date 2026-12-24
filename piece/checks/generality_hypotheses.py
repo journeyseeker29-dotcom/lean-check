@@ -12,6 +12,7 @@ ask = "is this hypothesis or instance used in its full strength, or does the pro
 covers = ["generality", "ledger 18 measure-class-hypothesis-not-needed", "ledger 29 measurableset-where-nullmeasurable-suffices",
           "ledger 83 sfinite-where-compact-support-suffices", "ledger 203 zero-or-top-not-nonempty",
           "ledger 198 base-measure-measurability"]
+silent_on = [("theorem t {a : Type*} {m : MeasurableSpace a} {s : Set a} (hs : MeasurableSet[m] s) : True := trivial\n", "")]
 fires_on = [("theorem t {a : Type*} [MeasurableSpace a] (m : Measure a) {s : Set a} (hs : MeasurableSet s) : True := trivial\n", ""),
             ("theorem t {a : Type*} [MeasurableSpace a] [SFinite (volume : Measure a)] : True := trivial\n", ""),
             ("theorem t {a : Type*} [Nonempty a] : True := trivial\n", ""),

@@ -2,7 +2,7 @@
 One check for several classes:
 - Q3 keeps a hypothesis "because the proof uses" it, or gives a mechanism instead of a counterexample (ledger 44, 59);
 - a status word that the description itself contradicts: "checked" beside "declined - not run" (ledger 217, contested);
-- a roadmap citation that gives line numbers of the roadmap file (ledger 126: no line numbers in the description).
+- a roadmap citation that gives only line numbers of the roadmap file and no section (ledger 126).
 Not asked about, because landed descriptions do it: two Q3 lines (ledger 241), "declined" inside a Q3 line (ledger 117),
 and exact line counts of proofs (ledger 107, 126; q5_length was retired for that)."""
 import re
@@ -11,6 +11,7 @@ ask = "description: rewrite the line, or answer in steps.md"   # may ask, never 
 covers = ["quality-pass", "ledger 44 mechanism-instead-of-counterexample",
           "ledger 59 q3-counterexample-does-not-falsify-statement",
           "ledger 126 false-counterexample", "ledger 217 refuted-status-first"]
+silent_on = [("theorem t : True := trivial\n", "- Q3 Hypotheses: declined - not run.\n\nSee the roadmap README.md, §2.1, lines 10-12.\n")]
 fires_on = [("theorem t : True := trivial\n", "- Q3 Hypotheses: checked - h is kept because the proof uses it.\n"),
             ("theorem t : True := trivial\n", "Roadmap: Area\n\nSee the roadmap README.md, lines 1066-1068.\n")]
 QLINE = re.compile(r"^\s*(?:[-*]\s*)?(?:\*\*)?Q([1-5])\b")
@@ -31,7 +32,7 @@ def find(files, body):
         if status.startswith("checked") and re.search(r"declined\s*[-\u2014]?\s*not run", l, re.I):
             out.append(("body", n, "Q3 says 'checked' and 'declined - not run': a check that was not run is 'declined - not run'"))
     for n, l in enumerate(lines, 1):
-        if ROADMAP_LINES.search(l):
+        if ROADMAP_LINES.search(l) and "§" not in body:   # landed descriptions give lines beside the section
             for mm in LINENO.finditer(l):
                 out.append(("body", n, f"the roadmap citation gives '{mm[0]}': cite the section, not line numbers, which move"))
     return out

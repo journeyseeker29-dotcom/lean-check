@@ -8,6 +8,7 @@ import re
 
 ask = "naming: change the name, or answer in steps.md"   # may ask, never block
 covers = ["naming", "ledger 248 inverse-in-front", "ledger 109 eq-for-uniqueness"]
+silent_on = [("theorem eq_inv_weight_mul_x (x : Real) : x = weight⁻¹ * x := rfl\n", "")]
 fires_on = [("theorem eq_inv_weight_mul_x (x : Real) : x = (weight * x)⁻¹ := rfl\n", ""),
             ("theorem IsThing.eq {a b : T} (ha : IsThing a) (hb : IsThing b) : a = b := rfl\n", "")]
 DECL = re.compile(r"^\s*(?:@\[[^\]]*\]\s*)*(?:(?:public|private|protected|noncomputable|scoped|nonrec)\s+)*"

@@ -4,6 +4,7 @@ import re
 covers = ["ledger 105 linear-order-where-total-preorder-is-enough"]
 ask = ("`[LinearOrder]`: does the statement or proof use antisymmetry, min/max or a decidable order? "
        "If not, `[Preorder R]` with `[@Std.Total R (· ≤ ·)]` is enough")
+silent_on = [("theorem t {R : Type*} [Preorder R] (a : R) : a ≤ a := le_rfl\n", "")]
 fires_on = [("theorem t {R : Type*} [LinearOrder R] (a b : R) : a ≤ b ∨ b ≤ a := le_total a b\n", "")]
 
 

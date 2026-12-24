@@ -39,7 +39,7 @@ for n, m in sorted(M.items()):
     ms = (time.perf_counter() - t0) * 1000 / len(landed)
     ok(learnrun.plain_code(src), f"{n}: plain code (only re, no file or process)")
     ok(not learnrun.word_hit(src), f"{n}: public text (no account name, path, pull request number)")
-    ok(lit["fires_on"] is not None and lit["silent_on"] is not None and bool(lit["fires_on"]), f"{n}: examples are plain literals, {len(ex)} fires_on, {len(quiet)} silent_on")
+    ok(lit["fires_on"] is not None and bool(lit["fires_on"]) and bool(lit["silent_on"]), f"{n}: examples are plain literals, {len(ex)} fires_on, {len(quiet)} silent_on")
     ok(bool(getattr(m, "covers", None)) and bool(m.__doc__), f"{n}: has covers and a docstring")
     ok(ms < 50, f"{n}: {ms:.2f} ms for one landed pull request ({lessons.kind(m)})")
 
@@ -57,9 +57,7 @@ for i, (f, b, old) in enumerate(landed, 1):
     for n in seen: count[n] += 1
 for n in sorted(M):
     if isinstance(M[n], Exception): continue
-    k = lessons.kind(M[n]); allowed = {"ask": 2, "note": 3}.get(k, 0)
-    ok(count[n] <= allowed, f"{n} ({k}): hits {count[n]} of {len(landed)} landed pull requests (the selftest allows {allowed})")
-    if count[n]: print(f"NOTE {n}: not silent on the landed pull requests ({count[n]})")
+    ok(count[n] == 0, f"{n} ({lessons.kind(M[n])}): silent on all {len(landed)} landed pull requests (hits {count[n]})")
 
 print("--- selftest of the folder with landed.json (what the learn job runs)")
 bad = lessons.test(landed)
@@ -130,5 +128,14 @@ if "source_in_file" in M and src_new is not None:
     ok("source_in_file" not in done3, "a second repair changes nothing")
     ok(not raw("source_in_file", {Q: src_new}, body.replace("E. M. Stein", "L. Hörmander")), "silent when the author stands in the References section")
 
+print("--- case: a purpose in the description that no file names")
+if "source_in_file" in M and src_new is not None:
+    body = "Roadmap: RealVariableHarmonicAnalysis\n\nThis PR is the first step towards the Whitney decomposition.\n"
+    lines, _ = lessons.open_hits({Q: src_new}, body, "")
+    ok(any(l.startswith("ASK source_in_file: body:3") for l in lines), "asked: " + " / ".join(l[:160] for l in lines if "source_in_file" in l))
+    lines, _ = lessons.open_hits({Q: src_new}, body, "ask source_in_file description: the decomposition is a later piece, the header names only what is here\n")
+    ok(not [l for l in lines if "source_in_file" in l], "with an answer line for the description nothing stays open")
+    ok(not raw("source_in_file", {Q: src_new}, body.replace("the Whitney decomposition", "`SchwartzMap`")), "silent when the file names the target")
+ok(len(M) == 13 and "measurable_set" not in M, f"13 checks, the doubled MeasurableSet question is one check ({len(M)})")
 print("RESULT", "PASS" if not fails else f"FAIL ({len(fails)})")
 sys.exit(1 if fails else 0)

@@ -10,10 +10,11 @@ import re
 
 covers = ["ledger 16 body-names-no-roadmap-section", "ledger 53 roadmap-line-without-section",
           "ledger 118 roadmap-label-unknown", "scope"]
+silent_on = [("theorem t : True := trivial\n", "Roadmap: FairDivision\n\nThis PR proves §2.1, the existence of an EF1 allocation.\n")]
 fires_on = [("theorem t : True := trivial\n", "Roadmap: FairDivision\n\nThis PR proves the existence of an EF1 allocation.\n"),
             ("theorem t : True := trivial\n", "Roadmap: FairDivision §2.1\n\nThis PR proves the existence of an EF1 allocation, see §2.1.\n")]
 SECTION = re.compile(r"(?:§|\bsections?\s+)[A-Z]?\d+(?:\.\d+)*|\bLayer\s+\d+", re.I)
-NO_TARGET = re.compile(r"(?m)^Roadmap:\s*none\s*$|\bno declarations? (?:is|are) added\b|\bnothing is added\b|\bno declaration is new\b", re.I)
+NO_TARGET = re.compile(r"(?m)^Roadmap:[ \t]*none[ \t]*$|\bno declarations? (?:is|are) added\b|\bnothing is added\b|\bno declaration is new\b", re.I)
 ROADMAP_LINE = re.compile(r"(?m)^Roadmap:[^\n]*$")
 EXACT = re.compile(r"Roadmap: (?:none|[A-Za-z]\w*)\s*$")
 

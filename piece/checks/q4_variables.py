@@ -5,6 +5,7 @@ backticks in the Q4 line must occur in the files."""
 import re
 
 covers = ["ledger 214 q4-stale-after-restructure", "ledger 123 stale-q4", "quality-pass"]
+silent_on = [("theorem t : True := trivial\n", "- Q4 Generality: checked - the file has no variable line.\n")]
 fires_on = [("section S\nend S\nvariable [NormedAlgebra ℝ 𝕜] {d : ℝ}\n\ntheorem t (h : 0 ≤ d) : True := trivial\n",
              "- Q4 Section variables: checked — the third theorem declares `NormedAlgebra ℝ 𝕜` itself.\n"),
             ("variable {R : Type*} [CommRing R]\n\ntheorem t (h : (0 : R) ≤ 0) : True := trivial\n",

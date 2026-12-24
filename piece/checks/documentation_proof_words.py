@@ -4,6 +4,7 @@ statement gives."""
 import re
 
 covers = ["documentation", "ledger 215 docstring-describes-proof"]
+silent_on = [("/-- The bound `n ≤ n + 1`. -/\ntheorem t (n : ℕ) : n ≤ n + 1 := Nat.le_succ n\n", "")]
 fires_on = [("private lemma helper_bound (n : ℕ) : n ≤ n + 1 := Nat.le_succ n\n\n/-- Bound used below. -/\ntheorem t : True := trivial\n", ""),
             ("/-- The estimate, proved in the proof below by induction. -/\ntheorem t : True := trivial\n", ""),
             ("/-- The limit in the proof of the main theorem. -/\ndef c : ℕ := 1\n", "")]

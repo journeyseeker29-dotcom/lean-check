@@ -5,6 +5,7 @@ One check for two classes:
 import re
 
 covers = ["proof-quality", "ledger 144 expose-without-reason"]
+silent_on = [("@[expose] def f : Nat := 1  -- exposed: `decide` has to unfold it\n", "")]
 fires_on = [("@[expose] def f : Nat := 1\n", ""),
             ("theorem t : True := by sorry\n", "")]
 EXPOSE = re.compile(r"@\[[^\]]*\bexpose\b[^\]]*\]")

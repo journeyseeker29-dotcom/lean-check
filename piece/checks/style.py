@@ -4,6 +4,7 @@ and a question would let a long line or a tab through with a reason."""
 import re
 
 covers = ["ledger 68 full-build-red-on-line-length", "ledger 201 underscore-have-unused", "ledger 153 comment-line-over-100", "proof-quality"]
+silent_on = [("theorem t : True := by\n  have h : 0 = 0 := rfl\n  trivial\n", "")]
 fires_on = [("theorem t : True := by\n  have _h : 0 = 0 := rfl\n  trivial\n", "")]
 LIMIT = 100                                              # as limits.line_length in gate-rules.json
 ALONE = re.compile(r"(?:(?:[*+-]|\d+[.)])\s+)?[(\[]*(?:\{[^{}`]*\}|\$\$?)?(`+)(?:(?!\1).)+\1[\])}.,;:!?]*(?:\s*-/)?|\|.*\|")
