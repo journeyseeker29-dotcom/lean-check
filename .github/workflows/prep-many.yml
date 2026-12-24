@@ -10,8 +10,9 @@
 #   items     1 to 6 of <pull request of <owner>/TauCeti>:<its exact 40-character head>, separated by blanks. A head that has
 #             moved is refused for that piece only.
 #   separate  before each piece the tree is the exact head and nothing else: no file of another piece, nothing another piece
-#             has built (.lake/build is removed; Mathlib's oleans stay). A piece has 12 minutes for everything; when they are
-#             over its processes are killed and the next piece starts. A piece cannot make the job fail.
+#             has built (.lake/build is removed; Mathlib's oleans stay, and Lake's own store, which gives a built file back
+#             only for the same hash of all its inputs, as the public cache does). A piece has 12 minutes for the compile; when
+#             they are over its processes are killed and the next piece starts. A piece cannot make the job fail.
 #   result    artifacts out-1 .. out-6 in the order of `items`, each uploaded when its piece is done: compile-<k>.txt (what was
 #             built, the compiler errors, the status line), checks/ (report.txt, s0.log, body.md and the rest, as checks.yml's
 #             checks-out) and result.json {pr, head, compile: "compiles" | "errors" | "no verdict", checks: 0 | 1 a check fails |
