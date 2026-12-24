@@ -1,0 +1,350 @@
+#!/usr/bin/env python3
+"""The prover of `piece <name> prove` on a GitHub runner (workflow piece.yml). This repository is public: print numbers only.
+
+  runner.py warm     fetch what the files import; compile them once with `exact?` in place of every `sorry`
+  runner.py prove    one `claude -p` on the files; hooks below; then .piece/result.json (always)
+  runner.py edited   hook after Edit / Write: compile that file and run the checks at the same time, answer with what is new
+  runner.py ending   hook when Claude wants to stop: refuse while there is an error or a `sorry` (4 times at most)
+  runner.py pack     copy the result, and nothing else, to the folder that the workflow uploads
+
+Env: ROOT (the Tau Ceti checkout: HEAD = the request, HEAD^ = its base), STATE (a private folder), OUT, NAME, MODEL, EFFORT,
+PROVER_MIN. The checks are checks/*.py beside this file: level, fires_on, check(files, body) -> [text].
+"""
+import concurrent.futures as cf, fcntl, hashlib, importlib.util, json, os, re, shutil, signal, subprocess, sys, time
+from pathlib import Path
+
+HERE = Path(__file__).resolve().parent
+ROOT, STATE = Path(os.environ["ROOT"]), Path(os.environ["STATE"])
+W = ROOT / ".piece"
+LEAN = re.compile(r"TauCeti(/[A-Za-z_][A-Za-z0-9_']*)+\.lean")
+KEEP = ("PATH", "HOME", "LANG", "ROOT", "STATE", "LAKE_CACHE_DIR", "NAME")          # what a child process may see: no secret
+CODE = re.compile(r"#eval|\b(run_cmd|run_elab|run_tac|run_meta|by_elab|initialize|builtin_initialize|unsafe|elab|elab_rules|"
+                  r"extern|implemented_by|IO\.\w+)\b|\bmeta\b")                     # code that runs while Lean compiles
+OPEN = re.compile(r"\b(sorry|admit|native_decide)\b|^\s*axiom\b", re.M)
+REFUSALS, FILE_S = 4, 600
+
+
+def clean():
+    return {k: os.environ[k] for k in KEEP if k in os.environ}
+
+
+def run(cmd, timeout, cwd=ROOT, box=False, data=None):
+    """-> (exit code or None at the time limit, output). box: no other process is visible, only the checkout is writable."""
+    if box:
+        cmd = ["bwrap", "--ro-bind", "/", "/", "--bind", str(ROOT), str(ROOT), "--bind", os.environ["LAKE_CACHE_DIR"],
+               os.environ["LAKE_CACHE_DIR"], "--tmpfs", "/tmp", "--dev", "/dev", "--unshare-pid", "--proc", "/proc",
+               "--die-with-parent", *cmd]
+    p = subprocess.Popen([str(c) for c in cmd], cwd=cwd, env=clean(), stdin=subprocess.PIPE if data else subprocess.DEVNULL,
+                         stdout=subprocess.PIPE, stderr=subprocess.STDOUT, start_new_session=True)
+    try:
+        out, rc = p.communicate(data, timeout)[0], p.returncode
+    except subprocess.TimeoutExpired:
+        os.killpg(p.pid, signal.SIGKILL); out, rc = p.communicate()[0], None
+    return rc, out.decode("utf8", "replace")
+
+
+def git(*a, env=None):
+    r = subprocess.run(["git", "-C", str(ROOT), "-c", "core.quotePath=off", *a], capture_output=True, env=clean() | (env or {}), timeout=300)
+    if r.returncode: raise RuntimeError(f"git {a[0]} failed")
+    return r.stdout.decode("utf8", "replace")
+
+
+def load(name, default):
+    try: return json.loads((STATE / name).read_text("utf8"))
+    except (OSError, ValueError): return default
+
+
+def save(name, value):
+    t = STATE / (name + ".new"); t.write_text(json.dumps(value), "utf8"); t.replace(STATE / name)
+
+
+def text(p):
+    return p.read_text("utf8", "replace") if p.is_file() and not p.is_symlink() else ""
+
+
+def strip_comments(s):
+    s = re.sub(r"/-.*?-/", lambda m: "\n" * m[0].count("\n"), s, flags=re.S)
+    return re.sub(r"--[^\n]*", "", s)
+
+
+def changed():
+    """the Lean files of the piece now, new ones of the prover included"""
+    names = set(git("diff", "--name-only", "--no-renames", "--diff-filter=d", "HEAD^", "--", "TauCeti").split("\n"))
+    names |= set(git("ls-files", "-o", "--exclude-standard", "--", "TauCeti").split("\n"))
+    files, out = {n: text(ROOT / n) for n in sorted(names) if LEAN.fullmatch(n)}, {}
+    def add(n, above=()):                                                # a file after the files it imports
+        for m in files:
+            if m != n and m not in above and re.search(rf"(?m)^(?:public )?import (?:all )?{re.escape(module(m))}\s*$", files[n]): add(m, (*above, n))
+        out.setdefault(n, files[n])
+    for n in files: add(n)
+    return out
+
+
+def module(n): return n[:-5].replace("/", ".")
+
+
+def heads(s):
+    """name -> statement of each declaration (up to its `:=`), blanks normalised"""
+    out, s = {}, strip_comments(s)
+    for m in re.finditer(r"(?m)^(?:@\[[^\]]*\]\s*)*((?:\w+ )*(?:theorem|lemma|def|abbrev|instance|structure|class)\s+(\S+).*?)(?::=|\bwhere\b|\n\n|\Z)", s, re.S):
+        out[m[2]] = " ".join(m[1].split())
+    return out
+
+
+# --- the compiler
+def compile(path, limit=FILE_S):
+    """-> ([(line, severity, message)], number of `sorry`, seconds). `lake lean` builds the imports first, changed ones too."""
+    t0, src = time.time(), text(path)
+    m = CODE.search(strip_comments(src))
+    if m: return [(src[:m.start()].count("\n") + 1, "error", f"not compiled: `{m[0]}` is not allowed in this file")], 0, 0
+    rc, out = run(["lake", "lean", str(path.relative_to(ROOT)), "--", "--json"], limit, box=True)
+    msgs, sorry, rest = [], 0, []
+    for l in out.split("\n"):
+        try: d = json.loads(l)
+        except ValueError: d = None
+        if not isinstance(d, dict) or "data" not in d:
+            if re.match(r"\s*error|.*: error", l): rest.append(l.strip())
+        elif "declaration uses" in d["data"] and "sorry" in d["data"]: sorry += 1
+        elif d.get("severity") != "information" or "Try " in d["data"] or "goal" in d["data"]:
+            msgs.append((d["pos"]["line"], d["severity"], d["data"].strip()))
+    if rc is None: msgs.append((0, "error", f"no answer in {limit} s: make the file faster"))
+    elif rc and not sorry and not any(s == "error" for _, s, _ in msgs):
+        msgs.append((0, "error", "an import does not compile (finish that file first): " + " | ".join(rest or [out.strip()[-600:]])[:1500]))
+    return msgs, sorry, round(time.time() - t0, 1)
+
+
+def build(files, limit=900):
+    """the verdict: the same command as the fast mode of tc-verify"""
+    rc, out = run(["lake", "build", "--iofail", *["+" + module(n) for n in files]], limit, box=True)
+    (STATE / "build.log").write_text(out, "utf8")
+    err = re.findall(r"(?m)^error: TauCeti/.*(?:\n(?!error: |warning: |info: |trace: |[^ -~]+ \[|Some required ).*)*", out)
+    return rc == 0, err or ([] if rc == 0 else ["lake build failed: " + out.strip()[-600:]])
+
+
+# --- the checks that need no compiler
+def checks(files, body):
+    out = []
+    for p in sorted((HERE / "checks").glob("[a-z]*.py")):
+        try:
+            s = importlib.util.spec_from_file_location("check_" + p.stem, p); m = importlib.util.module_from_spec(s); s.loader.exec_module(m)
+            out += [(p.stem, t) for t in m.check(files, body)]
+        except Exception as e: out.append((p.stem, f"could not run: {type(e).__name__}"))
+    return out
+
+
+def commit():
+    """a commit of the files as they are now, for the two scripts that read commits; the checkout is not touched"""
+    env = {"GIT_INDEX_FILE": str(STATE / "index")}
+    git("read-tree", "HEAD^", env=env); git("add", "--", "TauCeti", env=env)
+    who = {f"GIT_{r}_{k}": v for r in ("AUTHOR", "COMMITTER") for k, v in (("NAME", "piece"), ("EMAIL", "piece@localhost"), ("DATE", "2000-01-01T00:00:00Z"))}
+    return git("commit-tree", git("write-tree", env=env).strip(), "-p", "HEAD^", "-m", "x", env=who).strip()
+
+
+def scripts(sha, files):
+    base, out = git("rev-parse", "HEAD^").strip(), []
+    env = ["env", f"BODYNAMES_MATHLIB={ROOT}/.lake/packages/mathlib", sys.executable, "-I", "-X", "utf8"]
+    for name, args in (("names", [HERE / "nscheck.py", base, sha]), ("imports", [HERE / "redundant_imports.py", sha, *map(module, files)])):
+        rc, o = run(env + args, 120)
+        out += [(name, l[5:]) for l in o.split("\n") if l.startswith("WARN ")]
+        if rc != 0: out.append((name, f"could not run (exit {rc})"))
+    return out
+
+
+def static(files):
+    old = {n: git("show", "HEAD^:" + n) for n in files if git("ls-tree", "HEAD^", "--", n)}
+    known = {tuple(x) for x in load("known.json", [])}
+    now = checks(files, text(W / "body.md")) + scripts(commit(), files)
+    return [x for x in now if x not in known and x not in set(checks(old, ""))]
+
+
+# --- the hooks
+def tell(event, words):
+    print(json.dumps({"hookSpecificOutput": {"hookEventName": event, "additionalContext": words}}))
+
+
+def edited():
+    t0 = time.time()
+    try: p = Path(json.load(sys.stdin)["tool_input"]["file_path"]).resolve()
+    except (ValueError, KeyError, TypeError): return 0
+    if ROOT not in p.parents or not p.is_file(): return 0
+    rel, ours = p.relative_to(ROOT).as_posix(), False
+    if p.suffix == ".lean": ours = bool(LEAN.fullmatch(rel))
+    elif rel != ".piece/body.md": return 0
+    with open(STATE / "lock", "w") as lock, cf.ThreadPoolExecutor() as ex:
+        fcntl.flock(lock, fcntl.LOCK_EX)                                 # two edits at once: one after the other
+        files = changed()
+        js = ex.submit(static, files) if ours or p.suffix != ".lean" else None
+        msgs, sorry, secs = compile(p) if p.suffix == ".lean" else ([], 0, 0)
+        found = js.result() if js else []
+        said, lines, still = load("said.json", {}), [], []
+        before, full = set(said.get(rel, [])), []
+        for line, sev, t in msgs:
+            full.append(f"{line}: {sev}: {t}")
+            if sev + t in before: still.append(str(line)); continue
+            lines.append(f"{line}: {sev}: {t[:1500]}" + (" ... (whole text: .piece/last.txt)" if len(t) > 1500 else ""))
+        said[rel] = [s + t for _, s, t in msgs]
+        (W / "last.txt").write_text("\n\n".join(full), "utf8")
+        old = {tuple(x) for x in said.get("", [])}
+        lines += [f"check {n}: {t}" for n, t in found if (n, t) not in old]
+        said[""] = [list(x) for x in found]
+        if ours and rel in load("heads.json", {}):
+            lost = [k for k, v in load("heads.json", {})[rel].items() if heads(files.get(rel, "")).get(k) != v]
+            if lost and lost != said.get("lost"): lines.append("the agreed statement is changed: " + ", ".join(lost) + ". Put it back, or give the reason in .piece/notes.md")
+            said["lost"] = lost
+        save("said.json", said)
+        log = load("log.json", {"seconds": [], "hook": [], "caught": []})
+        if p.suffix == ".lean": log["seconds"].append(secs)
+        log["hook"].append(round(time.time() - t0, 1))
+        log["caught"] += [f"{n}: {t}"[:300] for n, t in found if (n, t) not in old]
+        save("log.json", log)
+    if len(lines) > 8: lines = lines[:8] + [f"and {len(lines) - 8} more, all in .piece/last.txt"]
+    if still: lines.append("still there, line " + ", ".join(still))
+    if p.suffix == ".lean":
+        bad = sum(s == "error" for _, s, _ in msgs)
+        lines.insert(0, f"{rel}: " + (f"{bad} error(s)" if bad else "compiles") + (f", {sorry} declaration(s) with sorry" if sorry else "") + f" ({secs} s)")
+    if lines: tell("PostToolUse", "\n".join(lines))
+    return 0
+
+
+def verdict():
+    """-> dict(compiled, sorries, errors, questions), kept for unchanged files"""
+    files = changed(); body = text(W / "body.md")
+    key = hashlib.sha256(json.dumps([files, body]).encode()).hexdigest(); old = load("verdict.json", {})
+    if old.get("key") == key: return old
+    sorries = sum(len(OPEN.findall(strip_comments(s))) for s in files.values())
+    bad = [n for n, s in files.items() if CODE.search(strip_comments(s))]
+    ok, err = (False, ["code that runs while Lean compiles in " + ", ".join(bad)]) if bad else build(files) if files else (False, ["no Lean file"])
+    if sorries: err = [e for e in err if not ("declaration uses" in e and "sorry" in e)]
+    v = {"key": key, "compiled": ok, "errors": [e[:1500] for e in err], "sorries": sorries,
+         "questions": [f"{n}: {t}"[:300] for n, t in static(files)]}
+    v["compiled"] = ok or bool(sorries and not err); save("verdict.json", v)
+    return v
+
+
+def ending():
+    n = load("refused.json", 0)
+    if n >= REFUSALS or time.time() > load("deadline.json", 0) - 120 or text(W / "unfinished.md").strip(): return 0
+    with open(STATE / "lock", "w") as lock:
+        fcntl.flock(lock, fcntl.LOCK_EX); v = verdict()
+    why = v["errors"][:3] + ([f"{v['sorries']} sorry left"] if v["sorries"] else []) + ([] if text(W / "body.md").strip() else [".piece/body.md is missing"])
+    if not why: return 0
+    save("refused.json", n + 1)
+    print(json.dumps({"decision": "block", "reason": "Not finished:\n" + "\n".join(why) +
+                      "\nGo on. If it cannot be proved, write the reason into .piece/unfinished.md and end."}))
+    return 0
+
+
+# --- before and around Claude
+def warm():
+    files = changed()
+    if not files: print("piece: no Lean file in the request"); return 1
+    save("heads.json", {n: heads(s) for n, s in files.items()})
+    for n in files:
+        if git("ls-tree", "HEAD^", "--", n): git("show", "HEAD^:" + n)                # the old side: later scripts do not fetch
+    d = W / "scratch"; d.mkdir(parents=True, exist_ok=True); hints = []
+    for i, (n, s) in enumerate(files.items()):
+        probe = re.sub(r"\bby\s+sorry\b", "by exact?", s); probe = re.sub(r":=(\s*)sorry\b", r":=\1by exact?", probe)
+        probe = re.sub(r"(?m)^(\s+(?:· )?)sorry\b", r"\1exact?", probe)
+        p = d / f"Start{i}.lean"; p.write_text(probe, "utf8")
+        msgs, _, secs = compile(p, 900)
+        tries = [(l, t) for l, _, t in msgs if "Try this" in t]
+        errs = [(l, s2, t) for l, s2, t in msgs if "Try this" not in t and "exact?" not in t and "could not close the goal" not in t]
+        hints += [f"{n} line {l}: one library lemma proves it, {' '.join(t.split())[:400]}" for l, t in tries]
+        hints += [f"{n} line {l}: {s2}: {t[:600]}" for l, s2, t in errs[:6]]
+        p.unlink(); print(f"piece: first compile of file {i + 1} of {len(files)}: {secs} s, {len(errs)} message(s), {len(tries)} closed by exact?")
+    old = [n for n in files if git("ls-tree", "HEAD^", "--", n)]
+    save("known.json", scripts(git("rev-parse", "HEAD^").strip(), old) if old else [])
+    save("hints.json", hints)
+    return 0
+
+
+def order(files, minutes):
+    hints = load("hints.json", [])
+    return f"""You finish one small piece of Tau Ceti, a library on top of Mathlib (Lean 4), alone and without questions. You have {minutes} minutes.
+
+Files: {', '.join(files)} (a file that another one imports comes first). Every `sorry` becomes a proof.
+After each Edit or Write of a .lean file the compiler and our checks run by themselves, and you are told what is new. So write early and in small steps; answer a finding at once, or if it is a question, decide it.
+Search with Grep in TauCeti/ and .lake/packages/mathlib/Mathlib/, by the shape of the statement, before you prove a step by hand. `exact?`, `apply?`, `rw?` or `simp?` in place of a sorry also gives an answer after the edit. Try things out in .piece/scratch/<Name>.lean, which is compiled too.
+The statements are agreed: do not change them. If one is false or a step has no proof, leave the sorry, write the counterexample or the missing step into .piece/unfinished.md, and end.
+A proof has at most 50 lines. No new definition or import that is not needed. At the end delete every binder, `have` and import that nothing uses.
+Then make .piece/title.txt (`feat(<path below TauCeti>): ...`) and .piece/body.md true for the final files. The body: first line `Roadmap: <Area>`, the main statement in a lean block, what is not included, the proof in a few sentences, a reference, then the five lines of `Quality pass:` as .github/pull_request_template.md explains them; you cannot see open pull requests, so say in Q2 only what you searched. Last line: `🤖 Generated with [Claude Code](https://claude.com/claude-code)`.
+
+Steps:
+{text(W / 'steps.md').strip() or '(none given)'}
+
+Found before you started:
+""" + ("\n".join("- " + h for h in hints) or "- nothing: the statements compile, and no single library lemma proves them")
+
+
+def stream():
+    """numbers of Claude's stream, no text"""
+    o = {"turns": 0, "tools": 0, "end": "none", "tokens": {}, "first": None, "seen": []}
+    for l in open(STATE / "stream.jsonl", encoding="utf8", errors="replace"):
+        try: d = json.loads(l)
+        except ValueError: continue
+        if not isinstance(d, dict): continue
+        if d.get("type") == "system" and d.get("subtype") == "init": o["seen"] = d.get("tools", [])
+        elif d.get("type") == "assistant":
+            o["turns"] += 1; o["tools"] += sum(c.get("type") == "tool_use" for c in d["message"].get("content", []) if isinstance(c, dict))
+        elif d.get("type") == "result":
+            o["end"] = str(d.get("subtype")) + (" error" if d.get("is_error") else "")
+            if d.get("is_error") and re.search(r"limit", str(d.get("result")), re.I): o["end"] = "usage limit"
+            u = d.get("usage") or {}
+            o["tokens"] = {k: u.get(f) for k, f in (("in", "input_tokens"), ("cache_write", "cache_creation_input_tokens"), ("cache_read", "cache_read_input_tokens"), ("out", "output_tokens"))}
+    return o
+
+
+def prove():
+    minutes, t0 = int(os.environ["PROVER_MIN"]), time.time()
+    end = min(t0 + 60 * minutes, int(os.environ.get("START", t0)) + 130 * 60)      # the job ends at 150 min
+    minutes = int((end - t0) / 60)
+    save("deadline.json", end); r = str(ROOT)
+    me = lambda w, s: [{"type": "command", "command": f"{sys.executable} -I -X utf8 {HERE}/runner.py {w}", "timeout": s}]
+    (STATE / "settings.json").write_text(json.dumps({
+        "permissions": {"allow": [f"Edit(/{r}/TauCeti/**)", f"Edit(/{r}/.piece/**)"], "deny": ["Read(//proc/**)", "Read(//sys/**)"]},
+        "hooks": {"PostToolUse": [{"matcher": "Edit|Write", "hooks": me("edited", 1200)}], "Stop": [{"hooks": me("ending", 1800)}]}}), "utf8")
+    cmd = ["claude", "-p", "--model", os.environ["MODEL"], "--effort", os.environ["EFFORT"], "--output-format", "stream-json", "--verbose",
+           "--permission-mode", "dontAsk", "--setting-sources", "user", "--settings", str(STATE / "settings.json"), "--strict-mcp-config",
+           "--tools", "Read,Edit,Write,Grep,Glob"]
+    with open(STATE / "stream.jsonl", "wb") as log:
+        p = subprocess.Popen(cmd, cwd=ROOT, stdin=subprocess.PIPE, stdout=log, stderr=subprocess.STDOUT, start_new_session=True,
+                             env=clean() | {k: os.environ[k] for k in ("CLAUDE_CODE_OAUTH_TOKEN",)} | {"DISABLE_AUTOUPDATER": "1"})
+        p.stdin.write(order(list(changed()), minutes).encode()); p.stdin.close(); said = t0; late = False
+        while p.poll() is None:
+            time.sleep(5)
+            if time.time() > end: late = True; os.killpg(p.pid, signal.SIGTERM); time.sleep(10)
+            if late and p.poll() is None: os.killpg(p.pid, signal.SIGKILL)
+            if time.time() - said > 180:
+                said, s = time.time(), stream(); print(f"piece: minute {(said - t0) / 60:.0f}: {s['turns']} messages, {s['tools']} tool calls, {len(load('log.json', {'hook': []})['hook'])} compiles", flush=True)
+    used, s, v, log = time.time() - t0, stream(), verdict(), load("log.json", {"seconds": [], "hook": [], "caught": []})
+    files, agreed = changed(), load("heads.json", {})
+    lost = [k for n, h in agreed.items() for k, x in h.items() if heads(files.get(n, "")).get(k) != x]
+    secs = sorted(log["seconds"])
+    res = {"name": os.environ["NAME"], "request": git("rev-parse", "HEAD").strip(), "compiled": v["compiled"], "sorries": v["sorries"],
+           "finished": v["compiled"] and not v["sorries"] and not lost, "statements_changed": lost, "errors": v["errors"], "questions": v["questions"],
+           "claude": "time limit" if late else s["end"], "minutes": round(used / 60, 1), "turns": s["turns"], "tools": s["tools"], "tokens": s["tokens"],
+           "compiles": len(secs), "compile_s": {"median": secs[len(secs) // 2], "max": secs[-1]} if secs else {}, "hook_s": log["hook"],
+           "caught": log["caught"], "stops_refused": load("refused.json", 0)}
+    (W / "result.json").write_text(json.dumps(res, indent=1), "utf8")
+    print("piece: " + json.dumps({k: res[k] for k in ("compiled", "sorries", "finished", "claude", "minutes", "turns", "tools", "tokens", "compiles", "compile_s", "stops_refused")}))
+    if not s["turns"]: print(f"piece: Claude did not start: exit {p.returncode}, {len(s['seen'])} tools"); return 1
+    return 0
+
+
+def pack():
+    """the Lean files and the five texts; a file that holds the token, or anything like one, stops everything"""
+    out = Path(os.environ["OUT"]); shutil.rmtree(out, ignore_errors=True)
+    want = [ROOT / n for n in changed()] + [W / n for n in ("body.md", "title.txt", "notes.md", "unfinished.md", "result.json")]
+    tok = os.environ.get("CLAUDE_CODE_OAUTH_TOKEN", "").strip().encode()
+    for p in want:
+        if not p.is_file() or p.is_symlink(): continue
+        b = p.read_bytes()
+        if (tok and tok in b) or re.search(rb"sk-ant-|gh[opsu]_[A-Za-z0-9]{20}|github_pat_", b) or len(b) > 1_000_000:
+            shutil.rmtree(out, ignore_errors=True); print("piece: a result file looks like it holds a secret, or is over 1 MB: nothing is kept"); return 1
+        q = out / p.relative_to(ROOT).as_posix().replace(".piece/", "piece/"); q.parent.mkdir(parents=True, exist_ok=True); q.write_bytes(b)
+    return 0
+
+
+if __name__ == "__main__":
+    STATE.mkdir(parents=True, exist_ok=True)
+    sys.exit({"warm": warm, "prove": prove, "edited": edited, "ending": ending, "pack": pack}[sys.argv[1]]())

@@ -1,0 +1,186 @@
+# The prover of `piece <name> prove`: Claude Code finishes the `sorry`s of a few Lean files on a GitHub runner. After each
+# edit a hook compiles the file and runs the checks (piece/runner.py, piece/checks/).
+#
+# THIS REPOSITORY IS PUBLIC: logs and artifacts can be read by anyone.
+#   trigger   workflow_dispatch only, by the repository owner. Never add pull_request(_target), push, schedule or issue events.
+#   request   branch wip/prove-<name>-<first 8 of sha> of <owner>/TauCeti: one commit on its base, with the Lean files and
+#             .piece/{steps.md,body.md,title.txt}. Nothing in it is run except by Lean, in a box: no secret, no other process, only
+#             the checkout writable.
+#   job prove holds CLAUDE_CODE_OAUTH_TOKEN, in one step. Claude has Read, Edit, Write, Grep and Glob and no shell; it may write
+#             in TauCeti/ and .piece/ only. Its stream stays in a file that is neither printed nor uploaded.
+#   job push  holds TC_GH_TOKEN, on a machine of its own, and runs nothing from the branch or from job prove: it checks paths and
+#             sizes and pushes one commit to a new branch wip/proved-<name>-<sha8> of <owner>/TauCeti. It never forces, and knows
+#             no other repository.
+#   limits    job 150 min, prover 120 min. A newer request for the same name cancels the older one.
+name: piece
+run-name: "piece | ${{ inputs.name }} @ ${{ inputs.sha }}"
+on:
+  workflow_dispatch:
+    inputs:
+      name:
+        description: name of the piece (a-z, 0-9, -)
+        required: true
+      branch:
+        description: wip/prove-<name>-<first 8 characters of sha>
+        required: true
+      sha:
+        description: the exact 40-character head of that branch
+        required: true
+permissions:
+  contents: read
+concurrency:
+  group: piece-${{ inputs.name }}
+  cancel-in-progress: true
+jobs:
+  prove:
+    if: ${{ github.event_name == 'workflow_dispatch' && github.actor == github.repository_owner }}
+    runs-on: ubuntu-24.04
+    timeout-minutes: 150
+    env:
+      NAME: ${{ inputs.name }}
+      BRANCH: ${{ inputs.branch }}
+      SHA: ${{ inputs.sha }}
+      FORK: https://github.com/${{ github.repository_owner }}/TauCeti
+    steps:
+      - name: Input check
+        env:
+          HAVE_CLAUDE: ${{ secrets.CLAUDE_CODE_OAUTH_TOKEN != '' }}
+        run: |
+          refuse() { echo "::error::piece: REFUSED: $1"; exit 1; }
+          [[ "$NAME" =~ ^[a-z0-9][a-z0-9-]{0,80}$ ]] || refuse "malformed name"
+          [[ "$SHA" =~ ^[0-9a-f]{40}$ ]] || refuse "sha must be a full 40-character commit id"
+          [ "$BRANCH" = "wip/prove-$NAME-${SHA:0:8}" ] || refuse "the branch does not belong to this name and sha"
+          [ "$HAVE_CLAUDE" = true ] || refuse "secret CLAUDE_CODE_OAUTH_TOKEN is missing"
+          live=$(git ls-remote "$FORK" "refs/heads/$BRANCH" | cut -f1)
+          [ "$live" = "$SHA" ] || refuse "the branch is at ${live:-nothing}, not at the sha given"
+          {
+            echo "ROOT=$RUNNER_TEMP/TauCeti"; echo "STATE=$RUNNER_TEMP/piece-state"; echo "OUT=$RUNNER_TEMP/piece-out"
+            echo "SRC=$RUNNER_TEMP/src"; echo "LAKE_CACHE_DIR=$RUNNER_TEMP/lake-cache"; echo "START=$(date +%s)"
+          } >> "$GITHUB_ENV"
+          mkdir -p "$RUNNER_TEMP/lake-cache"
+      # Claude Code: the version tc-worker.yml has; bump them together.
+      - name: elan, Claude Code, bubblewrap, this repository's piece/
+        run: |
+          npm install -g --no-fund --no-audit --prefix "$HOME/.npm-global" @anthropic-ai/claude-code@2.1.354 > "$RUNNER_TEMP/npm.log" 2>&1 & npm=$!
+          { command -v bwrap || { sudo apt-get update -q; sudo apt-get install -y -q bubblewrap; }; } > "$RUNNER_TEMP/apt.log" 2>&1 & apt=$!
+          curl -sSfL https://raw.githubusercontent.com/leanprover/elan/master/elan-init.sh --retry 3 -o "$RUNNER_TEMP/elan-init.sh"
+          bash "$RUNNER_TEMP/elan-init.sh" -y --default-toolchain none
+          git init -q "$SRC"; git -C "$SRC" fetch -q --depth 1 "https://github.com/$GITHUB_REPOSITORY" "$GITHUB_SHA"
+          git -C "$SRC" checkout -q FETCH_HEAD
+          wait $npm || { tail -5 "$RUNNER_TEMP/npm.log"; exit 1; }
+          wait $apt || { tail -5 "$RUNNER_TEMP/apt.log"; exit 1; }
+          sudo sysctl -q -w kernel.apparmor_restrict_unprivileged_userns=0 || true
+          bwrap --ro-bind / / --dev /dev --unshare-pid --proc /proc true || { echo "::error::piece: REFUSED: no box for Lean on this runner"; exit 1; }
+          { echo "$HOME/.elan/bin"; echo "$HOME/.npm-global/bin"; } >> "$GITHUB_PATH"
+          "$HOME/.npm-global/bin/claude" --version
+      - name: Day
+        id: day
+        run: echo "day=$(date -u +%F)" >> "$GITHUB_OUTPUT"
+      # Read only: tc-verify.yml writes this entry.
+      - name: Git objects of an earlier clone
+        continue-on-error: true
+        uses: actions/cache/restore@v4
+        with:
+          path: ${{ runner.temp }}/TauCeti/.git
+          key: tc-git-v1-${{ steps.day.outputs.day }}
+          restore-keys: tc-git-v1-
+      - name: The request on its base
+        run: |
+          up=https://github.com/TauCetiProject/TauCeti
+          if ! { [ -d "$ROOT/.git" ] && [ "$(git -C "$ROOT" remote get-url origin)" = "$up" ] &&
+                 git -C "$ROOT" fetch -q origin +refs/heads/main:refs/remotes/origin/main; }; then
+            rm -rf "$ROOT"; git clone -q --filter=blob:none "$up" "$ROOT"
+          fi
+          cd "$ROOT"
+          git fetch -q "$FORK" "refs/heads/$BRANCH"
+          [ "$(git rev-parse FETCH_HEAD)" = "$SHA" ] || { echo "::error::piece: fetched head differs"; exit 1; }
+          git checkout -q -f --detach "$SHA"
+          git diff --no-renames --name-status HEAD^ HEAD > "$RUNNER_TEMP/changed.txt"
+          if grep -vqE $'^[AM]\t(TauCeti(/[A-Za-z_][A-Za-z0-9_\']*)+\\.lean|\\.piece/(steps\\.md|body\\.md|title\\.txt))$' "$RUNNER_TEMP/changed.txt"; then
+            echo "::error::piece: REFUSED: the request changes something else than Lean files of TauCeti/"; exit 1
+          fi
+          if ! git diff --quiet "$(git merge-base origin/main HEAD)" HEAD -- lakefile.toml lean-toolchain lake-manifest.json scripts .github; then
+            echo "::error::piece: REFUSED: the base changes the build files of main"; exit 1
+          fi
+          echo "piece: $(grep -c '\.lean$' "$RUNNER_TEMP/changed.txt") Lean file(s) on base $(git rev-parse --short=10 HEAD^), $(( $(date +%s) - START )) s"
+      - name: Mathlib's oleans, Tau Ceti's cache map
+        run: |
+          mkdir -p "$HOME/.lake"
+          cat > "$HOME/.lake/config.toml" <<'TOML'
+          [[cache.service]]
+          name = "tauceti-public"
+          kind = "s3"
+          artifactEndpoint = "https://cache.taucetiproject.org/artifacts"
+          revisionEndpoint = "https://cache.taucetiproject.org/revisions"
+          TOML
+          cd "$ROOT"
+          lake exe cache get > "$RUNNER_TEMP/mathlib-cache.log" 2>&1 || { tail -20 "$RUNNER_TEMP/mathlib-cache.log"; exit 1; }
+          ok=""
+          for pause in 5 60 0; do
+            if lake cache get --service tauceti-public --repo TauCetiProject/TauCeti --mappings-only --max-revs=100 > "$RUNNER_TEMP/map.log" 2>&1; then ok=1; break; fi
+            sleep "$pause"
+          done
+          [ -n "$ok" ] || { tail -n 5 "$RUNNER_TEMP/map.log" | cut -c1-600; echo "::error::piece: the published cache map could not be fetched"; exit 1; }
+          echo "piece: caches ready after $(( $(date +%s) - START )) s"
+      - name: First compile
+        run: |
+          python3 -I -X utf8 "$SRC/piece/runner.py" warm
+          echo "piece: ready for Claude after $(( $(date +%s) - START )) s"
+      # The ONLY step with the token. It prints numbers.
+      - name: Claude proves
+        env:
+          CLAUDE_CODE_OAUTH_TOKEN: ${{ secrets.CLAUDE_CODE_OAUTH_TOKEN }}
+          MODEL: claude-opus-5-6
+          EFFORT: high
+          PROVER_MIN: "120"
+        run: |
+          rc=0; python3 -I -X utf8 "$SRC/piece/runner.py" prove || rc=$?
+          python3 -I -X utf8 "$SRC/piece/runner.py" pack
+          exit "$rc"
+      - name: Hand over the result
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: piece-out
+          path: ${{ runner.temp }}/piece-out
+          if-no-files-found: error
+          retention-days: 3
+  push:
+    needs: prove
+    if: ${{ always() && needs.prove.result != 'skipped' && needs.prove.result != 'cancelled' && github.event_name == 'workflow_dispatch' && github.actor == github.repository_owner }}
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          name: piece-out
+          path: ${{ runner.temp }}/piece-out
+      - name: One commit to a new branch of the fork
+        env:
+          TC_GH_TOKEN: ${{ secrets.TC_GH_TOKEN }}
+          NAME: ${{ inputs.name }}
+          SHA: ${{ inputs.sha }}
+          OWNER: ${{ github.repository_owner }}
+          FORK: https://github.com/${{ github.repository_owner }}/TauCeti
+        run: |
+          refuse() { echo "::error::piece: REFUSED: $1"; exit 1; }
+          [[ "$NAME" =~ ^[a-z0-9][a-z0-9-]{0,80}$ ]] && [[ "$SHA" =~ ^[0-9a-f]{40}$ ]] || refuse "malformed name or sha"
+          [ -n "$TC_GH_TOKEN" ] || refuse "secret TC_GH_TOKEN is missing"
+          out="$RUNNER_TEMP/piece-out"; [ -f "$out/piece/result.json" ] || refuse "no result"
+          [ -z "$(find "$out" ! -type f ! -type d)" ] || refuse "something that is no plain file"
+          [ -z "$(find "$out" -type f -size +1000k)" ] || refuse "a file over 1 MB"
+          if grep -rqE 'sk-ant-|gh[opsu]_[A-Za-z0-9]{20}|github_pat_' "$out"; then refuse "a file looks like it holds a secret"; fi
+          git init -q "$RUNNER_TEMP/repo"; cd "$RUNNER_TEMP/repo"
+          git fetch -q --depth 1 --filter=blob:none "$FORK" "$SHA"
+          git read-tree "$SHA"
+          while IFS= read -r -d '' f; do
+            if [[ "$f" =~ ^TauCeti(/[A-Za-z_][A-Za-z0-9_\']*)+\.lean$ ]]; then to=$f
+            elif [[ "$f" =~ ^piece/(body\.md|title\.txt|notes\.md|unfinished\.md|result\.json)$ ]]; then to=".$f"
+            else refuse "unexpected path in the result"; fi
+            git update-index --add --cacheinfo "100644,$(git hash-object -w --no-filters "$out/$f"),$to"
+          done < <(cd "$out" && find . -type f -printf '%P\0')
+          export GIT_AUTHOR_NAME="$OWNER" GIT_AUTHOR_EMAIL="$OWNER@users.noreply.github.com" GIT_COMMITTER_NAME="$OWNER" GIT_COMMITTER_EMAIL="$OWNER@users.noreply.github.com"
+          new=$(printf 'wip %s: result\n\nCo-Authored-By: Claude Opus 5.6 <noreply@anthropic.com>\n' "$NAME" | git commit-tree "$(git write-tree --missing-ok)" -p "$SHA")
+          git -c credential.helper= -c credential.helper='!f() { echo username=x-access-token; echo "password=$TC_GH_TOKEN"; }; f' \
+            push -q "$FORK" "$new:refs/heads/wip/proved-$NAME-${SHA:0:8}"
+          echo "piece: pushed wip/proved-$NAME-${SHA:0:8} at $new"
