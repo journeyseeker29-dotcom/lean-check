@@ -1,4 +1,4 @@
-"""A description gives the exact length of a proof or a file: it is wrong after the next edit (first seen 2026-12-14)."""
+"""A description gives the exact length of a proof or a file: it is wrong after the next edit."""
 import re
 level = "warn"
 fires_on = ("theorem t : True := trivial\n", "- Q5 Proofs of at most 50 lines: checked — the only proof has 5 lines.\n")
