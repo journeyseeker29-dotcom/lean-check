@@ -1,19 +1,24 @@
 # Up to 6 fast compiles in ONE job: what tc-verify.yml's mode=fast does for one head (prep-many.sh has the steps), for pull
 # requests INSIDE OUR FORK only, one after the other on one machine with one clone and one download of Mathlib's oleans.
+# Beside them, in the background, the text checks of the same heads: what checks.yml does for one (prep-many-checks.sh).
 # A fast compile is two minutes of work and waited an hour for a machine: only 20 jobs run at once.
 #
 # THIS REPOSITORY IS PUBLIC: logs and artifacts can be read by anyone.
 #   trigger   workflow_dispatch only, by the repository owner. Never add pull_request(_target), push, schedule or issue events.
-#   secrets   none. Do not add any: the job runs pull-request code (`lake build`).
+#   secrets   none. Do not add any: the job runs pull-request code (`lake build`). The job's own token can only read this
+#             public repository; it goes to the text checks alone (they ask GitHub for descriptions and lists).
 #   items     1 to 6 of <pull request of <owner>/TauCeti>:<its exact 40-character head>, separated by blanks. A head that has
 #             moved is refused for that piece only.
 #   separate  before each piece the tree is the exact head and nothing else: no file of another piece, nothing another piece
 #             has built (.lake/build is removed; Mathlib's oleans stay). A piece has 12 minutes for everything; when they are
 #             over its processes are killed and the next piece starts. A piece cannot make the job fail.
 #   result    artifacts out-1 .. out-6 in the order of `items`, each uploaded when its piece is done: compile-<k>.txt (what was
-#             built, the compiler errors, the status line) and result.json {pr, head, compile: "compiles" | "errors" |
-#             "no verdict", checks, why, seconds, note}. Judge each piece by its own result.json; no result.json = no verdict.
-#             The job is red when a piece has no verdict, green otherwise (errors are an answer).
+#             built, the compiler errors, the status line), checks/ (report.txt, s0.log, body.md and the rest, as checks.yml's
+#             checks-out) and result.json {pr, head, compile: "compiles" | "errors" | "no verdict", checks: 0 | 1 a check fails |
+#             2 something could not be checked, why, seconds, note}. Judge each piece by its own result.json; no result.json
+#             = no verdict. The job is red when a compile has no verdict, green otherwise (errors and failing checks are answers).
+#   caches    both are only read here (tc-verify.yml and checks.yml write them): the open pull requests' statements must not
+#             be saved by a job that ran pull-request code.
 #   never     a full check. Every result says "fast, not a full check; never licenses self-tested": the changed modules only,
 #             no importers, no lint, no axiom / shim / module checks, no verifier. The stamp is tc-verify.yml's full mode alone.
 name: prep-many
@@ -83,6 +88,24 @@ jobs:
           git checkout -q -f --detach origin/main
           [ -z "$(git status --porcelain | sed -n 1p)" ] || { echo "::error::prep-many: the checkout differs from main"; exit 1; }
           echo "prep-many: $how, $(du -sm .git | cut -f1) MB, $SECONDS s; main $(git rev-parse --short=10 origin/main)"
+      # Read only, as the header says.
+      - name: Statements of the open pull requests, as last read
+        continue-on-error: true
+        uses: actions/cache/restore@v4
+        with:
+          path: ${{ runner.temp }}/tmp/piece-open-prs.json
+          key: open-prs-v1-${{ github.run_id }}
+          restore-keys: open-prs-v1-
+      # They need no Lean: they read git objects (a copy of the clone's, hard links) and descriptions, and go on while the
+      # steps below compile. Each piece's step waits for the checks of its own piece before its upload.
+      - name: Text checks of all pieces, started in the background
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          mkdir -p "$RUNNER_TEMP/checks/old/TauCeti" "$RUNNER_TEMP/tmp"
+          cp -al "$RUNNER_TEMP/TauCeti/.git" "$RUNNER_TEMP/checks/old/TauCeti/.git"
+          setsid nohup bash "$GITHUB_WORKSPACE/prep-many-checks.sh" > "$RUNNER_TEMP/checks/all.log" 2>&1 < /dev/null &
+          echo "prep-many: the text checks run beside the compiles from here on"
       # Before any code of a pull request runs, so that such code cannot change what a later run restores.
       - name: Keep the git objects for later runs
         if: ${{ steps.gitcache.outputs.cache-hit != 'true' }}
@@ -108,17 +131,17 @@ jobs:
           tail -2 "$RUNNER_TEMP/mathlib-cache.log"
           git rev-parse "HEAD:lake-manifest.json" "HEAD:lean-toolchain" | tr '\n' ' ' > "$RUNNER_TEMP/pins.txt"
           df -h / | tail -1; echo "prep-many: Mathlib's oleans after $SECONDS s"
-      - { name: Piece 1, if: "${{ !cancelled() }}", continue-on-error: true, timeout-minutes: 14, run: 'bash "$GITHUB_WORKSPACE/prep-many.sh" 1' }
+      - { name: Piece 1, if: "${{ !cancelled() }}", continue-on-error: true, timeout-minutes: 24, run: 'bash "$GITHUB_WORKSPACE/prep-many.sh" 1' }
       - { name: Upload 1, if: always(), uses: actions/upload-artifact@v4, with: { name: out-1, path: "${{ runner.temp }}/out-1", if-no-files-found: warn, retention-days: 3 } }
-      - { name: Piece 2, if: "${{ !cancelled() }}", continue-on-error: true, timeout-minutes: 14, run: 'bash "$GITHUB_WORKSPACE/prep-many.sh" 2' }
+      - { name: Piece 2, if: "${{ !cancelled() }}", continue-on-error: true, timeout-minutes: 24, run: 'bash "$GITHUB_WORKSPACE/prep-many.sh" 2' }
       - { name: Upload 2, if: always(), uses: actions/upload-artifact@v4, with: { name: out-2, path: "${{ runner.temp }}/out-2", if-no-files-found: ignore, retention-days: 3 } }
-      - { name: Piece 3, if: "${{ !cancelled() }}", continue-on-error: true, timeout-minutes: 14, run: 'bash "$GITHUB_WORKSPACE/prep-many.sh" 3' }
+      - { name: Piece 3, if: "${{ !cancelled() }}", continue-on-error: true, timeout-minutes: 24, run: 'bash "$GITHUB_WORKSPACE/prep-many.sh" 3' }
       - { name: Upload 3, if: always(), uses: actions/upload-artifact@v4, with: { name: out-3, path: "${{ runner.temp }}/out-3", if-no-files-found: ignore, retention-days: 3 } }
-      - { name: Piece 4, if: "${{ !cancelled() }}", continue-on-error: true, timeout-minutes: 14, run: 'bash "$GITHUB_WORKSPACE/prep-many.sh" 4' }
+      - { name: Piece 4, if: "${{ !cancelled() }}", continue-on-error: true, timeout-minutes: 24, run: 'bash "$GITHUB_WORKSPACE/prep-many.sh" 4' }
       - { name: Upload 4, if: always(), uses: actions/upload-artifact@v4, with: { name: out-4, path: "${{ runner.temp }}/out-4", if-no-files-found: ignore, retention-days: 3 } }
-      - { name: Piece 5, if: "${{ !cancelled() }}", continue-on-error: true, timeout-minutes: 14, run: 'bash "$GITHUB_WORKSPACE/prep-many.sh" 5' }
+      - { name: Piece 5, if: "${{ !cancelled() }}", continue-on-error: true, timeout-minutes: 24, run: 'bash "$GITHUB_WORKSPACE/prep-many.sh" 5' }
       - { name: Upload 5, if: always(), uses: actions/upload-artifact@v4, with: { name: out-5, path: "${{ runner.temp }}/out-5", if-no-files-found: ignore, retention-days: 3 } }
-      - { name: Piece 6, if: "${{ !cancelled() }}", continue-on-error: true, timeout-minutes: 14, run: 'bash "$GITHUB_WORKSPACE/prep-many.sh" 6' }
+      - { name: Piece 6, if: "${{ !cancelled() }}", continue-on-error: true, timeout-minutes: 24, run: 'bash "$GITHUB_WORKSPACE/prep-many.sh" 6' }
       - { name: Upload 6, if: always(), uses: actions/upload-artifact@v4, with: { name: out-6, path: "${{ runner.temp }}/out-6", if-no-files-found: ignore, retention-days: 3 } }
       - name: Result
         if: always()
@@ -130,5 +153,6 @@ jobs:
             else h=${x#*:}; echo "prep-many: piece $k: fork PR ${x%%:*} at ${h:0:10}: no verdict | no result"; fi
             [ "$(jq -r .compile "$f" 2>/dev/null)" = compiles ] || [ "$(jq -r .compile "$f" 2>/dev/null)" = errors ] || bad=1
           done
+          cat "$RUNNER_TEMP/checks/all.log" 2> /dev/null | cut -c1-300 || true
           echo "prep-many: fast, not a full check; never licenses self-tested"
           exit $bad
