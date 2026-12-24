@@ -25,7 +25,7 @@ def check(name, got, want):
 
 CHECK_A = '''"""made-up: `foo`"""
 covers = ["reuse"]
-fires_on = [("theorem a : True := foo\n", "")]
+fires_on = [("theorem a : True := foo\\n", "")]
 
 
 def find(files, body):
@@ -129,7 +129,7 @@ check("silent_on removed", scenario("silent", silent_removed)[0], "refused")
 
 def no_mistake(root):
     p = root / "piece" / "checks" / "aaa.py"
-    p.write_text(p.read_text().replace(')]\n', '), ("theorem z : True := foo\n", "")]\n', 1))
+    p.write_text(p.read_text().replace(')]\n', '), ("theorem z : True := foo\\n", "")]\n', 1))
 check("check changed, mistake not among added examples", scenario("nomistake", no_mistake)[0], "refused")
 
 

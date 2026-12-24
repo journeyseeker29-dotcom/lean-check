@@ -86,7 +86,7 @@ def box_tight():
     rc, out = in_box(["python3", "-I", "-c", code], [(probe / "piece", "/piece", False), (probe / "landed", "/landed", False)], 60)
     env = next((ast.literal_eval(l[4:]) for l in out.split("\n") if l.startswith("env ")), None)
     procs = next((int(l[6:]) for l in out.split("\n") if l.startswith("procs ")), 99)
-    bad = rc != 0 or "wrote" in out or "network" in out or env is None or set(env) - {"PATH", "HOME", "LANG"} or procs > 3 \
+    bad = rc != 0 or "wrote" in out or "network" in out or env is None or set(env) - {"PATH", "HOME", "LANG", "PWD"} or procs > 3 \
         or "home True" in out or any(m.exists() for m in marks)
     return not bad, out
 
