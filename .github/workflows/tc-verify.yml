@@ -35,6 +35,8 @@
 #             prints its `build:` line, a whole-library build, or more modules than fit the time left (`spm_ms` each), stops
 #             the job with `tc-verify: status too-big | N importers`. That is never a pass either.
 #   spm_ms    milliseconds per module in that size rule only, 500-2250 (default 2250 = 9 CPU-s on 4 cores); no other rule reads it.
+#             Counted are the modules Lake compiles again: a change reaches a module through `public import`s and one last import of any
+#             kind, so most importers are only replayed (40 ms each here). If that count fails, every importer counts as before.
 name: tc-verify
 run-name: "tc-verify${{ inputs.mode == 'fast' && ' fast' || '' }} | ${{ inputs.repo == 'TauCetiProject/TauCeti' && '#' || 'fork PR ' }}${{ inputs.pr }}${{ inputs.mode == 'fast' && ' fast' || '' }} @ ${{ inputs.head }}"
 on:
@@ -307,6 +309,24 @@ jobs:
           vpid=$!
           tail -n +1 -f --pid="$vpid" "$err" | LC_ALL=C sed -u -E 's/^(.{2000}).+$/\1 ... (line cut)/' &
           tpid=$!
+          rb=$(python3 -I - "$BASE" "$HEAD" <<'PY' || true
+          import collections, re, subprocess, sys
+          def git(*a): return subprocess.run(["git", *a], capture_output=True, text=True, check=True).stdout
+          base, head = sys.argv[1:3]
+          pub, every = collections.defaultdict(set), collections.defaultdict(set)
+          for l in git("grep", "-E", r"^(public )?(meta )?import (all )?TauCeti", head, "--", "TauCeti", "TauCeti.lean").splitlines():
+              _, f, x = l.split(":", 2)
+              m, x = f[:-5].replace("/", "."), re.sub(r"\s*--.*", "", x)
+              every[x.split()[-1]].add(m)
+              if x.startswith("public"): pub[x.split()[-1]].add(m)
+          seen = {f[:-5].replace("/", ".") for f in git("diff", "--name-only", f"{base}...{head}", "--", "TauCeti").split() if f.endswith(".lean")}
+          todo = list(seen)
+          while todo:
+              for y in pub[todo.pop()] - seen: seen.add(y); todo.append(y)
+          print(len(seen.union(*(every[y] for y in seen))))
+          PY
+          )
+          case "$rb" in ''|*[!0-9]*) rb=""; echo "tc-verify: NOTE the modules to compile again could not be counted; every importer counts" ;; *) echo "tc-verify: $rb modules to compile again" ;; esac
           # Fail fast: read the verifier's own `build:` line the moment it is printed (it comes before any compiling).
           toobig=""; imp=""; detail=""
           while kill -0 "$vpid" 2>/dev/null; do
@@ -317,14 +337,15 @@ jobs:
             left=$(( DEADLINE_S - ($(date +%s) - start) ))
             case "$line" in
               "build: full build ("*"argument limit"*)
-                toobig="whole-library build"; detail="${imp:-unknown number of} importers" ;;
+                if [ -n "$rb" ] && [ $(( rb * SPM_MS / 1000 + 900 )) -le "$left" ]; then echo "tc-verify: whole-library build, $rb modules to compile, the rest is replayed"
+                else toobig="whole-library build"; detail="${imp:-unknown number of} importers"; fi ;;
               "build: full build ("*)
                 toobig="whole-library build"; detail="whole-library build, importers not counted" ;;
               *)
                 if [ -n "$imp" ] && [ -n "$chg" ]; then
-                  need=$(( (imp + chg) * SPM_MS / 1000 ))
+                  if [ -n "$rb" ]; then need=$(( (rb * SPM_MS + (imp + chg) * 40) / 1000 )); else need=$(( (imp + chg) * SPM_MS / 1000 )); fi
                   if [ "$need" -gt "$left" ]; then
-                    toobig="$((imp + chg)) modules need about $((need / 60)) min at spm_ms $SPM_MS, $((left / 60)) min of the deadline are left"
+                    toobig="${rb:-$((imp + chg))} modules to compile need about $((need / 60)) min at spm_ms $SPM_MS, $((left / 60)) min of the deadline are left"
                     detail="$imp importers"
                   else
                     echo "tc-verify: size fits | $imp importers, about $((need / 60)) min of building at spm_ms $SPM_MS, $((left / 60)) min left"
