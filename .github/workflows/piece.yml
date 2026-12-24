@@ -128,6 +128,7 @@ jobs:
           echo "piece: caches ready after $(( $(date +%s) - START )) s"
       - name: First compile
         run: |
+          python3 -I -X utf8 "$SRC/piece/box.py" tight "$ROOT" "$ROOT/.lake/packages/mathlib"
           python3 -I -X utf8 "$SRC/piece/runner.py" warm
           echo "piece: ready for Claude after $(( $(date +%s) - START )) s"
       # The ONLY step with the token. It prints numbers.
@@ -180,6 +181,7 @@ jobs:
           while IFS= read -r -d '' f; do
             if [[ "$f" =~ ^TauCeti(/[A-Za-z_][A-Za-z0-9_\']*)+\.lean$ ]]; then to=$f
             elif [[ "$f" =~ ^piece/(steps\.md|body\.md|title\.txt|notes\.md|unfinished\.md|result\.json)$ ]]; then to=".$f"
+            elif [[ "$f" =~ ^piece/parts/[1-9]/(files/TauCeti(/[A-Za-z_][A-Za-z0-9_\']*)+\.lean|steps\.md|body\.md|title\.txt)$ ]]; then to=".$f"
             else refuse "unexpected path in the result"; fi
             git update-index --add --cacheinfo "100644,$(git hash-object -w --no-filters "$out/$f"),$to"
           done < <(cd "$out" && find . -type f -printf '%P\0')

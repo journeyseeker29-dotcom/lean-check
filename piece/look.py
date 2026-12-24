@@ -61,15 +61,13 @@ def search(head, own):
     there = set(git("ls-tree", "-r", "--name-only", base, "--", *names).split("\n")) if names else set()
     new, old = {f: git("show", f"{head}:{f}") for f in names}, {f: git("show", f"{base}:{f}") for f in names if f in there}
     if not names: return True, ["search: no Lean file changed"]
-    with cf.ThreadPoolExecutor() as ex:
-        said = ex.submit(open_prs.rows, CLONE, main)
-        landed = near.rows(CLONE, main, MATHLIB); t = time.time() - T0
-        try: theirs, lost = said.result()
-        except Exception as e: theirs, lost = None, [f"{type(e).__name__} {e}"[:300]]
+    lib = near.Library(CLONE, main, MATHLIB)                                                       # reads both libraries beside this
+    try: theirs, lost = open_prs.rows(CLONE, main)
+    except Exception as e: theirs, lost = None, [f"{type(e).__name__} {e}"[:300]]
     short = lambda w: " ".join(w.split()[:2 if w.startswith("forge") else 1])                      # the number, nobody's name
     rivals = [(short(w), n, s) for w, n, s in theirs or [] if short(w) != "#" + own]
-    lines = near.questions(near.Index(landed), new, old, {}, rivals)
-    head_line = f"search: {len(landed)} landed statements, {len(rivals)} in open pull requests, {len(lines)} close to ours (libraries read after {t:.0f} s, all {time.time() - T0:.0f} s)"
+    lines = lib.questions(new, old, {}, rivals); lib.close()
+    head_line = f"search: {lib.size} landed statements, {len(rivals)} in open pull requests, {len(lines)} close to ours ({time.time() - T0:.0f} s)"
     if theirs is None: return False, [head_line, "search: ERROR - the open pull requests could not be read, no verdict on rivals: " + lost[0], *lines]
     if lost: lines.append(f"WARN {len(lost)} open pull requests are unreadable: {', '.join(short(x) for x in lost[:8])}")
     return True, [head_line, *lines]

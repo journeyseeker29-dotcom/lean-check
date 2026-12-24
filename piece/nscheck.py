@@ -77,8 +77,8 @@ in_mathlib = set()
 if heads:
     pat = r'^(@\[.*\] )?([a-z]+ )*(def|structure|class|abbrev|inductive) (_root_\.)?([A-Za-z.]*\.)?(' + '|'.join(sorted(heads)) + r')( |$|\.\{)'
     find = re.compile(r'(?:def|structure|class|abbrev|inductive) (\S+?)(?:\.\{.*)?(?: |$)')
-    in_mathlib = {m[1].split('.')[-1] for m in map(find.search, git('grep', '-hE', pat, 'HEAD', '--', 'Mathlib', repo=MATHLIB, ok=(0, 1)).splitlines()) if m}
-    own = {m[1].split('.')[-1] for m in map(find.search, git('grep', '-hE', pat, sha, '--', 'TauCeti', ok=(0, 1)).splitlines()) if m}
+    in_mathlib = {m[1].split('.')[-1] for m in map(find.search, git('grep', '-hP', pat, 'HEAD', '--', 'Mathlib', repo=MATHLIB, ok=(0, 1)).splitlines()) if m}
+    own = {m[1].split('.')[-1] for m in map(find.search, git('grep', '-hP', pat, sha, '--', 'TauCeti', ok=(0, 1)).splitlines()) if m}
     in_mathlib -= own
 warn = 0
 for (f, n), h in new.items():
