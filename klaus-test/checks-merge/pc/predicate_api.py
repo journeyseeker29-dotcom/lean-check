@@ -1,0 +1,42 @@
+"""A new predicate filed without a non-degenerate instance or a congruence lemma for the data it ignores (first seen 2026-12-23). Judgement: one question.
+Ask: the loader drops a hit whose line stands unchanged on main, so predicates that are already on main in a file the piece edits are not asked about.
+Widened (draft): a new predicate is also asked about the projections of its sibling predicate (ledger 108); a new public def,
+abbrev or structure is asked whether it has its _def or _iff lemma (ledger 104, 119)."""
+import re
+
+covers = ["ledger 73 new-predicate-without-real-instance", "ledger 86 predicate-without-built-instance",
+          "ledger 127 missing-congr", "ledger 108 sibling-predicate-projection-missing",
+          "ledger 104 def-without-_def-lemma", "ledger 119 def-lemma-missing", "api-design"]
+ask = ("new predicate or definition: is there a non-degenerate instance built from Mathlib data, a congruence lemma for the data it ignores, "
+       "the projections its sibling has, and a _def or _iff lemma? A predicate with only zero or closure lemmas was red")
+fires_on = [("def HasOffDiagKernel (K : X → X → ℝ) : Prop := ∀ x y, x ≠ y → |K x y| ≤ 1\n", ""),
+            ("def bundle (v : α → ℝ) : Set α := {i | v i ≠ 0}\n\ntheorem mem_bundle {v : α → ℝ} {i : α} : i ∈ bundle v ↔ v i ≠ 0 := Iff.rfl\n", "")]
+DECL = re.compile(r"(?m)^(?:@\[[^\]]*\]\s*)*((?:(?:public|private|protected|noncomputable|scoped)\s+)*)"
+                  r"(structure|inductive|def|abbrev|class)\s+([^\s({\[:⟨]+)")
+PRED = re.compile(r"(?:\w+\.)*(?:Is|Has)[A-Z]\w*")
+
+
+def find(files, body):
+    out = []
+    allt = "\n".join(files.values())
+    for name, text in files.items():
+        code = re.sub(r"/-.*?-/", lambda m: "\n" * m[0].count("\n"), text, flags=re.S)
+        for m in DECL.finditer(code):
+            n = code.count("\n", 0, m.start()) + 1
+            full = m[3]
+            short = full.split(".")[-1]
+            mods = m[1] or ""
+            if PRED.fullmatch(full):
+                tail = code[m.end():]
+                stop = re.search(r"(?m)^(?:@\[|namespace |end\b|(?:public |private )?(?:structure|inductive|def|abbrev) )", tail)
+                block = code[m.start():m.end()] + tail[:stop.start() if stop else len(tail)]
+                if ": Prop" not in block:
+                    continue
+                out.append((name, n, f"new predicate `{short}`: " + ask[len("new predicate or definition: "):]
+                            + " Does a sibling predicate have projections (sum_eq, mem_...) that this one lacks?"))
+                continue
+            if "private" in mods or m[2] == "class":
+                continue
+            if not re.search(r"\b" + re.escape(short) + r"_(?:def|iff)\b", allt):
+                out.append((name, n, f"new {m[2]} `{short}`: is there a `{short}_def` or `{short}_iff` lemma for users who rewrite to it?"))
+    return out
