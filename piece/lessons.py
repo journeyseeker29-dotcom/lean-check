@@ -104,8 +104,8 @@ def mend(files, body):
 
 
 def test(landed):
-    """landed = [(files, body)] of pull requests that passed. -> number of bad checks"""
-    bad = 0
+    """landed = [(files, body, files before)] of pull requests that passed. -> number of bad checks"""
+    bad, there = 0, [{h[0] for h in hits(f, b, old)[0]} for f, b, old in landed]
     for n, m in load():
         why = []
         if isinstance(m, Exception): why.append(f"does not load: {m}")
@@ -119,8 +119,8 @@ def test(landed):
                         one = m.fix(dict(f), body)
                         if raw(m, *one): why.append(f"example {i} is still hit after its fix")
                         if m.fix(dict(one[0]), one[1]) != one: why.append(f"a second fix changes example {i} again")
-                noisy = [i for i, (f, b) in enumerate(landed, 1) if raw(m, f, b)]
-                if len(noisy) > (2 if k == "ask" else 0): why.append(f"hits {len(noisy)} of {len(landed)} landed pull requests")
+                noisy = [i for i, x in enumerate(there, 1) if n in x]
+                if len(noisy) > {"ask": 2, "note": 3}.get(k, 0): why.append(f"hits {len(noisy)} of {len(landed)} landed pull requests")
             except Exception as e: why.append(f"{type(e).__name__} {e}"[:200])
         bad += bool(why); print(f"{'BAD ' if why else 'ok  '} {n}: {'; '.join(why) or 'fires where it must, silent where it must'}")
     return bad

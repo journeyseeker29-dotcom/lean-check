@@ -44,6 +44,13 @@ lean_source() {
     mkdir -p "$HOME/.elan/toolchains/source/src" && ln -sfn "$L/src" "$HOME/.elan/toolchains/source/src/lean"
 }
 
+# names: our work names, as the public branches of the fork show them: a description may not hold one (bodynames.py)
+names() {
+  git ls-remote "$FORK" 'refs/heads/prereview/*' 'refs/heads/staged/*' 'refs/heads/atomic/*' > "$D/names" && [ -s "$D/names" ] &&
+    cut -f2 "$D/names" | sed -nE 's#^refs/heads/(prereview|staged)/##p' | jq -Rn '[inputs | {(.): 0}] | add // {}' > "$D/tags.json" &&
+    cut -f2 "$D/names" | sed -n "s#^refs/heads/\(atomic/.*\)#update refs/remotes/fork/\1 $(g rev-parse $M)#p" | g update-ref --stdin
+}
+
 mkdir -p "$D"; rm -f "$D/env"
 clone old || { echo "setup: no usable earlier clone, main is fetched anew"; twice clone new; }
 echo "setup: main $(g rev-parse --short=10 $M), $SECONDS s"
@@ -54,6 +61,6 @@ twice shallow "$D/roadmap" https://github.com/TauCetiProject/TauCetiRoadmap refs
 twice lean_source $lean "$tag" & c=$!
 files || { echo "setup: the files of main are not complete, everything is fetched anew"; twice clone new; twice files; }
 n=$(wc -l < "$D/missing"); wait $a; wait $b; wait $c
-echo '{}' > "$D/tags.json"; mkdir -p "$HERE/../prereview-bodies"                       # the lists of working names stay private: empty here
+twice names; mkdir -p "$HERE/../prereview-bodies"                                        # bodynames wants the folder; here it is empty
 printf '%s\n' "DUPCHECK_REPO=$R" "BODYNAMES_MATHLIB=$D/mathlib" "BODYNAMES_ROADMAP=$D/roadmap/TauCetiRoadmap" "BODYNAMES_TAGS=$D/tags.json" > "$D/env"
 echo "setup: Mathlib ${lib:0:10}, Lean $tag, roadmap, $n missing files of main: $SECONDS s"
