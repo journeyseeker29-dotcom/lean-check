@@ -3,7 +3,9 @@
 
   runner.py warm     fetch what the files import; compile them once with `exact?` in place of every `sorry`
   runner.py prove    one `claude -p` on the files; hooks below; then .piece/result.json (always)
-  runner.py edited   hook after Edit / Write: compile that file and run the checks at the same time, answer with what is new
+  runner.py edited   hook after every tool call. After Edit / Write: the checks and the compiler at the same time; a new FAIL or ASK of the checks
+                     is the answer at once, the compiler stopped (it answers at the next save). Else: what is new. Any call: what a search found
+  runner.py search   the search for near statements, started by a save that changed a statement: nobody waits for it, it leaves a letter
   runner.py ending   hook when Claude wants to stop: refuse while there is an error or a `sorry` (4 times at most)
   runner.py pack     copy the result, and nothing else, to the folder that the workflow uploads
 
@@ -24,7 +26,7 @@ KEEP = ("PATH", "HOME", "LANG", "ROOT", "STATE", "LAKE_CACHE_DIR", "NAME")      
 CODE = re.compile(r"#eval|\b(run_cmd|run_elab|run_tac|run_meta|by_elab|initialize|builtin_initialize|unsafe|elab|elab_rules|"
                   r"extern|implemented_by|simproc|simproc_decl|dsimproc|native_decide|macro|macro_rules|syntax|declare_syntax_cat|IO|IO\.\w+)\b|\bmeta\b")                     # code that runs while Lean compiles; a filter, the box is the wall
 OPEN = re.compile(r"\b(sorry|admit|native_decide)\b|^\s*axiom\b", re.M)
-REFUSALS, FILE_S = 4, 600
+REFUSALS, FILE_S, LIVE = 4, 600, []                                           # LIVE: the commands of this process, to stop the compiler
 
 
 def clean():
@@ -41,6 +43,7 @@ def run(cmd, timeout, cwd=ROOT, box=False, data=None):
                "--die-with-parent", *cmd]
     p = subprocess.Popen([str(c) for c in cmd], cwd=cwd, env=clean(), stdin=subprocess.PIPE if data else subprocess.DEVNULL,
                          stdout=subprocess.PIPE, stderr=subprocess.STDOUT, start_new_session=True)
+    LIVE.append(p)
     try:
         out, rc = p.communicate(data, timeout)[0], p.returncode
     except subprocess.TimeoutExpired:
@@ -201,14 +204,18 @@ def scripts(sha, files):
     with cf.ThreadPoolExecutor() as ex: return [l for r in ex.map(one, todo.items()) for l in r]
 
 
+def base(files): return {n: git("show", "HEAD^:" + n) for n in files if git("ls-tree", "HEAD^", "--", n)}
+def key(files): return hashlib.sha256(json.dumps([[n, s] for t in files.values() for _, n, s in near.signatures(t)]).encode()).hexdigest()
+
+
 def close(files, old):
-    """statements of both libraries that are near ours; asked again only for a statement that changed"""
-    seen = load("near.json", {"key": "", "lines": []})
-    key = hashlib.sha256(json.dumps([[n, s] for t in files.values() for _, n, s in near.signatures(t)]).encode()).hexdigest()
-    if key != seen["key"]:
-        try: lines = box.call("near", clone=ROOT, mathlib=ROOT / ".lake/packages/mathlib", commit=git("rev-parse", "HEAD^").strip(), files=files, old=old, answered=[], theirs=[])
-        except Exception as e: return [("near", f"NOTE could not run: the search: {type(e).__name__} {e}"[:400])]
-        seen = {"key": key, "lines": lines}; save("near.json", seen)
+    """statements of both libraries that are near ours; asked again only for a statement that changed, one search at a time"""
+    with open(STATE / "search.lock", "a") as lock:
+        fcntl.flock(lock, fcntl.LOCK_EX); seen = load("near.json", {"key": "", "lines": []})
+        if key(files) != seen["key"]:
+            try: lines = box.call("near", clone=ROOT, mathlib=ROOT / ".lake/packages/mathlib", commit=git("rev-parse", "HEAD^").strip(), files=files, old=old, answered=[], theirs=[])
+            except Exception as e: return [("near", f"NOTE could not run: the search: {type(e).__name__} {e}"[:400])]
+            seen = {"key": key(files), "lines": lines}; save("near.json", seen)
     said = {f"ask near {n}:" for c, n in lessons.answers(text(W / "steps.md")) if c == "near"}
     return [("near", l) for l in seen["lines"] if not any(a in l for a in said)]
 
@@ -219,11 +226,38 @@ def size(sha):
     return [("size", f"""ASK size: the change adds over 150 lines. Put every result that the rest does not need, and that needs nothing of the rest, into .piece/parts/<1, 2, ..>/ (files/TauCeti/.., title.txt, body.md, steps.md) and take it out here: it becomes a pull request of its own. If everything hangs together it stays one pull request: answer in .piece/steps.md: ask size piece: <what hangs on what>""")]
 
 
-def static(files):
-    old = {n: git("show", "HEAD^:" + n) for n in files if git("ls-tree", "HEAD^", "--", n)}
-    known = {tuple(x) for x in load("known.json", [])}
-    sha = commit(); now = checks(files, text(W / "body.md"), old) + scripts(sha, files) + close(files, old) + size(sha)
-    return [x for x in now if x not in known]
+def search(files, old):
+    """for a save: nobody waits. A changed statement starts the search by itself, unless one runs (it looks again at its end)"""
+    with open(STATE / "search.lock", "a") as lock:
+        try: fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        except OSError: return []
+        if key(files) != load("near.json", {}).get("key"):
+            subprocess.Popen([sys.executable, "-I", "-X", "utf8", str(HERE / "runner.py"), "search"], env=clean(), stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, start_new_session=True)
+    return []
+
+
+def searching():
+    """runner.py search: until the statements stand still; then a letter, which the next hook reads"""
+    while True:
+        files = changed(); lines = close(files, base(files))
+        if key(changed()) == key(files): break
+    save("late-near.json", [l for _, l in lines]); return 0
+
+
+def late(said):
+    """the letter of a search: its new lines. The caller holds the lock and saves `said`"""
+    try: os.replace(STATE / "late-near.json", STATE / "late.json")
+    except OSError: return []
+    got = load("late.json", []); new = [l for l in got if l not in said.get("near", [])]; said["near"] = got
+    return new
+
+
+def static(files, hook=False):
+    """the checks that need no compiler, at the same time. hook: without the search, see search()"""
+    old, known, sha = base(files), {tuple(x) for x in load("known.json", [])}, commit()
+    with cf.ThreadPoolExecutor() as ex:
+        jobs = [ex.submit(checks, files, text(W / "body.md"), old), ex.submit(scripts, sha, files), ex.submit(search if hook else close, files, old), ex.submit(size, sha)]
+        return [x for j in jobs for x in j.result() if x not in known]
 
 
 # --- the hooks
@@ -233,45 +267,59 @@ def tell(event, words):
 
 def edited():
     t0 = time.time()
-    try: p = Path(json.load(sys.stdin)["tool_input"]["file_path"]).resolve()
-    except (ValueError, KeyError, TypeError): return 0
-    if ROOT not in p.parents or not p.is_file(): return 0
-    rel, ours = p.relative_to(ROOT).as_posix(), False
-    if p.suffix == ".lean": ours = bool(LEAN.fullmatch(rel))
-    elif rel != ".piece/body.md": return 0
-    with open(STATE / "lock", "w") as lock, cf.ThreadPoolExecutor() as ex:
+    try: d = json.load(sys.stdin); p = Path(d["tool_input"]["file_path"]).resolve() if d.get("tool_name", "Edit") in ("Edit", "Write") else None
+    except (ValueError, KeyError, TypeError): p = None
+    rel = p.relative_to(ROOT).as_posix() if p and ROOT in p.parents and p.is_file() else ""
+    lean, ours, halt = rel.endswith(".lean"), bool(LEAN.fullmatch(rel)), []
+    with open(STATE / "lock", "a") as lock, cf.ThreadPoolExecutor() as ex:
+        if not lean and rel not in (".piece/body.md", ".piece/steps.md"):  # nothing to judge: only the letter of a search, unless a save is being judged (its answer brings it)
+            try: fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+            except OSError: return 0
+            said = load("said.json", {}); new = late(said)
+            if new: save("said.json", said); tell("PostToolUse", "\n".join(new[:8]))
+            return 0
         fcntl.flock(lock, fcntl.LOCK_EX)                                 # two edits at once: one after the other
-        files = changed()
-        js = ex.submit(static, files) if ours or p.suffix != ".lean" else None
-        msgs, sorry, secs = compile(p) if p.suffix == ".lean" else ([], 0, 0)
+        files, said = changed(), load("said.json", {})
+        todo = [ROOT / n for n in said.get("owed", []) if n != rel and (ROOT / n).is_file()] + [p] * lean
+        js = ex.submit(static, files, True) if ours or not lean else None
+        jc = ex.submit(lambda: [(q, *compile(q)) for q in todo if not halt])
         found = js.result() if js else []
-        said, lines, still = load("said.json", {}), [], []
-        before, full = set(said.get(rel, [])), []
-        for line, sev, t in msgs:
-            full.append(f"{line}: {sev}: {t}")
-            if sev + t in before: still.append(str(line)); continue
-            lines.append(f"{line}: {sev}: {t[:1500]}" + (" ... (whole text: .piece/last.txt)" if len(t) > 1500 else ""))
-        said[rel] = [s + t for _, s, t in msgs]
-        (W / "last.txt").write_text("\n\n".join(full), "utf8")
         old = {tuple(x) for x in said.get("", [])}
-        lines += [t for n, t in found if (n, t) not in old]
-        said[""] = [list(x) for x in found]
+        new = [t for n, t in found if (n, t) not in old]
+        if any(t.startswith(("FAIL", "ASK")) for t in new) and not jc.done():   # the writer corrects first: the compiler would judge a text that is about to change
+            halt.append(1)
+            while not jc.done():
+                for q in LIVE:
+                    try: q.returncode is None and os.killpg(q.pid, signal.SIGKILL)   # only what still runs: a number of an ended one may be another's by now
+                    except OSError: pass
+                time.sleep(0.2)
+        lines, still, full, top = [], [], [], []
+        log = load("log.json", {"seconds": [], "hook": [], "caught": []})
+        for q, msgs, sorry, secs in [] if halt else jc.result():
+            r = q.relative_to(ROOT).as_posix(); before, bad = set(said.get(r, [])), sum(s == "error" for _, s, _ in msgs)
+            top.append(f"{r}: " + (f"{bad} error(s)" if bad else "compiles") + (f", {sorry} declaration(s) with sorry" if sorry else "") + f" ({secs} s)")
+            for line, sev, t in msgs:
+                at = f"{line}" if q == p else f"{r}:{line}"; full.append(f"{at}: {sev}: {t}")
+                if sev + t in before: still.append(at); continue
+                lines.append(f"{at}: {sev}: {t[:1500]}" + (" ... (whole text: .piece/last.txt)" if len(t) > 1500 else ""))
+            said[r] = [s + t for _, s, t in msgs]; log["seconds"].append(secs)
+        said["owed"] = [q.relative_to(ROOT).as_posix() for q in todo] if halt else []
+        new += late(said)
+        (W / "last.txt").write_text("\n\n".join(full + new), "utf8")
+        lines += [t[:1500] for t in new]
+        if js: said[""] = [list(x) for x in found]
         if ours and rel in load("heads.json", {}):
             gone = lost(load("heads.json", {})[rel], heads(files.get(rel, "")))
             if gone and gone != said.get("lost") and not text(W / "findings.md"): lines.append("not as agreed any more: " + ", ".join(gone) + ". A weaker hypothesis is fine, a changed conclusion is not; note the reason in .piece/notes.md")
             said["lost"] = gone
         save("said.json", said)
-        log = load("log.json", {"seconds": [], "hook": [], "caught": []})
-        if p.suffix == ".lean": log["seconds"].append(secs)
-        log["hook"].append(round(time.time() - t0, 1))
-        log["caught"] += [t[:300] for n, t in found if (n, t) not in old]
+        log["hook"].append(round(time.time() - t0, 1)); log["early"] = log.get("early", 0) + len(halt)
+        log["caught"] += [t[:300] for t in new]
         save("log.json", log)
     if len(lines) > 8: lines = lines[:8] + [f"and {len(lines) - 8} more, all in .piece/last.txt"]
     if still: lines.append("still there, line " + ", ".join(still))
-    if p.suffix == ".lean":
-        bad = sum(s == "error" for _, s, _ in msgs)
-        lines.insert(0, f"{rel}: " + (f"{bad} error(s)" if bad else "compiles") + (f", {sorry} declaration(s) with sorry" if sorry else "") + f" ({secs} s)")
-    if lines: tell("PostToolUse", "\n".join(lines))
+    if halt: lines.append("The compiler was stopped: settle the FAIL and ASK lines first. It answers at your next save of a .lean file, of .piece/body.md or of .piece/steps.md.")
+    if lines or top: tell("PostToolUse", "\n".join(top + lines))
     return 0
 
 
@@ -293,7 +341,7 @@ def verdict():
 def ending():
     n = load("refused.json", 0)
     if n >= REFUSALS or time.time() > load("deadline.json", 0) - 120 or text(W / "unfinished.md").strip(): return 0
-    with open(STATE / "lock", "w") as lock:
+    with open(STATE / "lock", "a") as lock:
         fcntl.flock(lock, fcntl.LOCK_EX); v = verdict()
     why = v["errors"][:3] + ([f"{v['sorries']} sorry left"] if v["sorries"] else []) + ([] if text(W / "body.md").strip() else [".piece/body.md is missing"]) + \
           [q for q in v["questions"] if q.startswith(("FAIL", "ASK"))][:6]
@@ -326,8 +374,8 @@ def warm():
         p.unlink(); print(f"piece: first compile of file {i + 1} of {len(files)}: {secs} s, {len(errs)} message(s), {len(tries)} closed by exact?")
     old = [n for n in files if git("ls-tree", "HEAD^", "--", n)]
     save("known.json", scripts(git("rev-parse", "HEAD^").strip(), old) if old else [])
-    hints += [l for _, l in close(files, {n: git("show", "HEAD^:" + n) for n in old})]
-    save("hints.json", hints)
+    found = [l for _, l in close(files, base(files))]; save("said.json", {"near": found})        # said in the order: a letter does not say it again
+    save("hints.json", hints + found)
     return 0
 
 
@@ -343,7 +391,7 @@ Settle every one, in the whole piece and not only at the cited line, and change 
     return f"""You finish one small piece of Tau Ceti, a library on top of Mathlib (Lean 4), alone and without questions. You have {minutes} minutes.{found}
 
 Files: {', '.join(files)} (a file that another one imports comes first). Every `sorry` becomes a proof.
-After each Edit or Write of a .lean file the compiler and our checks run by themselves, and you are told what is new. So write early and in small steps; answer a finding at once, or if it is a question, decide it.
+After each Edit or Write of a .lean file our checks and the compiler run by themselves, and you are told what is new. A new FAIL or ASK of the checks comes at once, before the compiler: settle it, the compiler answers at the next save. So write early and in small steps; answer a finding at once, or if it is a question, decide it.
 Search with Grep in TauCeti/ and .lake/packages/mathlib/Mathlib/, by the shape of the statement, before you prove a step by hand. `exact?`, `apply?`, `rw?` or `simp?` in place of a sorry also gives an answer after the edit. Try things out in .piece/scratch/<Name>.lean, which is compiled too.
 {agreed}A hypothesis or instance that the proof does not need you drop or weaken, with a line in .piece/notes.md. If a statement is false or a step has no proof, leave the sorry, prove the others, write the counterexample or the missing step into .piece/unfinished.md, and end.
 A line that starts with FAIL must be settled. One that starts with ASK is a question: change the text, or answer with the line it gives you in .piece/steps.md.
@@ -385,7 +433,7 @@ def prove():
     me = lambda w, s: [{"type": "command", "command": f"{sys.executable} -I -X utf8 {HERE}/runner.py {w}", "timeout": s}]
     (STATE / "settings.json").write_text(json.dumps({
         "permissions": {"allow": [f"Edit(/{r}/TauCeti/**)", f"Edit(/{r}/.piece/**)"], "deny": ["Read(//proc/**)", "Read(//sys/**)"]},
-        "hooks": {"PostToolUse": [{"matcher": "Edit|Write", "hooks": me("edited", 1200)}], "Stop": [{"hooks": me("ending", 1800)}]}}), "utf8")
+        "hooks": {"PostToolUse": [{"matcher": "*", "hooks": me("edited", 1200)}], "Stop": [{"hooks": me("ending", 1800)}]}}), "utf8")
     cmd = ["claude", "-p", "--model", os.environ["MODEL"], "--effort", os.environ["EFFORT"], "--output-format", "stream-json", "--verbose",
            "--permission-mode", "dontAsk", "--setting-sources", "user", "--settings", str(STATE / "settings.json"), "--strict-mcp-config",
            "--tools", "Read,Edit,Write,Grep,Glob"]
@@ -412,7 +460,7 @@ def prove():
            "finished": v["compiled"] and not v["sorries"] and (bool(text(W / "findings.md")) or not any("(conclusion)" in k for k in gone)), "statements_changed": gone, "errors": v["errors"], "questions": v["questions"],
            "claude": "time limit" if late else s["end"], "minutes": round(used / 60, 1), "turns": s["turns"], "tools": s["tools"], "tokens": s["tokens"],
            "compiles": len(secs), "compile_s": {"median": secs[len(secs) // 2], "max": secs[-1]} if secs else {}, "hook_s": log["hook"],
-           "caught": log["caught"], "stops_refused": load("refused.json", 0)}
+           "caught": log["caught"], "early": log.get("early", 0), "stops_refused": load("refused.json", 0)}
     (W / "result.json").write_text(json.dumps(res, indent=1), "utf8")
     print("piece: " + json.dumps({k: res[k] for k in ("compiled", "sorries", "finished", "claude", "minutes", "turns", "tools", "tokens", "compiles", "compile_s", "stops_refused")}))
     if not s["turns"]: print(f"piece: Claude did not start: exit {p.returncode}, {len(s['seen'])} tools"); return 1
@@ -437,4 +485,4 @@ def pack():
 if __name__ == "__main__":
     STATE.mkdir(parents=True, exist_ok=True)
     if sys.argv[1] not in ("prove", "pack"): os.environ.pop("CLAUDE_CODE_OAUTH_TOKEN", None)       # the hooks have no use for it
-    sys.exit({"warm": warm, "prove": prove, "edited": edited, "ending": ending, "pack": pack}[sys.argv[1]]())
+    sys.exit({"warm": warm, "prove": prove, "edited": edited, "search": searching, "ending": ending, "pack": pack}[sys.argv[1]]())
