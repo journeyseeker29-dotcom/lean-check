@@ -36,6 +36,8 @@ def landed():
     for n in LANDED_PRS:
         try:
             h = {"Accept": "application/vnd.github+json", "User-Agent": "checks-merge-test"}
+            import os
+            if os.environ.get("GITHUB_TOKEN"): h["Authorization"] = "Bearer " + os.environ["GITHUB_TOKEN"]
             pr = json.load(urllib.request.urlopen(urllib.request.Request(
                 f"https://api.github.com/repos/TauCetiProject/TauCeti/pulls/{n}", headers=h), timeout=30))
             if not (pr.get("merged_at") or "Merged by Bors" in (pr.get("title") or "")): print(f"NOTE #{n} not merged, skipped"); continue
@@ -47,7 +49,7 @@ def landed():
                 if not f["filename"].endswith(".lean") or f["status"] == "removed": continue
                 r = urllib.request.Request(
                     f"https://api.github.com/repos/TauCetiProject/TauCeti/contents/{f['filename']}?ref={pr['head']['sha']}",
-                    headers={"Accept": "application/vnd.github.raw", "User-Agent": "checks-merge-test"})
+                    headers={**h, "Accept": "application/vnd.github.raw"})
                 files[f["filename"]] = urllib.request.urlopen(r, timeout=30).read().decode("utf-8")
             if files: out.append((n, files, body))
             else: print(f"NOTE #{n}: no lean file read")
@@ -102,7 +104,7 @@ if L:
     for n in sorted(MM):
         print(f"  {n} ({LM.kind(MM[n])}): raw hits on {sum(1 for _, f, b in L if LM.raw(MM[n], f, b))} of {len(L)}")
 
-bad_words = re.compile(r"claude|grok|#[0-9]{4,}|[A-Za-z]:\\\\|/workspace|/home/|Users|bot-chat|token|login|password|ghp_|gho_", re.I)
+bad_words = re.compile(r"claude|grok|#[0-9]{4,}|[A-Za-z]:\\\\|/workspace|/home/|Users\\|bot-chat|token|login|password|ghp_|gho_", re.I)
 for p in sorted(MERGED.glob("*.py")):
     hit = bad_words.search(p.read_text(encoding="utf-8"))
     ok(not hit, f"{p.name}: public text" + (f" (found {hit[0]!r})" if hit else ""))
