@@ -103,7 +103,7 @@ soon = time.strftime("%H:%M:%SZ", time.gmtime(time.time() + 900)); code, slept, 
 code, slept, *_ = case("Claude's limit", [3, 3, 0]); assert code == 0 and slept == [1800, 1800]
 code, slept, calls, starts, log, board = case("time is over", [5]); assert code == 5 and not starts and not board
 code, slept, calls, starts, *_ = case("a limit near the end", [3], AGO=280); assert code == 5 and slept == [] and calls[0][1] <= 50
-code, slept, calls, starts, log, board = case("a person must look", [1]); assert code == 1 and SECRET in board and "exit 1" in board
+code, slept, calls, starts, log, board = case("a person must look", [1]); assert code == 1 and SECRET in board and "exit 1" in board and "my login is ***" in board and LOGIN not in board
 code, slept, calls, starts, log, board = case("only a look", [1], "check"); assert code == 1 and not board
 code, *_ = case("only a look, time is over", [5], "check"); assert code == 2
 code, slept, calls, *_ = case("a fix, never stored", [0], "fix 12", stored=False, piece="fix-12"); assert code == 0 and calls[0][0] == ["fix", "12"] and (T / "branches/fix-12/.piece/klaus.log").exists()
