@@ -20,7 +20,7 @@ PY, TOOLS, LOG = [sys.executable, "-I", "-X", "utf8"], K / "tools", K / "work" /
 T0, LAST = float(os.environ.get("START") or time.time()), 330                       # minutes; the job ends at 350, GitHub's limit is 360
 GH = """#!/bin/bash
 # reading the runs of this repository is paid by the job's own token; everything else, and what that token cannot read, by the login
-case "$*" in "run view "*"-R $GITHUB_REPOSITORY"*|"run list "*"-R $GITHUB_REPOSITORY"*|"api repos/$GITHUB_REPOSITORY/actions/runs/"*)
+case "$*" in "run view "*"-R $GITHUB_REPOSITORY"*|"run list "*"-R $GITHUB_REPOSITORY"*|"api repos/$GITHUB_REPOSITORY/actions/runs/"*|"api -i repos/$GITHUB_REPOSITORY/actions/workflows/klaus.yml/runs"*)
   t=$(mktemp); GH_TOKEN=$READ_TOKEN REAL "$@" > "$t" 2> /dev/null && { cat "$t"; rm -f "$t"; exit 0; }; rm -f "$t";;
 esac
 exec REAL "$@"
