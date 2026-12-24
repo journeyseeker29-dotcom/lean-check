@@ -16,8 +16,11 @@ on:
   workflow_dispatch:
     inputs:
       area:
-        description: roadmap area (a subdirectory of TauCetiProject/TauCetiRoadmap/TauCetiRoadmap)
+        description: roadmap area (a subdirectory of TauCetiProject/TauCetiRoadmap/TauCetiRoadmap), or any1, any2, ... to let the worker choose the area itself
         required: true
+      skip:
+        description: areas the worker must not choose, comma separated (only with any1, any2, ...)
+        default: ''
       model:
         description: author model
         default: claude-opus-5-6
@@ -57,9 +60,12 @@ jobs:
           HAVE_GH: ${{ secrets.TC_GH_TOKEN != '' }}
           DRY: ${{ inputs.dry_run }}
           KIND: ${{ inputs.kind }}
+          SKIP: ${{ inputs.skip }}
         run: |
           refuse() { echo "::error::tc-worker: REFUSED: $1"; exit 1; }
           printf '%s' "$AREA" | grep -Eq '^[A-Za-z0-9]{2,100}$' || refuse "malformed area"
+          printf '%s' "$SKIP" | grep -Eq '^[A-Za-z0-9,]{0,3000}$' || refuse "malformed skip list"
+          [ "$(printf '%s' "$AREA$SKIP" | wc -l)" = 0 ] || refuse "line break in an input"
           printf '%s' "$EFFORT" | grep -Eq '^(low|medium|high)$' || refuse "effort must be low, medium or high"
           printf '%s' "$MODEL" | grep -Eq '^claude-[a-z0-9-]{3,40}$' || refuse "malformed model"
           [ "$HAVE_CLAUDE" = true ] || refuse "secret CLAUDE_CODE_OAUTH_TOKEN is missing"
@@ -127,6 +133,7 @@ jobs:
           DRY: ${{ inputs.dry_run }}
           KIND: ${{ inputs.kind }}
           INSTRUCTIONS: ${{ inputs.instructions }}
+          SKIP: ${{ inputs.skip }}
           TAUCETI_INHERIT_CLAUDE_CONFIG: ${{ inputs.instructions && '1' || '0' }}
         run: |
           if [ "$KIND" = fix ]; then
@@ -135,7 +142,10 @@ jobs:
             # runs no longer race for the same top item of the global queue.
             if printf '%s' "$AREA" | grep -Eq '^fix[0-9]{1,7}$'; then args+=(--pr "${AREA#fix}"); fi
           else
-            args=(--only roadmap --roadmap-only "$AREA" --max-open-prs 200 --self-tested --agent claude --author-model "$MODEL" --author-effort "$EFFORT" --quota-cmd "echo claude")
+            # any1, any2, ...: the worker's own free choice (an empty --roadmap-only); the number only keeps runs apart
+            only=$AREA; if printf '%s' "$AREA" | grep -Eq '^any[0-9]{1,2}$'; then only=; fi
+            args=(--only roadmap --roadmap-only "$only" --max-open-prs 200 --self-tested --agent claude --author-model "$MODEL" --author-effort "$EFFORT" --quota-cmd "echo claude")
+            if [ -z "$only" ] && [ -n "$SKIP" ]; then args+=(--roadmap-skip "$SKIP"); fi
             [ "$INSTRUCTIONS" = true ] && args+=(--extra-roadmap-prompt "$(cat "$RUNNER_TEMP/worker/new-pr-prompt.txt")")
           fi
           [ "$DRY" = true ] && args+=(--dry-run)
