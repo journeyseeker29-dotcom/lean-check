@@ -87,8 +87,11 @@ def heads(s):
     """name -> statement of each declaration (up to its `:=`), blanks normalised; the `variable` lines count as one more"""
     s = strip_comments(s)
     out = {"variable": " ".join(" ".join(re.findall(r"(?m)^variable.*(?:\n[ \t]+.*)*", s)).split())}
-    for m in re.finditer(r"(?m)^(?:@\[[^\]]*\]\s*)*((?:\w+ )*(?:theorem|lemma|def|abbrev|instance|structure|class)\s+(\S+).*?)(?::=|\bwhere\b|\n\n|\Z)", s, re.S):
-        out[m[2]] = " ".join(m[1].split())
+    for m in re.finditer(r"(?m)^(?:@\[[^\]]*\]\s*)*((?:\w+ )*(?:theorem|lemma|def|abbrev|instance|structure|class)\s+(\S+))", s):
+        i, d = m.end(), 0
+        while i < len(s) and not (d == 0 and (s.startswith((":=", "\n\n"), i) or re.match(r"\swhere\b", s[i:i + 7]))):
+            d += (s[i] in "([{⦃⟨") - (s[i] in ")]}⦄⟩"); i += 1
+        out[m[2]] = " ".join(s[m.start(1):i].split())
     return out
 
 
@@ -261,7 +264,7 @@ def warm():
         msgs, _, secs = compile(p, 900)
         tries = [(l, t) for l, _, t in msgs if "Try this" in t]
         errs = [(l, s2, t) for l, s2, t in msgs if "Try this" not in t and "exact?" not in t and "could not close the goal" not in t]
-        hints += [f"{n} line {l}: one library lemma proves it, {' '.join(t.split())[:400]}" for l, t in tries]
+        hints += [f"{n} line {l}: the library proves it in one step, {' '.join(t.split())[:400]}. If that lemma says the same, this is a duplicate: write that into .piece/unfinished.md and end" for l, t in tries]
         hints += [f"{n} line {l}: {s2}: {t[:600]}" for l, s2, t in errs[:6]]
         p.unlink(); print(f"piece: first compile of file {i + 1} of {len(files)}: {secs} s, {len(errs)} message(s), {len(tries)} closed by exact?")
     old = [n for n in files if git("ls-tree", "HEAD^", "--", n)]
