@@ -29,7 +29,7 @@ get_files() {
   list=$(for c in "$@"; do GIT_NO_LAZY_FETCH=1 git ls-tree -r "$c" || exit 1; done) || return 1
   list=$(awk '$2 == "blob" {print $3}' <<< "$list" | sort -u \
     | GIT_NO_LAZY_FETCH=1 git cat-file --batch-check='%(objectname) %(objecttype)' 2>/dev/null | awk '$2 == "missing" {print $1}')
-  [ -z "$list" ] || git fetch -q --no-tags --no-write-fetch-head --filter=blob:none "$up" --stdin <<< "$list"
+  [ -z "$list" ] || git -c fetch.negotiationAlgorithm=noop fetch -q --no-tags --no-write-fetch-head --filter=blob:none "$up" --stdin <<< "$list"
 }
 
 # run <check> <pattern of a finding that fails> <pattern of a warning> <pattern of its summary> <command..>
