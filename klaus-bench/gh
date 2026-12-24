@@ -1,7 +1,11 @@
 #!/usr/bin/env python3
 """gh - the bench's made-up GitHub. First on PATH for klaus. Never calls the real gh, never uses the network.
 Every call is written to $BENCH_GH_LOG. BENCH_GH_403=<text>: the first call whose arguments contain <text> fails with HTTP 403.
-The writer (piece.yml) is played here: a dispatch of piece.yml writes the result branch wip/proved-<name>-<sha8> into the local fork."""
+The writer (piece.yml) is played here: a dispatch of piece.yml writes the result branch wip/proved-<name>-<sha8> into the local fork.
+BENCH_LOST_DISPATCH=1: the first dispatch of piece.yml is carried out, but its answer is lost (gh fails, no run link comes back).
+BENCH_HOLD_DISPATCH=1: a dispatch of piece.yml is logged as held and never carried out (the bench cuts the run off meanwhile).
+BENCH_GH_LIMIT=<text>: the first outside call whose arguments contain <text> and every later call meet a used-up GitHub limit;
+  BENCH_GH_LIMIT=all: every outside call does. BENCH_GH_LIMIT_NTH=<n>: the n-th outside call and every later one do. The call that reads the reset time (api -i repos/...) is answered with a reset one hour ahead."""
 import hashlib, json, os, pathlib, re, subprocess, sys, time
 
 A = sys.argv[1:]
@@ -32,9 +36,29 @@ def runs():
     return json.loads(f.read_text()) if f.exists() else {}
 
 log()
+CALLS = STATE / "outside-calls"
+def ncalls():
+    try: return int(CALLS.read_text())
+    except (OSError, ValueError): return 0
+
+if A[:2] == ["api", "-i"]:
+    log("reset"); out(f"HTTP/2.0 200 OK\nx-ratelimit-reset: {int(time.time()) + 3600}\n")
+lim = os.environ.get("BENCH_GH_LIMIT", "")
+nth = os.environ.get("BENCH_GH_LIMIT_NTH", "")
+if lim or nth:
+    hit = (STATE / "limit-hit").exists()
+    if not hit and ((nth and ncalls() + 1 >= int(nth)) or (lim and (lim == "all" or any(lim in a for a in A)))):
+        (STATE / "limit-hit").write_text("1"); hit = True
+    if hit:
+        log("limit"); fail("HTTP 403: API rate limit exceeded for installation (bench: made-up limit)")
+CALLS.write_text(str(ncalls() + 1))
 bad = os.environ.get("BENCH_GH_403", "")
 if bad and any(bad in a for a in A):
     log("403"); fail("HTTP 403: Resource not accessible by integration (bench: made-up 403)")
+
+if A[:2] == ["workflow", "run"] and os.environ.get("BENCH_HOLD_DISPATCH"):
+    log("held")                                   # cut-after-intent: the dispatch is held back until the run is cut off
+    while True: time.sleep(1)
 
 if A[:2] == ["workflow", "run"]:
     fields = dict(A[i + 1].split("=", 1) for i, a in enumerate(A) if a == "-f")
@@ -42,6 +66,9 @@ if A[:2] == ["workflow", "run"]:
     R = runs(); rid = str(900000 + len(R) + 1)
     R[rid] = {"name": name, "sha": sha, "title": f"piece | {name} @ {sha}", "done_at": time.time() + float(os.environ.get("BENCH_WRITER_SECONDS", "0"))}
     (STATE / "runs.json").write_text(json.dumps(R))
+    if os.environ.get("BENCH_LOST_DISPATCH") and not (STATE / "lost-done").exists():
+        (STATE / "lost-done").write_text("1"); log("lost")
+        fail("error connecting to api.github.com: the answer was lost (bench)")
     out(f"https://github.com/made-up/lean-check/actions/runs/{rid}")
 
 if A[:2] == ["run", "list"]:

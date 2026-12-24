@@ -1,10 +1,14 @@
 # klaus-bench: the Klaus test bench with a made-up GitHub. Every failure path is one line, PASS or FAIL.
 #
 # THIS REPOSITORY IS PUBLIC: logs can be read by anyone. The log shows only PASS/FAIL lines and numbers.
-#   trigger   workflow_dispatch only, by the repository owner.
-#   secrets   none. No login is given to any step; gh is the bench's made-up GitHub, and the git remotes are local folders.
+#   trigger   workflow_dispatch only, by the repository owner. A workflow_dispatch workflow runs only from the default branch,
+#             so until this file is on main, use try.yml (on main) with test=test_bench.py on this branch.
+#   klaus     if klaus-bench/under-test/<klaus> is here, it is tested, and no secret is used.
+#             if it is not here, the private files come from the private repository journeyseeker29-dotcom/bot-comms, folder
+#             piece/klaus/ (PROPOSAL, Claude decides where the private copy lives): klaus.py (or klaus.new.py) and prover.py,
+#             checked out with TC_GH_TOKEN into $RUNNER_TEMP, outside the workspace. The token is masked, passed to git only
+#             through the environment, and the checkout keeps no credential. Nothing from the private files is printed.
 #   data      the frozen bench copies only. Nothing is pushed, filed or commented on any Tau Ceti pull request.
-#   klaus     the file under test, klaus-bench/under-test/<klaus>. Swap klaus.new.py in for the final run.
 name: klaus-bench
 run-name: "klaus-bench | ${{ inputs.klaus }}"
 on:
@@ -24,17 +28,46 @@ jobs:
   bench:
     if: ${{ github.event_name == 'workflow_dispatch' && github.actor == github.repository_owner }}
     runs-on: ubuntu-24.04
-    timeout-minutes: 60
+    timeout-minutes: 90
     steps:
       - uses: actions/checkout@v4
         with:
           persist-credentials: false
-      - name: Bench
+      - name: Private tools, only when the klaus file is not here
         env:
           KLAUS: ${{ inputs.klaus }}
-          ONLY: ${{ inputs.only }}
+          TC_GH_TOKEN: ${{ secrets.TC_GH_TOKEN }}
         run: |
           [[ "$KLAUS" =~ ^klaus[a-z.]*\.py$ ]] || { echo "bench: bad klaus file name"; exit 2; }
-          args=(--klaus "klaus-bench/under-test/$KLAUS" --engine klaus-bench/under-test)
+          ENG="$RUNNER_TEMP/klaus-engine"; rm -rf "$ENG"; cp -r klaus-bench/under-test "$ENG"
+          rm -f "$ENG/klaus.py" "$ENG/klaus.new.py" "$ENG/prover.py"
+          if [ -f "klaus-bench/under-test/$KLAUS" ]; then
+            [ -f klaus-bench/under-test/klaus.py ] && cp klaus-bench/under-test/klaus.py "$ENG/klaus.py"
+            cp "klaus-bench/under-test/$KLAUS" "$RUNNER_TEMP/klaus-under-test.py"
+            [ -f klaus-bench/under-test/prover.py ] && cp klaus-bench/under-test/prover.py "$ENG/prover.py"
+          else
+            [ -n "$TC_GH_TOKEN" ] || { echo "bench: the klaus file is not here and no login for the private repository is given; nothing ran"; exit 2; }
+            echo "::add-mask::$TC_GH_TOKEN"
+            PRIV="$RUNNER_TEMP/bot-comms"; rm -rf "$PRIV"
+            export GIT_ASKPASS="$RUNNER_TEMP/klaus-askpass" GIT_TERMINAL_PROMPT=0
+            printf '#!/bin/sh\ncase "$1" in Username*) echo x-access-token;; *) printf "%%s\\n" "$TC_GH_TOKEN";; esac\n' > "$GIT_ASKPASS"
+            chmod 700 "$GIT_ASKPASS"
+            git -c credential.helper= clone -q --depth 1 https://github.com/journeyseeker29-dotcom/bot-comms "$PRIV" >/dev/null 2>&1 \
+              || { echo "bench: the private repository could not be read; nothing ran"; exit 2; }
+            rm -f "$GIT_ASKPASS"; rm -rf "$PRIV/.git"
+            SRC="$PRIV/piece/klaus"
+            { [ -f "$SRC/$KLAUS" ] && [ -f "$SRC/prover.py" ]; } || { echo "bench: the private folder piece/klaus has no $KLAUS or no prover.py; nothing ran"; exit 2; }
+            cp "$SRC/prover.py" "$ENG/prover.py"
+            cp "$SRC/$KLAUS" "$RUNNER_TEMP/klaus-under-test.py"
+          fi
+          echo "klaus=$RUNNER_TEMP/klaus-under-test.py" >> "$GITHUB_ENV"
+          echo "engine=$ENG" >> "$GITHUB_ENV"
+      - name: Bench
+        env:
+          ONLY: ${{ inputs.only }}
+        run: |
+          args=(--klaus "$klaus" --engine "$engine")
           [ -z "$ONLY" ] || args+=(--only "$ONLY")
-          python3 -I -X utf8 klaus-bench/bench_gh.py "${args[@]}"
+          python3 -I -X utf8 klaus-bench/bench_gh.py "${args[@]}" > "$RUNNER_TEMP/klaus-bench.out" 2>&1; rc=$?
+          grep -E '^(PASS|FAIL|failures:|bench:)' "$RUNNER_TEMP/klaus-bench.out" || true
+          exit $rc
