@@ -1,0 +1,76 @@
+# Up to 3 reviews in ONE job: the same dry run as review.yml (same reviewrun.py, same engine, same rules), for private
+# reviews of pull requests INSIDE OUR FORK only. A review mostly waits for the model, and only 20 jobs run at once.
+#
+# NOTHING IS WRITTEN TO TauCetiProject: this file accepts no other repository than <owner of this repository>/TauCeti, and
+# reviewrun.py refuses every engine flag that writes. The only GitHub token here is this repository's read-only job token.
+# THIS REPOSITORY IS PUBLIC: logs and artifacts can be read by anyone.
+#   trigger     workflow_dispatch only, by the repository owner. Never add pull_request, pull_request_target, push,
+#               schedule or issue events: the job holds a subscription token.
+#   secret      CLAUDE_CODE_OAUTH_TOKEN goes to ONE step (the reviews). No `set -x`, no env dump.
+#   separate    every review has its own HOME, work and output folder: reviewrun.py deletes its credential copy at the end.
+#   result      artifacts review-out-1 .. review-out-3, in the order of `items`; judge each by its own result.json.
+name: tauceti-review-many
+run-name: "review many | ${{ inputs.tag }}"
+on:
+  workflow_dispatch:
+    inputs:
+      items:
+        description: "1 to 3 of <pull request>:<40-hex head>:<rubrics joined by +, or empty>, separated by blanks"
+        required: true
+      tag:
+        description: name the client gives this run to find it again
+        required: true
+permissions:
+  contents: read
+jobs:
+  review:
+    if: ${{ github.event_name == 'workflow_dispatch' && github.actor == github.repository_owner }}
+    runs-on: ubuntu-24.04
+    timeout-minutes: 45
+    env:
+      JOB_MIN: 45
+    steps:
+      - name: Request check
+        env:
+          ITEMS: ${{ inputs.items }}
+          TAG_INPUT: ${{ inputs.tag }}
+          HAVE_TOKEN: ${{ secrets.CLAUDE_CODE_OAUTH_TOKEN != '' }}
+        run: |
+          refuse() { echo "::error::review: REFUSED: $1"; exit 1; }
+          one='[0-9]{1,9}:[0-9a-f]{40}:([a-z][a-z-]*([+][a-z][a-z-]*)*)?'
+          [[ "$ITEMS" =~ ^$one(\ $one){0,2}$ ]] || refuse "malformed items"
+          [[ "$TAG_INPUT" =~ ^[A-Za-z0-9._-]{1,60}$ ]] || refuse "malformed tag"
+          [ "$HAVE_TOKEN" = true ] || refuse "the repository secret CLAUDE_CODE_OAUTH_TOKEN is missing or empty"
+          echo "JOB_START=$(date +%s)" >> "$GITHUB_ENV"
+      - uses: astral-sh/setup-uv@v6
+        with:
+          version: "0.14.0"
+      - name: Review tools (Claude Code CLI, reviewrun.py)
+        run: |
+          npm install -g --no-fund --no-audit --prefix "$HOME/.npm-global" @anthropic-ai/claude-code@2.1.348
+          echo "$HOME/.npm-global/bin" >> "$GITHUB_PATH"
+          curl -fsSL --retry 3 "https://raw.githubusercontent.com/${{ github.repository }}/${{ github.sha }}/reviewrun.py" -o "$RUNNER_TEMP/reviewrun.py"
+          "$HOME/.npm-global/bin/claude" --version
+      # The ONLY step that holds the subscription token.
+      - name: Reviews (dry run, nothing is posted)
+        env:
+          CLAUDE_CODE_OAUTH_TOKEN: ${{ secrets.CLAUDE_CODE_OAUTH_TOKEN }}
+          GH_TOKEN: ${{ github.token }}
+          ITEMS: ${{ inputs.items }}
+          OWNER: ${{ github.repository_owner }}
+        run: |
+          deadline=$(( JOB_START + (JOB_MIN - 5) * 60 )); i=0; pids=(); real=$HOME
+          export UV_CACHE_DIR="$real/.cache/uv" UV_PYTHON_INSTALL_DIR="$real/.local/share/uv/python"
+          for x in $ITEMS; do
+            i=$((i+1)); IFS=: read -r pr head rubrics <<< "$x"; mkdir -p "$RUNNER_TEMP/home$i"
+            HOME="$RUNNER_TEMP/home$i" python3 "$RUNNER_TEMP/reviewrun.py" --pr "$pr" --repo "$OWNER/TauCeti" --owner "$OWNER" \
+              --head "$head" --rubrics "${rubrics//+/,}" --out "$RUNNER_TEMP/review-out-$i" \
+              --work "$RUNNER_TEMP/review-work-$i" --deadline "$deadline" 2>&1 | sed "s/^/[$i] /" &
+            pids+=($!); sleep 5
+          done
+          low=99999; while [ -n "$(jobs -rp)" ]; do m=$(awk '/MemAvailable/ {print int($2/1024)}' /proc/meminfo); [ "$m" -lt "$low" ] && low=$m; sleep 5; done
+          wait; echo "review-many: lowest free memory $low MB"
+          bad=0; for k in $(seq 1 $i); do grep -q '"status": "reviewed"' "$RUNNER_TEMP/review-out-$k/result.json" || bad=1; done; exit $bad
+      - { name: Upload 1, if: always(), uses: actions/upload-artifact@v4, with: { name: review-out-1, path: "${{ runner.temp }}/review-out-1", if-no-files-found: warn, retention-days: 3 } }
+      - { name: Upload 2, if: always(), uses: actions/upload-artifact@v4, with: { name: review-out-2, path: "${{ runner.temp }}/review-out-2", if-no-files-found: ignore, retention-days: 3 } }
+      - { name: Upload 3, if: always(), uses: actions/upload-artifact@v4, with: { name: review-out-3, path: "${{ runner.temp }}/review-out-3", if-no-files-found: ignore, retention-days: 3 } }
