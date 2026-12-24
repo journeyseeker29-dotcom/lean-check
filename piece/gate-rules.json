@@ -14,6 +14,7 @@
   "seconds_per_module": 2.25,
   "full_build": {
     "max_modules": 3600,
+    "max_rebuilt": 1500,
     "seconds_per_module": 1,
     "setup_s": 420,
     "setup_long_s": 600

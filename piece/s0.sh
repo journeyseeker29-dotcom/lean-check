@@ -9,7 +9,7 @@
 # usage; 0 = neither (warnings are printed and do not change it).
 # A check passes only with exit 0 and its own summary; a crash, a missing script or an unknown exit code is ERROR.
 # size: the modules a full build compiles = all changed TauCeti/*.lean modules and the union of their transitive importers.
-#   Over full_build.max_modules FAIL (the verifier would build the whole library), from limits.serial_lane_importers
+#   Over full_build.max_modules FAIL (whole-library build), unless at most full_build.max_rebuilt are compiled again (rebuilds.py); from limits.serial_lane_importers
 #   WARN (long lane), below PASS; with the full-build command (env FORK_PR = its pull request). Numbers: gate-rules.json.
 #   A deleted or renamed TauCeti/*.lean module is a FAIL: the project's scope step then builds the whole library.
 # style: the added lines of changed .lean files: over limits.line_length characters, blanks at the end, a tab, no newline
@@ -136,13 +136,13 @@ PY
 }
 
 size_check() {
-  local nums max long spm short_setup long_setup gone list mods n top lane=normal setup deadline cmd
+  local nums max long spm short_setup long_setup gone list mods n top lane=normal setup deadline cmd most again
   nums=$("$py" -I -X utf8 -c 'import json, sys
 d = json.load(open(sys.argv[1], encoding="utf-8")); f = d["full_build"]
-v = [f["max_modules"], d["limits"]["serial_lane_importers"], f["seconds_per_module"], f["setup_s"], f["setup_long_s"]]
+v = [f["max_modules"], d["limits"]["serial_lane_importers"], f["seconds_per_module"], f["setup_s"], f["setup_long_s"], f["max_rebuilt"]]
 if not all(type(x) is int and x > 0 for x in v): sys.exit("full_build: not positive whole numbers")
 print(*v)' "$rules") || return 2
-  read -r max long spm short_setup long_setup <<< "${nums//$'\r'/}"
+  read -r max long spm short_setup long_setup most <<< "${nums//$'\r'/}"
   [[ "${FORK_PR:-}" =~ ^[0-9]{0,7}$ ]] || { echo "FORK_PR=$FORK_PR is not a pull request number"; return 2; }
   gone=$(git -c core.quotepath=off diff --name-only --no-renames --diff-filter=D "$base" "$sha" -- 'TauCeti/*.lean') || return 2
   if [ -n "$gone" ]; then
@@ -155,9 +155,18 @@ print(*v)' "$rules") || return 2
   n=$("$py" -I -X utf8 "$here/importers.py" --union "$sha" "${mods[@]}") || return 2
   n=${n//$'\r'/}; [[ "$n" =~ ^[1-9][0-9]*$ ]] || { echo "importers.py gave no number: $n"; return 2; }
   if [ "$n" -gt "$max" ]; then
+    again=$("$py" -I -X utf8 "$here/rebuilds.py" "$sha" "${mods[@]}") || return 2
+    again=${again//$'\r'/}; [[ "$again" =~ ^[1-9][0-9]*$ ]] || { echo "rebuilds.py gave no number: $again"; return 2; }
+    if [ "$again" -le "$most" ]; then
+      deadline=$(( 495 + 3 * n / 80 + 9 * again / 2 )); [ $deadline -ge 2700 ] || deadline=2700
+      cmd="gh workflow run tc-verify.yml -R $OWNER/lean-check -f repo=$OWNER/TauCeti -f pr=${FORK_PR:-<fork PR>} -f head=$sha -f lane=normal -f spm_ms=500 -f deadline_s=$deadline"
+      echo "WARN $n modules import the change, $again are compiled again, the rest is replayed (whole-library build)"
+      echo "size: $again modules to build, normal lane; full build: $cmd"
+      return 0
+    fi
     top=$("$py" -I -X utf8 "$here/importers.py" "$sha" "${mods[@]}") || return 2
     top=$(sed -nE 's/^(.*): ([0-9]+) transitive importers.*/\2 \1/p' <<< "$top" | sort -rn | awk 'NR <= 3 {printf "%s%s (%s)", s, $2, $1; s = ", "}')
-    echo "FAIL $n modules to build, over $max: the verifier would build the whole library; most importers: $top; move the new lemmas to a leaf file"
+    echo "FAIL $n modules to build, over $max, and $again compiled again, over $most: the verifier would build the whole library; most importers: $top; move the new lemmas to a leaf file"
     return 1
   fi
   setup=$short_setup; [ "$n" -ge "$long" ] && lane=long setup=$long_setup
