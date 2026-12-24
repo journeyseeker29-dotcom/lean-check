@@ -14,7 +14,7 @@ files = runner.changed(); assert list(files) == ["TauCeti/New.lean"]
 t0 = time.time(); near = runner.close(files, {}); print(f"search: {time.time() - t0:.1f} s", near); assert len(near) == 1 and "TauCeti/Old.lean" in near[0][1] and near[0][1].startswith("ASK near")
 t0 = time.time(); assert runner.close(files, {}) == near and time.time() - t0 < 0.5, "asked again without a changed statement"
 put(".piece/steps.md", "ask near norm_integral_bound: the hypothesis there is stronger than ours\n"); assert runner.close(files, {}) == []
-bad = next(lessons.examples(m)[0] for n, m in lessons.load() if lessons.kind(m) in ("block", "fix") and lessons.examples(m)[0][0]); f = {"TauCeti/New.lean": bad[0]}
+bad = next(e for n, m in lessons.load() for e in lessons.examples(m)[:1] if e[0] and lessons.open_hits({"TauCeti/New.lean": e[0]}, e[1], "", {})[0]); f = {"TauCeti/New.lean": bad[0]}
 got = runner.checks(f, bad[1], {}); print("checks:", [x[0] for x in got]); a, b = lessons.open_hits(f, bad[1], runner.text(R / ".piece/steps.md"), {}); assert [x[1] for x in got] == a + b and a
 real = box.call; box.call = lambda *a, **k: (_ for _ in ()).throw(RuntimeError("no box")); got = runner.checks(f, bad[1], {}); print(got); assert len(got) == 1 and got[0][1].startswith("NOTE could not run"); box.call = real
 assert not any(w in (HERE / "runner.py").read_text("utf8") for w in ("lessons.open_hits", "lessons.mend", "lessons.load", "lessons.hits", "near.Index", "near.rows", "near.Library", "pickle"))
