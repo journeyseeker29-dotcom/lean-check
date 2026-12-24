@@ -45,11 +45,16 @@ KEEP, LOCK = [], threading.Lock()                                               
 HIDE = [v.encode() for v in (os.environ.get("GH_TOKEN", ""), os.environ.get("READ_TOKEN", "")) if len(v) > 7]
 
 
-def note(data):
-    """into the private log, without a login should a program ever print one"""
+def hide(data):
+    """no login in the private log and in no message, should a program ever print one"""
     for v in HIDE: data = data.replace(v, b"***")
+    return data
+
+
+def note(data):
+    """into the private log"""
     with LOCK:
-        KEEP.append(data)
+        KEEP.append(hide(data))
         if not (K / "work" / PIECE).is_dir(): return
         LOG.parent.mkdir(exist_ok=True)
         with open(LOG, "ab") as f: f.write(b"".join(KEEP))
@@ -115,7 +120,7 @@ def klaus(words, shown):
     p = subprocess.Popen([*PY, str(TOOLS / "klaus.py"), *words], cwd=K, stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, start_new_session=True, env={**os.environ, "KLAUS_MINUTES": f"{left:.0f}"})
     end = threading.Timer(60 * (left + 5), lambda: (late.append(1), os.killpg(p.pid, signal.SIGKILL))); end.daemon = True; end.start()
     for l in p.stdout:
-        note(l); tail = [*tail[-39:], l.decode("utf8", "replace")]
+        l = hide(l); note(l); tail = [*tail[-39:], l.decode("utf8", "replace")]
         for u in re.findall(rf"https://github\.com/{re.escape(CI)}/actions/runs/\d+", tail[-1]):
             if u not in shown: shown.add(u); say(f"minute {minutes():.0f}: {u}")
     rc = p.wait(); end.cancel()
