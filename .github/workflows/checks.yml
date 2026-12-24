@@ -1,0 +1,81 @@
+# The static checks of one commit inside our fork of Tau Ceti (piece/s0.sh with all its parts), and a search for statements that exist
+# already on main, in Mathlib or in an open pull request (piece/look.py). Nothing of the commit is run: git objects and one description are read.
+#
+# THIS REPOSITORY IS PUBLIC: logs and artifacts can be read by anyone.
+#   trigger   workflow_dispatch only, by the repository owner. Never add pull_request(_target), push, schedule or issue events.
+#   rights    no secret; the job's own token can only read.
+#   result    the report: job summary, log and artifact checks-out (report.txt, s0.log, body.md, result.json). The run is green for exit 0;
+#             red for 1 (a check fails) and 2 (something could not be checked): the number is in result.json and in the last line of the report.
+name: checks
+run-name: "checks | fork PR ${{ inputs.pr }} @ ${{ inputs.head }}"
+on:
+  workflow_dispatch:
+    inputs:
+      pr:
+        description: number of the open pull request inside <owner>/TauCeti; its text is the description that is checked
+        required: true
+      head:
+        description: the exact 40-character head of that pull request
+        required: true
+      self:
+        description: only for an update - number of our open pull request of the project that this commit goes to
+        default: ""
+permissions:
+  contents: read
+concurrency:
+  group: checks-${{ inputs.pr }}
+  cancel-in-progress: true
+jobs:
+  checks:
+    if: ${{ github.event_name == 'workflow_dispatch' && github.actor == github.repository_owner && github.triggering_actor == github.repository_owner }}
+    runs-on: ubuntu-24.04
+    timeout-minutes: 45
+    steps:
+      - name: Day
+        id: day
+        run: |
+          echo "day=$(date -u +%F)" >> "$GITHUB_OUTPUT"
+          mkdir -p "$RUNNER_TEMP/tmp"; echo "TMPDIR=$RUNNER_TEMP/tmp" >> "$GITHUB_ENV"
+      # Read only: tc-verify.yml writes this entry.
+      - name: Git objects of an earlier clone
+        continue-on-error: true
+        uses: actions/cache/restore@v4
+        with:
+          path: ${{ runner.temp }}/TauCeti/.git
+          key: tc-git-v1-${{ steps.day.outputs.day }}
+          restore-keys: tc-git-v1-
+      - name: Statements of the open pull requests, as last read
+        continue-on-error: true
+        uses: actions/cache/restore@v4
+        with:
+          path: ${{ runner.temp }}/tmp/piece-open-prs.json
+          key: open-prs-v1-${{ github.run_id }}
+          restore-keys: open-prs-v1-
+      - name: This repository's piece/, the clones
+        run: |
+          src=$RUNNER_TEMP/src; git init -q "$src"; git -C "$src" fetch -q --depth 1 "https://github.com/$GITHUB_REPOSITORY" "$GITHUB_SHA"
+          git -C "$src" checkout -q FETCH_HEAD
+          bash "$src/piece/setup.sh" "$RUNNER_TEMP/clones"; cat "$RUNNER_TEMP/clones/env" >> "$GITHUB_ENV"
+      - name: Checks and search
+        env:
+          GH_TOKEN: ${{ github.token }}
+          PR: ${{ inputs.pr }}
+          HEAD: ${{ inputs.head }}
+          SELF: ${{ inputs.self }}
+          OUT: ${{ runner.temp }}/out
+        run: python3 -I -X utf8 "$RUNNER_TEMP/src/piece/look.py"
+      - name: Keep the statements for the next run
+        if: always()
+        continue-on-error: true
+        uses: actions/cache/save@v4
+        with:
+          path: ${{ runner.temp }}/tmp/piece-open-prs.json
+          key: open-prs-v1-${{ github.run_id }}
+      - name: Report
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: checks-out
+          path: ${{ runner.temp }}/out
+          if-no-files-found: error
+          retention-days: 7
