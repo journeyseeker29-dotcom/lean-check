@@ -4,6 +4,7 @@ Widened (draft): a new predicate is also asked about the projections of its sibl
 abbrev or structure is asked whether it has its _def or _iff lemma (ledger 104, 119)."""
 import re
 
+level = "ask"   # may ask, never block
 covers = ["ledger 73 new-predicate-without-real-instance", "ledger 86 predicate-without-built-instance",
           "ledger 127 missing-congr", "ledger 108 sibling-predicate-projection-missing",
           "ledger 104 def-without-_def-lemma", "ledger 119 def-lemma-missing", "api-design"]

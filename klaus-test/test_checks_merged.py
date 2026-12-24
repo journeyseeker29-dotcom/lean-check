@@ -62,7 +62,13 @@ LM, LP, LG = load_lessons(MERGED), load_lessons(PC), load_lessons(GH)
 MM, MP, MG = mods(LM), mods(LP), mods(LG)
 print("merged:", sorted(MM)); print("pc:", sorted(MP)); print("gh:", sorted(MG))
 
-ok(set(MM) == set(MP) | set(MG), "merged folder has every check of the PC folder and of lean-check piece/checks")
+OUT = {"q5_length"}   # retired: out of the merged folder by decision
+ok(set(MM) == (set(MP) | set(MG)) - OUT, "merged folder has every check of the PC folder and of lean-check piece/checks, except " + ", ".join(sorted(OUT)))
+ok(not (OUT & set(MM)), "retired checks are out of the merged folder: " + ", ".join(sorted(OUT)))
+ok("measurable_set" in MM, "measurable_set is kept: no retirement reason for it was found")
+if "predicate_api" in MM:
+    kp = LM.kind(MM["predicate_api"])
+    ok(kp == "ask" and getattr(MM["predicate_api"], "level", "ask") == "ask", f"predicate_api may ask, never block (kind {kp}, level {getattr(MM['predicate_api'], 'level', None)})")
 ok(all(not isinstance(m, Exception) for m in MM.values()), "every merged check loads")
 
 corpus = []
@@ -75,6 +81,17 @@ for d in (MERGED, PC, GH):
 L = landed()
 print(f"corpus: {len(corpus)} fires_on examples, {len(L)} landed pull requests read")
 corpus += [(f, b) for _, f, b in L]
+if "predicate_api" in MM:
+    probes = [{"TauCeti/Example.lean": lean} for lean, _ in examples_of(MM["predicate_api"])] + [f for _, f, _ in L]
+    probe_bodies = [body for _, body in examples_of(MM["predicate_api"])] + [b for _, _, b in L]
+    kinds, shown = set(), []
+    for f, b in zip(probes, probe_bodies):
+        found, _ = LM.hits(f, b)
+        kinds |= {k for n, k, *_ in found if n == "predicate_api"}
+        lines, _ = LM.open_hits(f, b, "")
+        shown += [l.split(" ")[0] for l in lines if l.split(" ")[1:2] == ["predicate_api:"]]
+    ok(kinds == {"ask"} and bool(shown) and set(shown) == {"ASK"},
+       f"predicate_api never blocks: its findings have kind {sorted(kinds)}, shown to the writer as {sorted(set(shown))} ({len(shown)} findings on its examples and the landed pull requests)")
 for n in sorted(MM):
     src, LS, MS = ("pc", LP, MP) if n in MP else ("lean-check", LG, MG)
     if n not in MS: ok(False, f"{n}: no source"); continue
