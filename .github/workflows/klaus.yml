@@ -1,0 +1,129 @@
+# Klaus, the conductor: takes one stored piece (or one red pull request of ours) from start to filing. It writes no proof and compiles nothing
+# itself: it starts the writer (piece.yml), the review (review.yml) and the full build (tc-verify.yml), and looks at what they say.
+#
+# THIS REPOSITORY IS PUBLIC: logs and artifacts can be read by anyone.
+#   trigger   workflow_dispatch only, by the repository owner. Never add pull_request(_target), push, schedule or issue events.
+#   login     TC_GH_TOKEN is in ONE step, the last one, in the environment of piece/conduct.py, klaus.py and the git and gh they call. What loads the
+#             learned checks (piece/checks/) or searches the libraries runs in a box without login, home and network (piece/box.py); the step
+#             before tries to get out of that box, and Klaus does not start when it can. No checkout and no file holds a login.
+#   log       here: exit codes, minutes, links to runs. Everything else goes to the branch of the piece in the private repository.
+#   again     after 5 h 30 the run starts the next one itself, with the login of the owner, at most three times; the number is kept with the piece,
+#             the input is only shown. When the machine dies, job `again` does the same.
+#   exit      0 done | 1 a person must look | 2 no verdict | the next run is started: green.
+name: klaus
+run-name: "klaus | ${{ inputs.piece }} | ${{ inputs.id }}"
+on:
+  workflow_dispatch:
+    inputs:
+      piece:
+        description: name of the stored piece (a-z, 0-9, -); a fix of pull request n is called fix-n
+        required: true
+      command:
+        description: empty = everything; check; looked; fix <n>; fix <n> check; fix <n> looked
+        default: ""
+      again:
+        description: which restart this is; only shown
+        default: ""
+      id:
+        description: a mark by which the starter finds this run again (hex)
+        default: ""
+permissions:
+  contents: read
+  actions: read
+concurrency:
+  group: klaus-${{ inputs.piece }}
+  cancel-in-progress: false
+defaults:
+  run:
+    shell: bash
+env:
+  PIECE: ${{ inputs.piece }}
+  COMMAND: ${{ inputs.command }}
+jobs:
+  klaus:
+    if: ${{ github.event_name == 'workflow_dispatch' && github.actor == github.repository_owner && github.triggering_actor == github.repository_owner }}
+    runs-on: ubuntu-24.04
+    timeout-minutes: 350
+    outputs:
+      code: ${{ steps.klaus.outputs.code }}
+      refused: ${{ steps.asked.outputs.refused || steps.box.outputs.refused }}
+    steps:
+      - name: What is asked
+        id: asked
+        env:
+          AGAIN: ${{ inputs.again }}
+          ID: ${{ inputs.id }}
+          HAVE_LOGIN: ${{ secrets.TC_GH_TOKEN != '' }}
+          HAVE_STORE: ${{ secrets.KLAUS_STORE != '' }}
+        run: |
+          refuse() { echo "refused=1" >> "$GITHUB_OUTPUT"; echo "::error::klaus: REFUSED: $1"; exit 1; }
+          [[ "$PIECE" =~ ^[a-z0-9][a-z0-9-]{0,80}$ ]] || refuse "malformed name"
+          [[ "$COMMAND" =~ ^(check|looked|fix\ [1-9][0-9]{0,6}(\ (check|looked))?)?$ ]] || refuse "unknown command"
+          n=${COMMAND#fix }; n=${n%% *}
+          if [[ "$COMMAND" == fix* || "$PIECE" =~ ^fix-[0-9]+$ ]]; then [[ "$COMMAND" == fix* && "$PIECE" = "fix-$n" ]] || refuse "a fix of pull request n has the name fix-n and the command fix n"; fi
+          [[ "$AGAIN" =~ ^[0-9]{0,2}$ && "$ID" =~ ^[0-9a-f]{0,32}$ ]] || refuse "malformed mark"
+          [ "$HAVE_LOGIN" = true ] && [ "$HAVE_STORE" = true ] || refuse "a secret is missing: TC_GH_TOKEN or KLAUS_STORE"
+          mkdir -p "$RUNNER_TEMP/tmp"
+          printf '%s\n' "START=$(date +%s)" "TMPDIR=$RUNNER_TEMP/tmp" "SRC=$RUNNER_TEMP/src" "K=$RUNNER_TEMP/klaus" >> "$GITHUB_ENV"
+          echo "day=$(date -u +%F)" >> "$GITHUB_OUTPUT"
+      # Read only: tc-verify.yml writes this entry. Without it, or when it is of no use, setup.sh fetches everything anew.
+      - name: Git objects of an earlier clone
+        continue-on-error: true
+        uses: actions/cache/restore@v4
+        with:
+          path: ${{ runner.temp }}/TauCeti/.git
+          key: tc-git-v1-${{ steps.asked.outputs.day }}
+          restore-keys: tc-git-v1-
+      - name: Statements of the open pull requests, as last read
+        continue-on-error: true
+        uses: actions/cache/restore@v4
+        with:
+          path: ${{ runner.temp }}/tmp/piece-open-prs.json
+          key: open-prs-v1-${{ github.run_id }}
+          restore-keys: open-prs-v1-
+      - name: This repository's piece/, the clones, bubblewrap
+        timeout-minutes: 15
+        run: |
+          { command -v bwrap || { sudo apt-get update -q; sudo apt-get install -y -q bubblewrap; }; } > "$RUNNER_TEMP/apt.log" 2>&1 & apt=$!
+          git init -q "$SRC"
+          for i in 1 2 3; do git -C "$SRC" fetch -q --depth 1 "https://github.com/$GITHUB_REPOSITORY" "$GITHUB_SHA" && break; sleep 5; done
+          git -C "$SRC" checkout -q FETCH_HEAD
+          bash "$SRC/piece/setup.sh" "$RUNNER_TEMP/clones"; cat "$RUNNER_TEMP/clones/env" >> "$GITHUB_ENV"
+          wait $apt || { tail -n 5 "$RUNNER_TEMP/apt.log"; exit 1; }
+      - name: The box lets nothing out
+        id: box
+        run: |
+          sudo sysctl -q -w kernel.apparmor_restrict_unprivileged_userns=0 || true
+          sudo systemctl stop docker.socket docker containerd > /dev/null 2>&1 || true      # a way to root that nothing here needs
+          python3 -I -X utf8 "$SRC/piece/box.py" tight "$DUPCHECK_REPO" "$BODYNAMES_MATHLIB" || { echo "refused=1" >> "$GITHUB_OUTPUT"; exit 1; }
+      # The ONLY step with the login. It prints exit codes, minutes and links.
+      - name: Klaus
+        id: klaus
+        env:
+          GH_TOKEN: ${{ secrets.TC_GH_TOKEN }}
+          KLAUS_STORE: ${{ secrets.KLAUS_STORE }}
+          READ_TOKEN: ${{ github.token }}
+        run: python3 -I -X utf8 "$SRC/piece/conduct.py" run
+      - name: Keep the statements for the next run
+        if: always()
+        continue-on-error: true
+        uses: actions/cache/save@v4
+        with:
+          path: ${{ runner.temp }}/tmp/piece-open-prs.json
+          key: open-prs-v1-${{ github.run_id }}
+  # Only when the machine died, or the way to Klaus broke off: no exit code, and nobody refused or cancelled.
+  again:
+    needs: klaus
+    if: ${{ always() && needs.klaus.result == 'failure' && needs.klaus.outputs.code == '' && needs.klaus.outputs.refused == '' && github.actor == github.repository_owner && github.triggering_actor == github.repository_owner }}
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    steps:
+      - name: Start the next run
+        env:
+          GH_TOKEN: ${{ secrets.TC_GH_TOKEN }}
+          KLAUS_STORE: ${{ secrets.KLAUS_STORE }}
+          READ_TOKEN: ${{ github.token }}
+        run: |
+          export K="$RUNNER_TEMP/klaus"; src="$RUNNER_TEMP/src"; git init -q "$src"
+          git -C "$src" fetch -q --depth 1 "https://github.com/$GITHUB_REPOSITORY" "$GITHUB_SHA"; git -C "$src" checkout -q FETCH_HEAD
+          python3 -I -X utf8 "$src/piece/conduct.py" again
