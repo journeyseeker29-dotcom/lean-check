@@ -84,11 +84,23 @@ def module(n): return n[:-5].replace("/", ".")
 
 
 def heads(s):
-    """name -> statement of each declaration (up to its `:=`), blanks normalised"""
-    out, s = {}, strip_comments(s)
+    """name -> statement of each declaration (up to its `:=`), blanks normalised; the `variable` lines count as one more"""
+    s = strip_comments(s)
+    out = {"variable": " ".join(" ".join(re.findall(r"(?m)^variable.*(?:\n[ \t]+.*)*", s)).split())}
     for m in re.finditer(r"(?m)^(?:@\[[^\]]*\]\s*)*((?:\w+ )*(?:theorem|lemma|def|abbrev|instance|structure|class)\s+(\S+).*?)(?::=|\bwhere\b|\n\n|\Z)", s, re.S):
         out[m[2]] = " ".join(m[1].split())
     return out
+
+
+def lost(agreed, now):
+    """what is no longer as agreed: [name, or name + ' (conclusion)']; a dropped hypothesis is normal, a new conclusion is not"""
+    def end(h):
+        d = 0
+        for i, c in enumerate(h):
+            d += (c in "([{⦃⟨") - (c in ")]}⦄⟩")
+            if c == ":" and d == 0: return h[i:]
+        return ""
+    return [k + (" (conclusion)" if k != "variable" and end(now.get(k, "")) != end(h) else "") for k, h in agreed.items() if now.get(k) != h]
 
 
 # --- the compiler
@@ -188,9 +200,9 @@ def edited():
         lines += [f"check {n}: {t}" for n, t in found if (n, t) not in old]
         said[""] = [list(x) for x in found]
         if ours and rel in load("heads.json", {}):
-            lost = [k for k, v in load("heads.json", {})[rel].items() if heads(files.get(rel, "")).get(k) != v]
-            if lost and lost != said.get("lost"): lines.append("the agreed statement is changed: " + ", ".join(lost) + ". Put it back, or give the reason in .piece/notes.md")
-            said["lost"] = lost
+            gone = lost(load("heads.json", {})[rel], heads(files.get(rel, "")))
+            if gone and gone != said.get("lost"): lines.append("not as agreed any more: " + ", ".join(gone) + ". A weaker hypothesis is fine, a changed conclusion is not; note the reason in .piece/notes.md")
+            said["lost"] = gone
         save("said.json", said)
         log = load("log.json", {"seconds": [], "hook": [], "caught": []})
         if p.suffix == ".lean": log["seconds"].append(secs)
@@ -265,7 +277,7 @@ def order(files, minutes):
 Files: {', '.join(files)} (a file that another one imports comes first). Every `sorry` becomes a proof.
 After each Edit or Write of a .lean file the compiler and our checks run by themselves, and you are told what is new. So write early and in small steps; answer a finding at once, or if it is a question, decide it.
 Search with Grep in TauCeti/ and .lake/packages/mathlib/Mathlib/, by the shape of the statement, before you prove a step by hand. `exact?`, `apply?`, `rw?` or `simp?` in place of a sorry also gives an answer after the edit. Try things out in .piece/scratch/<Name>.lean, which is compiled too.
-The statements are agreed: do not change them. If one is false or a step has no proof, leave the sorry, write the counterexample or the missing step into .piece/unfinished.md, and end.
+The conclusions are agreed: do not change them. A hypothesis or instance that the proof does not need you drop or weaken, with a line in .piece/notes.md. If a statement is false or a step has no proof, leave the sorry, prove the others, write the counterexample or the missing step into .piece/unfinished.md, and end.
 A proof has at most 50 lines. No new definition or import that is not needed. At the end delete every binder, `have` and import that nothing uses.
 Then make .piece/title.txt (`feat(<path below TauCeti>): ...`) and .piece/body.md true for the final files. The body: first line `Roadmap: <Area>`, the main statement in a lean block, what is not included, the proof in a few sentences, a reference, then the five lines of `Quality pass:` as .github/pull_request_template.md explains them; you cannot see open pull requests, so say in Q2 only what you searched. Last line: `🤖 Generated with [Claude Code](https://claude.com/claude-code)`.
 
@@ -318,10 +330,10 @@ def prove():
                 said, s = time.time(), stream(); print(f"piece: minute {(said - t0) / 60:.0f}: {s['turns']} messages, {s['tools']} tool calls, {len(load('log.json', {'hook': []})['hook'])} compiles", flush=True)
     used, s, v, log = time.time() - t0, stream(), verdict(), load("log.json", {"seconds": [], "hook": [], "caught": []})
     files, agreed = changed(), load("heads.json", {})
-    lost = [k for n, h in agreed.items() for k, x in h.items() if heads(files.get(n, "")).get(k) != x]
+    gone = [k for n, h in agreed.items() for k in lost(h, heads(files.get(n, "")))]
     secs = sorted(log["seconds"])
     res = {"name": os.environ["NAME"], "request": git("rev-parse", "HEAD").strip(), "compiled": v["compiled"], "sorries": v["sorries"],
-           "finished": v["compiled"] and not v["sorries"] and not lost, "statements_changed": lost, "errors": v["errors"], "questions": v["questions"],
+           "finished": v["compiled"] and not v["sorries"] and not any("(conclusion)" in k for k in gone), "statements_changed": gone, "errors": v["errors"], "questions": v["questions"],
            "claude": "time limit" if late else s["end"], "minutes": round(used / 60, 1), "turns": s["turns"], "tools": s["tools"], "tokens": s["tokens"],
            "compiles": len(secs), "compile_s": {"median": secs[len(secs) // 2], "max": secs[-1]} if secs else {}, "hook_s": log["hook"],
            "caught": log["caught"], "stops_refused": load("refused.json", 0)}
