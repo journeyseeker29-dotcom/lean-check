@@ -70,6 +70,7 @@ jobs:
           wait $npm || { tail -5 "$RUNNER_TEMP/npm.log"; exit 1; }
           wait $apt || { tail -5 "$RUNNER_TEMP/apt.log"; exit 1; }
           sudo sysctl -q -w kernel.apparmor_restrict_unprivileged_userns=0 || true
+          sudo systemctl stop docker.socket docker containerd > /dev/null 2>&1 || true      # a way to root that nothing here needs
           bwrap --ro-bind / / --dev /dev --unshare-pid --proc /proc true || { echo "::error::piece: REFUSED: no box for Lean on this runner"; exit 1; }
           { echo "$HOME/.elan/bin"; echo "$HOME/.npm-global/bin"; } >> "$GITHUB_PATH"
           "$HOME/.npm-global/bin/claude" --version
