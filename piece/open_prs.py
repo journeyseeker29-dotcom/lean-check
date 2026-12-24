@@ -5,13 +5,16 @@ Kept per head commit in one file, so a second call reads only what is new. Git f
   rows(clone, main) -> [(where, name, signature)]      where = "#<number> <author>" or "forge <number> <author>"
   open_prs.py <clone> <main>                           refresh and print the counts
 """
-import concurrent.futures as cf, json, os, pathlib, re, subprocess, sys, tempfile, time, urllib.request
+import concurrent.futures as cf, functools, json, os, pathlib, re, subprocess, sys, tempfile, threading, time, urllib.request
 import near
 
 UP = "TauCetiProject/TauCeti"; FORGE = f"https://git.taucetiproject.org/api/v1/repos/{UP}"
 KEEP = pathlib.Path(tempfile.gettempdir()) / "piece-open-prs.json"; FRESH = 1200         # one reading of the lists serves 20 minutes; plain data, no pickle: a cache may bring it
 Q = ('query($endCursor:String){repository(owner:"TauCetiProject",name:"TauCeta"){pullRequests(states:OPEN,first:100,after:$endCursor)'
      '{totalCount pageInfo{hasNextPage endCursor} nodes{number headRefOid author{login}}}}}').replace("TauCeta", "TauCeti")
+
+
+ONCE = threading.Lock()
 
 
 def git(c, *a, data=None, check=True):
@@ -29,11 +32,29 @@ def web(u):
             time.sleep(3 * (i + 1))
 
 
+def gh(*a, most=3900):
+    """what gh prints. A used-up request limit is waited out (at most `most` seconds), any other failure is tried three times"""
+    t0, bad = time.time(), 0
+    while True:
+        p = subprocess.run(["gh", *a], capture_output=True, timeout=600)
+        if not p.returncode: return p.stdout.decode("utf8")
+        e = p.stderr.decode("utf8", "replace").strip()
+        if re.search(r"rate limit|HTTP 429", e, re.I) and time.time() - t0 < most: print("GitHub's request limit is used up, waiting", flush=True); time.sleep(120); continue
+        bad += 1
+        if bad == 3 or "HTTP 404" in e: raise RuntimeError(e[-300:])
+        time.sleep(5 * bad)
+
+
 def github_list():
-    p = subprocess.run(["gh", "api", "graphql", "--paginate", "-f", "query=" + Q, "--jq", ".data.repository.pullRequests | "
-                        r'"n \(.totalCount)", (.nodes[] | "\(.number) \(.headRefOid) \(.author.login // "ghost")")'], capture_output=True, timeout=300)
-    if p.returncode: raise RuntimeError("open list: " + p.stderr.decode()[-200:])
-    L = p.stdout.decode().splitlines(); rows = {tuple(l.split()) for l in L if not l.startswith("n ")}; n = int(L[0].split()[1])
+    """[(number, head, author)] of every open pull request, read once per process"""
+    with ONCE: return _github_list()
+
+
+@functools.lru_cache(None)
+def _github_list():
+    L = gh("api", "graphql", "--paginate", "-f", "query=" + Q, "--jq", ".data.repository.pullRequests | "
+           r'"n \(.totalCount)", (.nodes[] | "\(.number) \(.headRefOid) \(.author.login // "ghost")")').splitlines()
+    rows = {tuple(l.split()) for l in L if not l.startswith("n ")}; n = int(L[0].split()[1])
     if abs(len(rows) - n) > 20: raise RuntimeError(f"open list incomplete: {len(rows)} of {n}")
     return sorted(rows)
 
