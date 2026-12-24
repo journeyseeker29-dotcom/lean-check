@@ -9,6 +9,10 @@ on:
       test:
         description: file name in klaus-test/
         required: true
+      author:
+        description: GitHub account for landed.py (LANDED_AUTHOR); optional for other tests
+        required: false
+        default: ""
 permissions:
   contents: read
 jobs:
@@ -30,6 +34,8 @@ jobs:
       - name: Test
         env:
           TEST: ${{ inputs.test }}
+          GH_TOKEN: ${{ github.token }}
+          LANDED_AUTHOR: ${{ inputs.author }}
         run: |
           [[ $TEST =~ ^test_[a-z_]+\.py$ ]]
           python3 -I -X utf8 "klaus-test/$TEST"

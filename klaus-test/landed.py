@@ -1,11 +1,11 @@
 #!/usr/bin/env python3
 """landed.py - landed.json for the selftest of the checks of Klaus: ten pull requests of ours that landed upstream.
 
-  python3 landed.py [OUT [INDEX]]    OUT = where landed.json is written (default: $RUNNER_TEMP/landed-out/landed.json, or ./landed.json);
+  python3 landed.py [OUT [INDEX [ACCOUNT]]]    ACCOUNT = the GitHub account (or LANDED_AUTHOR); OUT = where landed.json is written (default: $RUNNER_TEMP/landed-out/landed.json, or ./landed.json);
                                      INDEX = where the list of the ten (number, commit, files) goes (default: beside OUT, landed-index.json)
   LANDED_PRINT=1                     also print both files in the log, gzip and base64 (a job that cannot upload an artifact)
 
-What "landed" means here: a pull request of TauCetiProject/TauCeti by journeyseeker29-dotcom whose title begins with
+What "landed" means here: a pull request of TauCetiProject/TauCeti by the given account whose title begins with
 "[Merged by Bors]" (bors closes the pull request instead of marking it merged). The same filters as klaus.py selftest:
 1 to 4 files TauCeti/**.lean, "Quality pass" in the description, no "redteam" in the description. Newest first, until ten.
 Unlike klaus.py, which reads each file at the newest commit of main that touched it, a file is read at the commit on main whose
@@ -24,7 +24,9 @@ eight found or something could not be read.
 """
 import base64, gzip, hashlib, json, os, pathlib, re, sys, time, urllib.error, urllib.parse, urllib.request
 
-UP = "TauCetiProject/TauCeti"; AUTHOR = "journeyseeker29-dotcom"; API = "https://api.github.com"
+UP = "TauCetiProject/TauCeti"; API = "https://api.github.com"
+# The GitHub account whose landed pull requests are taken: an input, LANDED_AUTHOR (or the third argument). Not written in this file.
+AUTHOR = os.environ.get("LANDED_AUTHOR", "").strip()
 TOKEN = os.environ.get("GH_TOKEN") or os.environ.get("GITHUB_TOKEN") or ""
 LEAN = re.compile(r"TauCeti/[\w/]+\.lean")
 
@@ -94,6 +96,10 @@ def main():
     job = pathlib.Path(os.environ["RUNNER_TEMP"]) / "landed-out" if os.environ.get("RUNNER_TEMP") else pathlib.Path(".")
     out = pathlib.Path(sys.argv[1]) if len(sys.argv) > 1 else job / "landed.json"
     index = pathlib.Path(sys.argv[2]) if len(sys.argv) > 2 else out.with_name("landed-index.json")
+    global AUTHOR
+    if len(sys.argv) > 3 and sys.argv[3].strip(): AUTHOR = sys.argv[3].strip()
+    if not re.fullmatch(r"[A-Za-z0-9](?:[A-Za-z0-9-]{0,38})", AUTHOR):
+        raise SystemExit("landed: give the GitHub account as LANDED_AUTHOR or as the third argument")
     main_sha = get(f"/repos/{UP}/commits/main")["sha"]
     print(f"landed: token {'yes' if TOKEN else 'no'}; {UP} main {main_sha[:10]}", flush=True)
     L, idx, looked = [], [], 0
