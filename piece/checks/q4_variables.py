@@ -1,4 +1,4 @@
-"""Q4 names an instance as declared by a theorem itself although it comes from a `variable` line (first seen 2026-12-24)."""
+"""Q4 names an instance as declared by a theorem itself although it comes from a `variable` line."""
 import re
 level = "warn"
 fires_on = ("section S\nend S\nvariable [NormedAlgebra ℝ 𝕜] {d : ℝ}\n\ntheorem t (h : 0 ≤ d) : True := trivial\n",
