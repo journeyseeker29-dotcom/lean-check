@@ -288,6 +288,7 @@ def land_case(n, edit, before=None, hook=None):
     if before:
         wk = T / (n + "-main"); shutil.rmtree(wk, ignore_errors=True)
         sh("git", "clone", "-q", "--branch", "main", remote, wk); before(wk)
+        sh("git", "-C", wk, "push", "-q", "origin", "HEAD:main")
     e, d = env(n); e["LEARN_TEST_HASHES"] = os.environ["LEARN_TEST_HASHES"]
     e.update(REMOTE=str(remote), BRANCH="main", ID=n)
     edit(Path(e["ROOT"])); run(e, "pack")
