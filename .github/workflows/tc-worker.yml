@@ -64,7 +64,7 @@ jobs:
         run: |
           refuse() { echo "::error::tc-worker: REFUSED: $1"; exit 1; }
           printf '%s' "$AREA" | grep -Eq '^[A-Za-z0-9]{2,100}$' || refuse "malformed area"
-          printf '%s' "$SKIP" | grep -Eq '^[A-Za-z0-9,]{0,3000}$' || refuse "malformed skip list"
+          [ -z "$SKIP" ] || printf '%s' "$SKIP" | grep -Eq '^[A-Za-z0-9,]{1,3000}$' || refuse "malformed skip list"
           [ "$(printf '%s' "$AREA$SKIP" | wc -l)" = 0 ] || refuse "line break in an input"
           printf '%s' "$EFFORT" | grep -Eq '^(low|medium|high)$' || refuse "effort must be low, medium or high"
           printf '%s' "$MODEL" | grep -Eq '^claude-[a-z0-9-]{3,40}$' || refuse "malformed model"
