@@ -198,4 +198,4 @@ jobs:
           echo "learn: committed $new on learn/landed-$ID"
       - name: Ledger row needed
         if: steps.judge.outputs.word == 'ledger'
-        run: echo "learn: nothing changed; the conductor writes the ledger row if the finding stands (decision ledger)"
+        run: 'echo "learn: nothing changed, decision ledger (the conductor writes the ledger row if the finding stands)"'
