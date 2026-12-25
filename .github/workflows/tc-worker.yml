@@ -145,6 +145,8 @@ jobs:
           TAUCETI_SHARED_ARTIFACTS: ${{ inputs.lazy && '0' || '1' }}
           TAUCETI_INHERIT_CLAUDE_CONFIG: ${{ inputs.instructions && inputs.kind == 'fix' && '1' || '0' }}
         run: |
+          # the background delete above slows the disk; twice (12-25) the worker's 10 s OverlayFS probe timed out because of it
+          timeout 300 bash -c 'while pgrep -x rm >/dev/null; do sleep 2; done' || echo "tc-worker: the delete still runs"
           if [ "$KIND" = fix ]; then
             args=(--only fix,fix-ci,rebase --max-open-prs 200 --self-tested --agent claude --author-model "$MODEL" --author-effort "$EFFORT" --quota-cmd "echo claude")
             # area fixNNNNN pins the round to that pull request (the worker's own --pr flag): parallel fix
