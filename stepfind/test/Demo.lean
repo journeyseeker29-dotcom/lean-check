@@ -30,3 +30,6 @@ theorem demo_short (a b : Nat) (h : a ≤ b) (f : Nat → Nat) (hf : ∀ x y, x 
     by_cases hab : a = b <;> omega
   have h3 : 0 ≤ a := by omega
   exact hf _ _ h1
+
+theorem demo_compute : (2 : Nat) + 2 = 4 := by
+  decide

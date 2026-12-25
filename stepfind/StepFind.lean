@@ -223,6 +223,33 @@ def trivialNames : List Name :=
    `le_refl, `le_rfl, ``Nat.le_refl, `le_of_eq, `ge_of_eq, `Eq.le, `Eq.ge, ``absurd, ``False.elim,
    ``And.intro, ``Exists.intro, ``Or.inl, ``Or.inr, ``Subtype.property, ``And.left, ``And.right]
 
+def rflNames : List Name :=
+  [``rfl, ``Eq.refl, ``HEq.rfl, ``HEq.refl, ``Iff.rfl, ``Iff.refl, ``of_decide_eq_true, ``trivial, ``True.intro,
+   ``Nat.le_refl, `le_refl, `le_rfl]
+
+/-- The proof arguments of the lemma at the head of a proof term (through `Iff.mp`, `Eq.symm` and the like). -/
+partial def spineProofArgs (e : Expr) : MetaM (Array Expr) := do
+  let e := e.consumeMData
+  let args := e.getAppArgs
+  match e.getAppFn.consumeMData with
+  | .const n _ =>
+    match wrappers.lookup n with
+    | some idx =>
+      match args[idx]? with
+      | some x => return (← spineProofArgs x) ++ (← (args.extract (idx + 1) args.size).filterM isProof)
+      | none => args.filterM isProof
+    | none => args.filterM isProof
+  | _ => args.filterM isProof
+
+/-- A hit whose only proof arguments are `rfl` is a computation in disguise, not a library fact about the step. -/
+def onlyRflArgs (p : Expr) : MetaM Bool :=
+  lambdaTelescope p fun _ body => do
+    let ps ← spineProofArgs body
+    return !ps.isEmpty && ps.all fun a =>
+      match a.consumeMData.getAppFn.consumeMData with
+      | .const n _ => rflNames.contains n
+      | _ => false
+
 /-- Modules whose declarations the file can use with its own imports. -/
 def narrowModules (env : Environment) (direct : Array Import) : NameSet := Id.run do
   let mut seen : NameSet := {}
@@ -257,6 +284,7 @@ def searchGoal (ty : Expr) (oldProof : MetaM Expr) (narrow : NameSet) : MetaM Ou
   if p.hasExprMVar || p.hasSorry then return .skip "the proof found is incomplete"
   let some lem := headLemma p | return .trivial "assumption"
   if trivialNames.contains lem then return .trivial lem.toString
+  if (← onlyRflArgs p) then return .trivial s!"{lem} applied to rfl only"
   Meta.check p
   unless (← isDefEq (← inferType p) ty) do return .skip "the proof found has another type"
   let old ← try oldProof catch _ => pure (mkConst `StepFind.unknown)

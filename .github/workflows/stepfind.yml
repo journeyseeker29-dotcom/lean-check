@@ -84,7 +84,7 @@ jobs:
           grep -q 'have in demo_short: closed by `exact ' "$RUNNER_TEMP/demo.txt" || { echo "::error::self test: the one-line step of demo_short not found"; bad=1; }
           [ "$(grep -c 'have in demo_short' "$RUNNER_TEMP/demo.log")" = 1 ] || { echo "::error::self test: a plain one-tactic step was searched"; bad=1; }
           grep -qE '^same .*demo_term' "$RUNNER_TEMP/demo.log" || { echo "::error::self test: demo_term must be the same lemma as the source"; bad=1; }
-          if grep -E 'closed by' "$RUNNER_TEMP/demo.txt" | grep -qE 'demo_(term|same|open)'; then echo "::error::self test: a hit that must not be reported"; bad=1; fi
+          if grep -E 'closed by' "$RUNNER_TEMP/demo.txt" | grep -qE 'demo_(term|same|open|compute)'; then echo "::error::self test: a hit that must not be reported"; bad=1; fi
           [ "$rc" = 0 ] || bad=1
           exit $bad
       - name: Day
