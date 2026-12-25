@@ -110,6 +110,20 @@ jobs:
           ninja -C _build >/dev/null && sudo ninja -C _build install >/dev/null
           sudo sysctl -w kernel.apparmor_restrict_unprivileged_userns=0 || true
           hash -r; which bwrap; bwrap --version
+      # Two workers on one machine: each unpacks its build files into a private store (45 GB after 20 minutes, more later).
+      # The workers' data folder therefore lies on a compressed btrfs file system in a sparse file. If anything here fails
+      # the folder stays on the normal disk.
+      - name: Compressed data folder (several workers)
+        if: ${{ inputs.second != '' }}
+        run: |
+          set +e
+          d="$HOME/.local/share/tauceti"; img=/tc.btrfs
+          [ ! -e "$d" ] || { echo "::warning::tc-worker: the data folder exists already, not compressed"; exit 0; }
+          command -v mkfs.btrfs >/dev/null || sudo apt-get install -y -q btrfs-progs >/dev/null
+          sudo truncate -s 200G $img && sudo mkfs.btrfs -q -m single -d single $img || { echo "::warning::tc-worker: no btrfs"; exit 0; }
+          l=$(sudo losetup -f --show --direct-io=on $img) || l=$(sudo losetup -f --show $img)
+          mkdir -p "$d" && sudo mount -t btrfs -o compress-force=zstd:1,noatime,discard=async "$l" "$d" || { echo "::warning::tc-worker: mount failed"; exit 0; }
+          sudo chown "$(id -u):$(id -g)" "$d"; findmnt "$d"; losetup -l "$l"
       - name: Install elan
         run: |
           curl -sSfL --retry 6 --retry-all-errors https://raw.githubusercontent.com/leanprover/elan/master/elan-init.sh -o "$RUNNER_TEMP/elan-init.sh"
@@ -187,6 +201,8 @@ jobs:
                   w=0; [ "$z" -lt 45000 ] && w=1; [ "$z" -lt 20000 ] && w=2
                   if [ "$w" -gt "${big:-0}" ]; then big=$w
                     timeout 200 nice -n 19 ionice -c3 du -xm --max-depth=6 "$HOME" /tmp 2>/dev/null | sort -rn | awk '$1>1500' | head -45 | sed "s|$HOME|~|; s|^|du |" > "$RUNNER_TEMP/du-$w.txt"; fi
+                  if mountpoint -q "$HOME/.local/share/tauceti"; then
+                    echo "packed $(df --output=used -m "$HOME/.local/share/tauceti" | tail -1 | tr -d ' ') image $(sudo du -m /tc.btrfs | cut -f1)"; fi
                   cat "$RUNNER_TEMP"/du-?.txt 2>/dev/null
                 } > "$f"
                 for i in 1 2 3; do
