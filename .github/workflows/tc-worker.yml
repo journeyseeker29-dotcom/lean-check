@@ -160,6 +160,24 @@ jobs:
           TOK: ${{ secrets.TC_FORGEJO_TOKEN }}
         run: |
           umask 077; mkdir -p "$HOME/.config/tauceti-forgejo"; printf '%s' "$TOK" > "$HOME/.config/tauceti-forgejo/worker-token"
+      - name: Repository copy for the project's own server
+        if: ${{ inputs.forge == 'project' }}
+        run: |
+          # The worker keeps one bare copy of the repository per server. A first copy from the project's own server (30000
+          # branches, over 1.5 GB) takes longer than a start may last (12-25), so the same commits come from GitHub first
+          # and only the rest from there. Same folder, branch mapping and marker file as the worker's own first copy.
+          U=https://git.taucetiproject.org/TauCetiProject/TauCeti; D="$HOME/.local/share/tauceti/host-repositories"
+          C="$D/TauCeti-$(printf '%s' "$U" | sha256sum | cut -c1-12).git"; install -d -m 700 "$D"; t=$SECONDS
+          timeout 900 git clone --bare --quiet https://github.com/TauCetiProject/TauCeti "$C.new" || { echo "tc-worker: no copy from GitHub"; rm -rf "$C.new"; exit 0; }
+          echo "tc-worker: copy from GitHub after $((SECONDS - t)) s"; t=$SECONDS
+          git -C "$C.new" config remote.origin.url "$U"; git -C "$C.new" config remote.origin.fetch '+refs/heads/*:refs/remotes/origin/*'
+          git -C "$C.new" for-each-ref --format='delete %(refname)' refs/heads > "$RUNNER_TEMP/heads"
+          git -C "$C.new" for-each-ref --format='create refs/remotes/origin/%(refname:lstrip=2) %(objectname)' refs/heads | git -C "$C.new" update-ref --stdin
+          git -C "$C.new" update-ref --stdin < "$RUNNER_TEMP/heads"
+          if timeout 400 git -C "$C.new" fetch --quiet --prune origin; then echo "tc-worker: all branches of the project's server after $((SECONDS - t)) s"
+          elif timeout 120 git -C "$C.new" fetch --quiet origin +refs/heads/main:refs/remotes/origin/main; then echo main > "$C.new/tauceti-partial-fetch"; echo "tc-worker: only main of the project's server after $((SECONDS - t)) s"
+          else echo "tc-worker: the project's server sent nothing"; rm -rf "$C.new"; exit 0; fi
+          mv "$C.new" "$C"; du -sm "$C" | cut -f1
       - name: Doctor
         env:
           CLAUDE_CODE_OAUTH_TOKEN: ${{ secrets.CLAUDE_CODE_OAUTH_TOKEN }}
@@ -254,20 +272,20 @@ jobs:
             # Exit 75 within 15 minutes = the start failed before any proof work (start check, download): the same round
             # begins again on this machine and keeps what it has downloaded, at most five more times, with longer and longer waits (a refusal of the file server lasts minutes).
             # A start that hangs (no agent log 12 minutes after the begin; normal: 5) is stopped and counts as a failed start.
-            local try t0 rc g hung="$RUNNER_TEMP/hung-$area"
+            local try t0 rc g limit=720 hung="$RUNNER_TEMP/hung-$area"; [ "$FORGE" != project ] || limit=1500
             [ "$KIND" = fix ] || ld="$ld/worker${area#any}"
             for try in 1 2 3 4 5 6; do
               echo "running $(date -u +%s) try $try" > "$RUNNER_TEMP/lane-$area"; t0=$SECONDS; rm -f "$hung"; touch "$hung.t"; g=
               if [ "$KIND" = roadmap ] && [ "$DRY" != true ] && [ "$area" != "${area#any}" ]; then
-                ( sleep 720; [ -n "$(find "$ld" -name 'agent-*.log' -newer "$hung.t" 2>/dev/null | head -1)" ] && exit
-                  touch "$hung"; echo "tc-worker: $area has not begun after 12 minutes, stopping this start"
+                ( sleep $limit; [ -n "$(find "$ld" -name 'agent-*.log' -newer "$hung.t" 2>/dev/null | head -1)" ] && exit
+                  touch "$hung"; echo "tc-worker: $area has not begun after $((limit / 60)) minutes, stopping this start"
                   p=$(pgrep -f "^timeout .*--worker-id worker${area#any}( |$)" | head -1); [ -n "$p" ] || exit   # timeout leads the group of the worker and its downloads
                   kill -TERM -- "-$p"; sleep 20; kill -KILL -- "-$p" 2>/dev/null ) & g=$!
               fi
               timeout --signal=INT --kill-after=120 $((19200 - SECONDS)) tauceti work "${args[@]}"; rc=$?
               [ -z "$g" ] || [ -f "$hung" ] || { pkill -P $g; kill $g; } 2>/dev/null   # after a stop it still has to end the rest of the group
               [ ! -f "$hung" ] || rc=75
-              [ $rc = 75 ] && [ "$DRY" != true ] && [ $((SECONDS - t0)) -lt 960 ] && [ $try -lt 6 ] || break
+              [ $rc = 75 ] && [ "$DRY" != true ] && [ $((SECONDS - t0)) -lt $((limit + 240)) ] && [ $try -lt 6 ] || break
               # a fix round begins again only if its agent was never started (a refused download)
               [ "$KIND" = roadmap ] || [ -z "$(find "$ld" -name 'agent-*.log' -newer "$hung.t" 2>/dev/null | head -1)" ] || break
               echo "tc-worker: start of $area failed (75) after $((SECONDS - t0)) s, starting it again"
