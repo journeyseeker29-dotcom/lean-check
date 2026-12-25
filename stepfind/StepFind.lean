@@ -546,6 +546,8 @@ unsafe def run (args : List String) : IO UInt32 := do
   let isMod := header.isModule || (setup?.map (·.isModule)).getD false
   let load (imports : Array Import) (st? : Option ModuleSetup) : IO (Environment × String) := do
     try
+      -- every import ends with the execution of initializers switched off again
+      enableInitializersExecution
       let (env, msgs) ← processHeaderCore header.startPos imports isMod opts {} inputCtx
         (plugins := (st?.map (·.plugins)).getD #[]) (mainModule := mainModule)
         (package? := st?.bind (·.package?)) (arts := (st?.map (·.importArts)).getD {})
