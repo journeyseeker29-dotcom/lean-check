@@ -216,7 +216,7 @@ jobs:
             [ "$DRY" = true ] && args+=(--dry-run)
             # setup takes ~10 of the job's 345 minutes, and the summary below must still print
             # Exit 75 within 15 minutes = the start failed before any proof work (start check, download): the same round
-            # begins again on this machine and keeps what it has downloaded, at most two more times. Never for a fix round.
+            # begins again on this machine and keeps what it has downloaded, at most two more times.
             # A start that hangs (no agent log 12 minutes after the begin; normal: 5) is stopped and counts as a failed start.
             local try t0 rc g hung="$RUNNER_TEMP/hung-$area" ld="$HOME/.local/share/tauceti/logs/worker${area#any}"
             for try in 1 2 3; do
@@ -230,7 +230,9 @@ jobs:
               timeout --signal=INT --kill-after=120 $((19200 - SECONDS)) tauceti work "${args[@]}"; rc=$?
               [ -z "$g" ] || [ -f "$hung" ] || { pkill -P $g; kill $g; } 2>/dev/null   # after a stop it still has to end the rest of the group
               [ ! -f "$hung" ] || rc=75
-              [ $rc = 75 ] && [ "$KIND" = roadmap ] && [ "$DRY" != true ] && [ $((SECONDS - t0)) -lt 960 ] && [ $try -lt 3 ] || break
+              [ $rc = 75 ] && [ "$DRY" != true ] && [ $((SECONDS - t0)) -lt 960 ] && [ $try -lt 3 ] || break
+              # a fix round begins again only if its agent was never started (a refused download)
+              [ "$KIND" = roadmap ] || [ -z "$(find "$HOME/.local/share/tauceti/logs" -name 'agent-*.log' -newer "$hung.t" 2>/dev/null | head -1)" ] || break
               echo "tc-worker: start of $area failed (75) after $((SECONDS - t0)) s, starting it again"
               sleep 90
             done
