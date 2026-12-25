@@ -1,0 +1,26 @@
+module
+
+/-! Self test of stepfind: steps that a lemma of the core library closes, and steps that must not be reported. -/
+
+theorem demo_le (a b c : Nat) (h : a ≤ b) : a + c ≤ b + c := by
+  induction c with
+  | zero => exact h
+  | succ n ih => exact Nat.succ_le_succ ih
+
+theorem demo_have (a b c : Nat) (h : a ≤ b) (hc : 0 < c) : a * c ≤ b * c ∧ 0 < c := by
+  have h2 : a * c ≤ b * c := by
+    induction c with
+    | zero => exact Nat.le_refl 0
+    | succ n _ => exact Nat.mul_le_mul_right (n + 1) h
+  exact ⟨h2, hc⟩
+
+theorem demo_term (a b c : Nat) (h₁ : a ≤ b) (h₂ : b ≤ c) : a ≤ c :=
+  Nat.le_trans
+    h₁ h₂
+
+theorem demo_same (a b : Nat) : a + b = b + a := by
+  rw [Nat.add_comm]
+
+theorem demo_open (a b : Nat) (h : a = b) : b * b + a = a * a + b := by
+  subst h
+  rfl
