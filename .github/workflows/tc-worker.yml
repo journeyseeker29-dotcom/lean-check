@@ -46,7 +46,7 @@ on:
         type: boolean
         default: true
       forge:
-        description: github (as always) or project (the worker looks at open work on both servers and files its new PR on the project's own server)
+        description: github (as always) or project (the worker looks at open work on both servers and files its new PR on the project's own server; with kind fix the number is a PR on that server)
         type: choice
         options: [github, project]
         default: github
@@ -57,7 +57,7 @@ on:
 permissions:
   contents: read
 concurrency:
-  group: tc-worker-${{ inputs.area }}
+  group: tc-worker-${{ inputs.area }}${{ inputs.kind == 'fix' && inputs.forge == 'project' && '-project' || '' }}
   cancel-in-progress: false
 jobs:
   work:
@@ -232,6 +232,8 @@ jobs:
               # area fixNNNNN pins the round to that pull request (the worker's own --pr flag): parallel fix
               # runs no longer race for the same top item of the global queue.
               if printf '%s' "$area" | grep -Eq '^fix[0-9]{1,7}$'; then args+=(--pr "${area#fix}"); fi
+              # the number belongs to a pull request on the project's own server: read that server only
+              [ "$FORGE" != project ] || args+=(--no-github --forgejo)
               # several fixes on one machine: an id, and so a log folder and a private store, for each
               if [ -n "$SECOND" ]; then
                 wid="worker8$(printf '%s' "$AREA,$SECOND" | tr ',' '\n' | grep -nx "$area" | cut -d: -f1)"; args+=(--worker-id "$wid"); ld="$ld/$wid"
