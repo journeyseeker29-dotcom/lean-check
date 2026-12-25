@@ -146,8 +146,7 @@ print(*v)' "$rules") || return 2
   [[ "${FORK_PR:-}" =~ ^[0-9]{0,7}$ ]] || { echo "FORK_PR=$FORK_PR is not a pull request number"; return 2; }
   gone=$(git -c core.quotepath=off diff --name-only --no-renames --diff-filter=D "$base" "$sha" -- 'TauCeti/*.lean') || return 2
   if [ -n "$gone" ]; then
-    echo "FAIL deleted or renamed module = whole-library build; keep Foo.lean and put the new file at Foo/Bar.lean: ${gone//$'\n'/, }"
-    return 1
+    echo "WARN deleted or renamed module = whole-library build (allow deadline_s=14000): ${gone//$'\n'/, }"
   fi
   list=$(git -c core.quotepath=off diff --name-only --no-renames --diff-filter=d "$base" "$sha" -- 'TauCeti/*.lean') || return 2
   [ -n "$list" ] || { echo "size: no TauCeti/*.lean module changed, no full build needed"; return 0; }
