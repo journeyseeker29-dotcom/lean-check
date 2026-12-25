@@ -54,7 +54,7 @@ jobs:
                   kill -TERM -- "-$p"; sleep 2; kill -KILL -- "-$p" 2>/dev/null ) & g=$!
               fi
               timeout --signal=INT --kill-after=120 $((19200 - SECONDS)) tauceti work "${args[@]}"; rc=$?
-              [ -z "$g" ] || { pkill -P $g; kill $g; } 2>/dev/null
+              [ -z "$g" ] || [ -f "$hung" ] || { pkill -P $g; kill $g; } 2>/dev/null
               [ ! -f "$hung" ] || rc=75
               [ $rc = 75 ] && [ "$KIND" = roadmap ] && [ "$DRY" != true ] && [ $((SECONDS - t0)) -lt 960 ] && [ $try -lt 3 ] || break
               echo "tc-worker: start of $area failed (75) after $((SECONDS - t0)) s, starting it again"
@@ -117,7 +117,7 @@ jobs:
                   kill -TERM -- "-$p"; sleep 2; kill -KILL -- "-$p" 2>/dev/null ) & g=$!
               fi
               timeout --signal=INT --kill-after=120 $((19200 - SECONDS)) tauceti work "${args[@]}"; rc=$?
-              [ -z "$g" ] || { pkill -P $g; kill $g; } 2>/dev/null
+              [ -z "$g" ] || [ -f "$hung" ] || { pkill -P $g; kill $g; } 2>/dev/null
               [ ! -f "$hung" ] || rc=75
               [ $rc = 75 ] && [ "$KIND" = roadmap ] && [ "$DRY" != true ] && [ $((SECONDS - t0)) -lt 960 ] && [ $try -lt 3 ] || break
               echo "tc-worker: start of $area failed (75) after $((SECONDS - t0)) s, starting it again"
