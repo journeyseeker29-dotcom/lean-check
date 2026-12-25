@@ -548,7 +548,7 @@ unsafe def run (args : List String) : IO UInt32 := do
       | .hit lem term origin needs =>
         nHit := nHit + 1
         let imp := if needs.isEmpty then "" else s!"; needs `{needs}`"
-        let l := s!"{loc}: closed by `exact {term}`  [{lem}, {origin}{imp}]"
+        let l := s!"{loc}: closed by `exact {term}`  [{privateToUserName lem}, {origin}{imp}]"
         hitLines := hitLines.push (c.a, l)
         pure s!"HIT {l}"
       | .unprinted lem term =>
