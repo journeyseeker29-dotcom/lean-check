@@ -169,6 +169,7 @@ jobs:
           # the background delete above slows the disk; twice (12-25) the worker's 10 s OverlayFS probe timed out because of it
           timeout 300 bash -c 'while pgrep -x rm >/dev/null; do sleep 2; done' || echo "tc-worker: the delete still runs"
           set +e
+          export GIT_HTTP_LOW_SPEED_LIMIT=1000 GIT_HTTP_LOW_SPEED_TIME=120   # a download by git that stands still ends with an error
           # Every 15 s: lowest free memory, highest load, lowest free disk. Every 5 min: a short status file in the private
           # report repository (branch live, no log text), so that a machine that hangs or runs full is seen from outside.
           ( m=99999999; l=0; d=99999999; n=0; sha=; f="$RUNNER_TEMP/live.txt"; u="repos/journeyseeker29-dotcom/tc-run-reports/contents/live/$GITHUB_RUN_ID.txt"
@@ -211,11 +212,20 @@ jobs:
             # setup takes ~10 of the job's 345 minutes, and the summary below must still print
             # Exit 75 within 15 minutes = the start failed before any proof work (start check, download): the same round
             # begins again on this machine and keeps what it has downloaded, at most two more times. Never for a fix round.
-            local try t0 rc
+            # A start that hangs (no agent log 12 minutes after the begin; normal: 5) is stopped and counts as a failed start.
+            local try t0 rc g hung="$RUNNER_TEMP/hung-$area" ld="$HOME/.local/share/tauceti/logs/worker${area#any}"
             for try in 1 2 3; do
-              echo "running $(date -u +%s) try $try" > "$RUNNER_TEMP/lane-$area"; t0=$SECONDS
+              echo "running $(date -u +%s) try $try" > "$RUNNER_TEMP/lane-$area"; t0=$SECONDS; rm -f "$hung"; touch "$hung.t"; g=
+              if [ "$KIND" = roadmap ] && [ "$DRY" != true ] && [ "$area" != "${area#any}" ]; then
+                ( sleep 720; [ -n "$(find "$ld" -name 'agent-*.log' -newer "$hung.t" 2>/dev/null | head -1)" ] && exit
+                  touch "$hung"; echo "tc-worker: $area has not begun after 12 minutes, stopping this start"
+                  p=$(pgrep -f "^timeout .*--worker-id worker${area#any}( |$)" | head -1); [ -n "$p" ] || exit   # timeout leads the group of the worker and its downloads
+                  kill -TERM -- "-$p"; sleep 20; kill -KILL -- "-$p" 2>/dev/null ) & g=$!
+              fi
               timeout --signal=INT --kill-after=120 $((19200 - SECONDS)) tauceti work "${args[@]}"; rc=$?
-              [ $rc = 75 ] && [ "$KIND" = roadmap ] && [ "$DRY" != true ] && [ $((SECONDS - t0)) -lt 900 ] && [ $try -lt 3 ] || break
+              [ -z "$g" ] || [ -f "$hung" ] || { pkill -P $g; kill $g; } 2>/dev/null   # after a stop it still has to end the rest of the group
+              [ ! -f "$hung" ] || rc=75
+              [ $rc = 75 ] && [ "$KIND" = roadmap ] && [ "$DRY" != true ] && [ $((SECONDS - t0)) -lt 960 ] && [ $try -lt 3 ] || break
               echo "tc-worker: start of $area failed (75) after $((SECONDS - t0)) s, starting it again"
               sleep 90
             done
@@ -226,8 +236,9 @@ jobs:
             local rc
             while :; do
               round "$1"; rc=$?
-              echo "tc-worker: round of $1 ended with $rc after $((SECONDS / 60)) minutes"
-              [ $rc = 0 ] && [ "$DRY" != true ] && [ $((SECONDS / 60)) -lt "$AGAIN" ] || return $rc
+              echo "tc-worker: round of $1 ended with $rc after $((SECONDS / 60)) minutes, $(df --output=avail -m / | tail -1 | tr -d ' ') MB disk free"
+              du -xm --max-depth=5 "$HOME/.local/share/tauceti" "$HOME/.cache" 2>/dev/null | sort -rn | awk '$1>1500' | head -25
+              [ $rc = 0 ] && [ "$DRY" != true ] && [ $((SECONDS / 60)) -lt "$AGAIN" ] && [ "$(df --output=avail -m / | tail -1)" -gt 60000 ] || return $rc
             done
           }
           if [ -z "$SECOND" ]; then lane "$AREA"; exit $?; fi
