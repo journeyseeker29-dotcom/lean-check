@@ -1,195 +1,27 @@
-# One round of the OFFICIAL Tau Ceti worker (github.com/TauCetiProject/TauCetiWorker, installed unchanged) on a
-# GitHub runner: `tauceti work --only roadmap --roadmap-only <area>`. This file only installs it and starts it.
-#
-# THIS REPOSITORY IS PUBLIC: logs can be read by anyone.
-#   trigger   workflow_dispatch only, by the repository owner. Never add pull_request(_target), push, schedule
-#             or issue events: the job holds a subscription token and a GitHub token.
-#   secrets   CLAUDE_CODE_OAUTH_TOKEN and TC_GH_TOKEN go to the doctor and worker steps only. No `set -x`, no env
-#             dump. The worker writes the agent's stream to its own log files; they are never printed or uploaded.
-#   instructions  two short public notes. Proof rounds: worker/proof-note.txt through the worker's own flag
-#             --extra-roadmap-prompt. Fix rounds: worker/fix-note.md through the worker's own switch
-#             TAUCETI_INHERIT_CLAUDE_CONFIG; worker/install.py shows what else that switch does. Input instructions=false
-#             leaves the worker exactly as installed.
-#   scope     always `--only roadmap`: the gh account also owns the Grok bot's PRs, which must never be tended.
+# test of the start guard with stand-in workers; no secrets, owner dispatch only
 name: tc-worker
-run-name: "tc-worker | ${{ inputs.kind == 'fix' && 'fix ' || '' }}${{ inputs.area }}${{ inputs.second && '+' || '' }}${{ inputs.second }}${{ inputs.dry_run && ' | dry-run' || '' }}"
+run-name: guard test
 on:
   workflow_dispatch:
-    inputs:
-      area:
-        description: roadmap area (a subdirectory of TauCetiProject/TauCetiRoadmap/TauCetiRoadmap), or any1, any2, ... to let the worker choose the area itself
-        required: true
-      second:
-        description: more workers on the same machine, for example any2 or any2,any3 (roadmap only); empty = one worker
-        default: ''
-      again_min:
-        description: a worker that is done starts another round while the job is younger than this many minutes (0 = one round each)
-        default: '0'
-      skip:
-        description: areas the worker must not choose, comma separated (only with any1, any2, ...)
-        default: ''
-      model:
-        description: author model
-        default: claude-opus-5-6
-      kind:
-        description: roadmap (author new roadmap PRs in AREA) or fix (official fix, fix-ci and rebase rounds on our own PRs; AREA is only a label)
-        type: choice
-        options: [roadmap, fix]
-        default: roadmap
-      effort:
-        description: author effort (low, medium, high)
-        default: high
-      instructions:
-        description: give the agent our short note (worker/proof-note.txt for roadmap, worker/fix-note.md for fix)
-        type: boolean
-        default: true
-      lazy:
-        description: unpack TauCeti's build files on demand instead of all of them before the agent starts (each run is alone on its machine)
-        type: boolean
-        default: true
-      dry_run:
-        description: only show what the round would do
-        type: boolean
-        default: false
-permissions:
-  contents: read
-concurrency:
-  group: tc-worker-${{ inputs.area }}
-  cancel-in-progress: false
+permissions: {}
 jobs:
-  work:
-    if: ${{ github.event_name == 'workflow_dispatch' && github.actor == github.repository_owner }}
-    runs-on: ubuntu-24.04
-    timeout-minutes: 345
+  test:
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    env: {KIND: roadmap, DRY: "false", SKIP: "", INSTRUCTIONS: "false", MODEL: m, EFFORT: e, AGAIN: "0", AREA: any1, SECOND: "any2"}
     steps:
-      - name: Input check
-        env:
-          AREA: ${{ inputs.area }}
-          EFFORT: ${{ inputs.effort }}
-          MODEL: ${{ inputs.model }}
-          HAVE_CLAUDE: ${{ secrets.CLAUDE_CODE_OAUTH_TOKEN != '' }}
-          HAVE_GH: ${{ secrets.TC_GH_TOKEN != '' }}
-          DRY: ${{ inputs.dry_run }}
-          KIND: ${{ inputs.kind }}
-          SKIP: ${{ inputs.skip }}
-          SECOND: ${{ inputs.second }}
-          AGAIN: ${{ inputs.again_min }}
+      - run: |
+          mkdir -p "$HOME/b"; cat > "$HOME/b/tauceti" <<'X'
+          #!/usr/bin/python3
+          import os,sys,time,subprocess,pathlib
+          w=sys.argv[-1]; c=pathlib.Path(os.environ["RUNNER_TEMP"])/("c-"+w); n=int(c.read_text())+1 if c.exists() else 1; c.write_text(str(n)); print("start",w,n,flush=True)
+          if w in("worker1","worker3") and n==1: subprocess.run(["bash","-c","trap '' TERM; sleep 61"]); print("BAD",flush=True); sys.exit(0)
+          d=pathlib.Path.home()/".local/share/tauceti/logs"/w; d.mkdir(parents=True,exist_ok=True); (d/f"agent-claude-{n}.log").write_text("x"); time.sleep(9); print("done",w,flush=True)
+          X
+          chmod +x "$HOME/b/tauceti"; echo "$HOME/b" >> "$GITHUB_PATH"; mkdir -p "$RUNNER_TEMP/worker"
+      - name: pair, first worker hangs
         run: |
-          refuse() { echo "::error::tc-worker: REFUSED: $1"; exit 1; }
-          printf '%s' "$AREA" | grep -Eq '^[A-Za-z0-9]{2,100}$' || refuse "malformed area"
-          [ -z "$SKIP" ] || printf '%s' "$SKIP" | grep -Eq '^[A-Za-z0-9,]{1,3000}$' || refuse "malformed skip list"
-          if [ -n "$SECOND" ]; then
-            printf '%s' "$AREA,$SECOND" | grep -Eq '^any[0-9]{1,2}(,any[0-9]{1,2}){1,7}$' && [ "$KIND" = roadmap ] || refuse "second needs numbers any1, any2, ... and kind roadmap"
-            [ -z "$(printf '%s' "$AREA,$SECOND" | tr ',' '\n' | sort | uniq -d)" ] || refuse "the same number twice"
-          fi
-          printf '%s' "$AGAIN" | grep -Eq '^[0-9]{1,3}$' || refuse "again_min must be a number"
-          [ "$(printf '%s' "$AREA$SKIP$SECOND$AGAIN" | wc -l)" = 0 ] || refuse "line break in an input"
-          printf '%s' "$EFFORT" | grep -Eq '^(low|medium|high)$' || refuse "effort must be low, medium or high"
-          printf '%s' "$MODEL" | grep -Eq '^claude-[a-z0-9-]{3,40}$' || refuse "malformed model"
-          [ "$HAVE_CLAUDE" = true ] || refuse "secret CLAUDE_CODE_OAUTH_TOKEN is missing"
-          [ "$HAVE_GH" = true ] || refuse "secret TC_GH_TOKEN is missing (the worker needs a user token, even to dry-run)"
-          printf '%s' "$KIND" | grep -Eq '^(roadmap|fix)$' || refuse "kind must be roadmap or fix"
-          echo "tc-worker: kind $KIND, area $AREA, model $MODEL, effort $EFFORT, dry run $DRY"
-      # In the background: the delete takes ~100 s and the worker does not need the space in its first minutes.
-      - name: Free disk (background)
-        run: |
-          nohup sudo rm -rf /usr/share/dotnet /usr/local/lib/android /opt/ghc /opt/hostedtoolcache/CodeQL /usr/local/share/boost >/dev/null 2>&1 &
-          df -h / | tail -1
-          # Write to the disk early and evenly. Otherwise gigabytes of a download wait in memory, and the end of the worker's
-          # OverlayFS start check (10 s) has to wait for all of them.
-          sudo sysctl -w vm.dirty_background_bytes=67108864 vm.dirty_writeback_centisecs=100
-      # Shared Mathlib needs bwrap >= 0.11 (--overlay-src); Ubuntu 24.04 ships 0.9, so build the release.
-      - name: System packages, bubblewrap 0.11.1, user namespaces
-        run: |
-          sudo apt-get update -q >/dev/null
-          sudo apt-get install -y -q jq tmux meson ninja-build libcap-dev pkg-config >/dev/null
-          cd "$RUNNER_TEMP"
-          curl -sSfL --retry 6 --retry-all-errors https://github.com/containers/bubblewrap/releases/download/v0.11.1/bubblewrap-0.11.1.tar.xz -o bwrap.tar.xz
-          tar xf bwrap.tar.xz && cd bubblewrap-0.11.1
-          meson setup _build --prefix=/usr/local -Dman=disabled >/dev/null
-          ninja -C _build >/dev/null && sudo ninja -C _build install >/dev/null
-          sudo sysctl -w kernel.apparmor_restrict_unprivileged_userns=0 || true
-          hash -r; which bwrap; bwrap --version
-      - name: Install elan
-        run: |
-          curl -sSfL --retry 6 --retry-all-errors https://raw.githubusercontent.com/leanprover/elan/master/elan-init.sh -o "$RUNNER_TEMP/elan-init.sh"
-          bash "$RUNNER_TEMP/elan-init.sh" -y --default-toolchain none
-          echo "$HOME/.elan/bin" >> "$GITHUB_PATH"
-      - uses: astral-sh/setup-uv@v6
-        with:
-          version: "0.14.0"          # fixed: no "latest" lookup, which can time out (run 51342293873)
-      # Claude Code pinned to the version the WSL worker runs (2.1.354); bump them together.
-      - name: Claude Code CLI and the official Tau Ceti worker
-        run: |
-          npm install -g --no-fund --no-audit --prefix "$HOME/.npm-global" @anthropic-ai/claude-code@2.1.354
-          echo "$HOME/.npm-global/bin" >> "$GITHUB_PATH"
-          uv tool install git+https://github.com/TauCetiProject/TauCetiWorker
-          echo "$HOME/.local/bin" >> "$GITHUB_PATH"
-      - name: GitHub login for the worker
-        env:
-          TOK: ${{ secrets.TC_GH_TOKEN }}
-        run: |
-          printf '%s' "$TOK" | env -u GH_TOKEN -u GITHUB_TOKEN gh auth login --with-token
-          gh auth setup-git
-          git config --global user.name "$(gh api user --jq .login 2>/dev/null || echo github-actions)"
-          gh auth status 2>&1 | grep -E 'Logged in|scopes' || true
-      - name: Doctor
-        env:
-          CLAUDE_CODE_OAUTH_TOKEN: ${{ secrets.CLAUDE_CODE_OAUTH_TOKEN }}
-        run: tauceti doctor --host
-      - name: Worker instructions
-        if: ${{ inputs.instructions }}
-        env:
-          KIND: ${{ inputs.kind }}
-          SRC: https://raw.githubusercontent.com/${{ github.repository }}/${{ github.sha }}/worker
-        run: |
-          mkdir -p "$RUNNER_TEMP/worker" && cd "$RUNNER_TEMP/worker"
-          for f in proof-note.txt fix-note.md install.py; do curl -sSfL --retry 3 "$SRC/$f" -o "$f"; done
-          if [ "$KIND" = fix ]; then "$(uv tool dir)/tauceti/bin/python" -I -X utf8 install.py fix-note.md; fi
-      - name: Worker round
-        env:
-          CLAUDE_CODE_OAUTH_TOKEN: ${{ secrets.CLAUDE_CODE_OAUTH_TOKEN }}
-          AREA: ${{ inputs.area }}
-          MODEL: ${{ inputs.model }}
-          EFFORT: ${{ inputs.effort }}
-          DRY: ${{ inputs.dry_run }}
-          KIND: ${{ inputs.kind }}
-          INSTRUCTIONS: ${{ inputs.instructions }}
-          SKIP: ${{ inputs.skip }}
-          SECOND: ${{ inputs.second }}
-          AGAIN: ${{ inputs.again_min }}
-          # A target the worker chooses itself is claimed for this many seconds and is not renewed; the worker's default
-          # (25 minutes) is shorter than a proof, so another worker could take the same target.
-          CLAIM_TTL: ${{ inputs.kind == 'roadmap' && '14400' || '1500' }}
-          # the worker's own switch (its docs/workers.md): 1 = unpack everything into a store that workers of one host share,
-          # 9 to 18 minutes on a fresh machine (6 runs of 12-25); 0 = a private store, Lake unpacks what a build needs.
-          TAUCETI_SHARED_ARTIFACTS: ${{ inputs.lazy && '0' || '1' }}
-          TAUCETI_INHERIT_CLAUDE_CONFIG: ${{ inputs.instructions && inputs.kind == 'fix' && '1' || '0' }}
-        run: |
-          # the background delete above slows the disk; twice (12-25) the worker's 10 s OverlayFS probe timed out because of it
-          timeout 300 bash -c 'while pgrep -x rm >/dev/null; do sleep 2; done' || echo "tc-worker: the delete still runs"
           set +e
-          # Every 15 s: lowest free memory, highest load, lowest free disk. Every 5 min: a short status file in the private
-          # report repository (branch live, no log text), so that a machine that hangs or runs full is seen from outside.
-          ( m=99999999; l=0; d=99999999; n=0; sha=; f="$RUNNER_TEMP/live.txt"; u="repos/journeyseeker29-dotcom/tc-run-reports/contents/live/$GITHUB_RUN_ID.txt"
-            while :; do
-              x=$(awk '/MemAvailable/{print int($2/1024)}' /proc/meminfo); [ "$x" -lt "$m" ] && m=$x
-              y=$(cut -d. -f1 /proc/loadavg); [ "$y" -gt "$l" ] && l=$y
-              z=$(df --output=avail -m / | tail -1 | tr -d ' '); [ "$z" -lt "$d" ] && d=$z
-              echo "lowest free memory $m MB, highest load $l, lowest free disk $d MB" > "$RUNNER_TEMP/load.txt"
-              if [ $((n % 20)) = 0 ]; then
-                { echo "time $(date -u +%s)"; echo "minutes $((SECONDS / 60))"; echo "memory $x $m"; echo "disk $z $d"; echo "load $y $l"
-                  for k in "$RUNNER_TEMP"/lane-*; do [ -f "$k" ] && echo "lane ${k##*/lane-} $(cat "$k")"; done
-                  for k in "$HOME"/.local/share/tauceti/logs/*/; do
-                    k2=$(ls -t "$k" | head -1); [ -n "$k2" ] && echo "log $(basename "$k") $(( ($(date +%s) - $(stat -c %Y "$k$k2")) / 60 ))"; done
-                } > "$f"
-                for i in 1 2 3; do
-                  new=$(gh api -X PUT "$u" -f branch=live -f message=status -f content="$(base64 -w0 "$f")" ${sha:+-f sha="$sha"} --jq .content.sha) && { sha=$new; break; }
-                  sleep $((i * 7)); sha=$(gh api "$u?ref=live" --jq .sha) || sha=
-                done
-              fi
-              n=$((n + 1)); sleep 15
-            done ) >/dev/null 2>&1 &
           round() {  # <area>: one round of the official worker
             local area=$1 args only wid
             if [ "$KIND" = fix ]; then
@@ -211,13 +43,22 @@ jobs:
             # setup takes ~10 of the job's 345 minutes, and the summary below must still print
             # Exit 75 within 15 minutes = the start failed before any proof work (start check, download): the same round
             # begins again on this machine and keeps what it has downloaded, at most two more times. Never for a fix round.
-            local try t0 rc
+            # A start that hangs (no agent log 12 minutes after the begin; normal: 5) is stopped and counts as a failed start.
+            local try t0 rc g hung="$RUNNER_TEMP/hung-$area" ld="$HOME/.local/share/tauceti/logs/worker${area#any}"
             for try in 1 2 3; do
-              echo "running $(date -u +%s) try $try" > "$RUNNER_TEMP/lane-$area"; t0=$SECONDS
+              echo "running $(date -u +%s) try $try" > "$RUNNER_TEMP/lane-$area"; t0=$SECONDS; rm -f "$hung"; touch "$hung.t"; g=
+              if [ "$KIND" = roadmap ] && [ "$DRY" != true ] && [ "$area" != "${area#any}" ]; then
+                ( sleep 5; [ -n "$(find "$ld" -name 'agent-*.log' -newer "$hung.t" 2>/dev/null | head -1)" ] && exit
+                  touch "$hung"; echo "tc-worker: $area has not begun after 12 minutes, stopping this start"
+                  p=$(pgrep -f "^timeout .*--worker-id worker${area#any}( |$)" | head -1); [ -n "$p" ] || exit   # timeout leads the group of the worker and its downloads
+                  kill -TERM -- "-$p"; sleep 2; kill -KILL -- "-$p" 2>/dev/null ) & g=$!
+              fi
               timeout --signal=INT --kill-after=120 $((19200 - SECONDS)) tauceti work "${args[@]}"; rc=$?
-              [ $rc = 75 ] && [ "$KIND" = roadmap ] && [ "$DRY" != true ] && [ $((SECONDS - t0)) -lt 900 ] && [ $try -lt 3 ] || break
+              [ -z "$g" ] || { pkill -P $g; kill $g; } 2>/dev/null
+              [ ! -f "$hung" ] || rc=75
+              [ $rc = 75 ] && [ "$KIND" = roadmap ] && [ "$DRY" != true ] && [ $((SECONDS - t0)) -lt 960 ] && [ $try -lt 3 ] || break
               echo "tc-worker: start of $area failed (75) after $((SECONDS - t0)) s, starting it again"
-              sleep 90
+              sleep 1
             done
             echo "ended $(date -u +%s) code $rc" > "$RUNNER_TEMP/lane-$area"
             return $rc
@@ -226,57 +67,79 @@ jobs:
             local rc
             while :; do
               round "$1"; rc=$?
-              echo "tc-worker: round of $1 ended with $rc after $((SECONDS / 60)) minutes"
-              [ $rc = 0 ] && [ "$DRY" != true ] && [ $((SECONDS / 60)) -lt "$AGAIN" ] || return $rc
+              echo "tc-worker: round of $1 ended with $rc after $((SECONDS / 60)) minutes, $(df --output=avail -m / | tail -1 | tr -d ' ') MB disk free"
+              du -xm --max-depth=5 "$HOME/.local/share/tauceti" "$HOME/.cache" 2>/dev/null | sort -rn | awk '$1>1500' | head -25
+              [ $rc = 0 ] && [ "$DRY" != true ] && [ $((SECONDS / 60)) -lt "$AGAIN" ] && [ "$(df --output=avail -m / | tail -1)" -gt 60000 ] || return $rc
             done
           }
           if [ -z "$SECOND" ]; then lane "$AREA"; exit $?; fi
           # one after the other: all fetch the project's build files at their start
           pids=(); for x in $(printf '%s' "$AREA,$SECOND" | tr ',' ' '); do
-            [ ${#pids[@]} = 0 ] || sleep 100
+            [ ${#pids[@]} = 0 ] || sleep 1
+            lane "$x" & pids+=($!)
+          done
+          bad=0; for p in "${pids[@]}"; do wait "$p" || bad=1; done
+          echo exit $bad
+          sleep 3; pgrep -af "sleep 61" && echo "BAD left over"; cat "$RUNNER_TEMP"/lane-*
+      - name: single, hangs at first
+        env: {AREA: any3, SECOND: ""}
+        run: |
+          set +e
+          round() {  # <area>: one round of the official worker
+            local area=$1 args only wid
+            if [ "$KIND" = fix ]; then
+              args=(--only fix,fix-ci,rebase --max-open-prs 200 --self-tested --agent claude --author-model "$MODEL" --author-effort "$EFFORT" --quota-cmd "echo claude")
+              # area fixNNNNN pins the round to that pull request (the worker's own --pr flag): parallel fix
+              # runs no longer race for the same top item of the global queue.
+              if printf '%s' "$area" | grep -Eq '^fix[0-9]{1,7}$'; then args+=(--pr "${area#fix}"); fi
+            else
+              # any1, any2, ...: the worker's own free choice (an empty --roadmap-only); the number only keeps runs apart
+              only=$area; wid=(); if printf '%s' "$area" | grep -Eq '^any[0-9]{1,2}$'; then only=; wid=(--worker-id "worker${area#any}"); fi
+              # Without an id of its own every run would call itself worker1, and the claims store would take
+              # another run's claim for its own (two runs then prove the same target). Hence one official id per run number.
+              args=(--only roadmap --roadmap-only "$only" --max-open-prs 200 --self-tested --agent claude --author-model "$MODEL" --author-effort "$EFFORT" --quota-cmd "echo claude")
+              if [ -z "$only" ] && [ -n "$SKIP" ]; then args+=(--roadmap-skip "$SKIP"); fi
+              args+=("${wid[@]}")
+              if [ "$INSTRUCTIONS" = true ]; then args+=(--extra-roadmap-prompt "$(cat "$RUNNER_TEMP/worker/proof-note.txt")"); echo "tc-worker: proof note passed to the round"; fi
+            fi
+            [ "$DRY" = true ] && args+=(--dry-run)
+            # setup takes ~10 of the job's 345 minutes, and the summary below must still print
+            # Exit 75 within 15 minutes = the start failed before any proof work (start check, download): the same round
+            # begins again on this machine and keeps what it has downloaded, at most two more times. Never for a fix round.
+            # A start that hangs (no agent log 12 minutes after the begin; normal: 5) is stopped and counts as a failed start.
+            local try t0 rc g hung="$RUNNER_TEMP/hung-$area" ld="$HOME/.local/share/tauceti/logs/worker${area#any}"
+            for try in 1 2 3; do
+              echo "running $(date -u +%s) try $try" > "$RUNNER_TEMP/lane-$area"; t0=$SECONDS; rm -f "$hung"; touch "$hung.t"; g=
+              if [ "$KIND" = roadmap ] && [ "$DRY" != true ] && [ "$area" != "${area#any}" ]; then
+                ( sleep 5; [ -n "$(find "$ld" -name 'agent-*.log' -newer "$hung.t" 2>/dev/null | head -1)" ] && exit
+                  touch "$hung"; echo "tc-worker: $area has not begun after 12 minutes, stopping this start"
+                  p=$(pgrep -f "^timeout .*--worker-id worker${area#any}( |$)" | head -1); [ -n "$p" ] || exit   # timeout leads the group of the worker and its downloads
+                  kill -TERM -- "-$p"; sleep 2; kill -KILL -- "-$p" 2>/dev/null ) & g=$!
+              fi
+              timeout --signal=INT --kill-after=120 $((19200 - SECONDS)) tauceti work "${args[@]}"; rc=$?
+              [ -z "$g" ] || { pkill -P $g; kill $g; } 2>/dev/null
+              [ ! -f "$hung" ] || rc=75
+              [ $rc = 75 ] && [ "$KIND" = roadmap ] && [ "$DRY" != true ] && [ $((SECONDS - t0)) -lt 960 ] && [ $try -lt 3 ] || break
+              echo "tc-worker: start of $area failed (75) after $((SECONDS - t0)) s, starting it again"
+              sleep 1
+            done
+            echo "ended $(date -u +%s) code $rc" > "$RUNNER_TEMP/lane-$area"
+            return $rc
+          }
+          lane() {  # <area>: rounds one after the other while the job is young; a failed round ends the lane
+            local rc
+            while :; do
+              round "$1"; rc=$?
+              echo "tc-worker: round of $1 ended with $rc after $((SECONDS / 60)) minutes, $(df --output=avail -m / | tail -1 | tr -d ' ') MB disk free"
+              du -xm --max-depth=5 "$HOME/.local/share/tauceti" "$HOME/.cache" 2>/dev/null | sort -rn | awk '$1>1500' | head -25
+              [ $rc = 0 ] && [ "$DRY" != true ] && [ $((SECONDS / 60)) -lt "$AGAIN" ] && [ "$(df --output=avail -m / | tail -1)" -gt 60000 ] || return $rc
+            done
+          }
+          if [ -z "$SECOND" ]; then lane "$AREA"; exit $?; fi
+          # one after the other: all fetch the project's build files at their start
+          pids=(); for x in $(printf '%s' "$AREA,$SECOND" | tr ',' ' '); do
+            [ ${#pids[@]} = 0 ] || sleep 1
             lane "$x" & pids+=($!)
           done
           bad=0; for p in "${pids[@]}"; do wait "$p" || bad=1; done
           exit $bad
-      - name: Summary (status lines only)
-        if: always()
-        run: |
-          cat "$RUNNER_TEMP/load.txt" 2>/dev/null
-          f=$(ls -t "$HOME"/.local/share/tauceti/logs/*/work-*.log 2>/dev/null)
-          [ -n "$f" ] || echo "no worker log"
-          for x in $f; do echo "== $(basename "$(dirname "$x")")"; tail -n 15 "$x"; done
-      - name: Instructions check (one line)
-        if: ${{ always() && inputs.instructions && inputs.kind == 'fix' && !inputs.dry_run }}
-        run: |
-          a=$(ls "$HOME"/.local/share/tauceti/state/*/home/.claude/CLAUDE.md 2>/dev/null | head -1)
-          if [ -n "$a" ] && cmp -s "$a" "$RUNNER_TEMP/worker/fix-note.md"; then
-            echo "tc-worker: worker instructions are in the agent's config directory"
-          else
-            echo "::warning::tc-worker: worker instructions are NOT in the agent's config directory"
-          fi
-      - name: Private report (to private repo, nothing printed here)
-        if: always()
-        env:
-          AREA: ${{ inputs.area }}
-          RUN: ${{ github.run_id }}
-        run: |
-          set +e
-          d=$(mktemp -d); git clone -q --depth 1 https://github.com/journeyseeker29-dotcom/tc-run-reports "$d" >/dev/null 2>&1 || { echo "report repo unreachable"; exit 0; }
-          r="$d/reports/$(date -u +%Y%m%d-%H%M)-$AREA-$RUN.md"; mkdir -p "$d/reports"
-          {
-            echo "# $AREA run $RUN"; echo; echo '## worker log'; echo '```'
-            cat "$HOME"/.local/share/tauceti/logs/*/work-*.log 2>/dev/null | tail -n 80
-            echo '```'
-            for a in $(ls -t "$HOME"/.local/share/tauceti/logs/*/agent-*.log 2>/dev/null); do
-              echo; echo "## $(basename "$a")"; echo '```'
-              jq -r 'select(.type=="result") | "subtype=\(.subtype) is_error=\(.is_error) turns=\(.num_turns)\n\(.result // "")"' "$a" 2>/dev/null | tail -c 6000
-              echo '--- last assistant text ---'
-              jq -r 'select(.type=="assistant") | .message.content[]? | select(.type=="text") | .text' "$a" 2>/dev/null | tail -c 4000
-              echo '--- raw tail (non-JSON fallback) ---'
-              grep -v '^{' "$a" 2>/dev/null | tail -n 30
-              echo '```'
-            done
-          } 2>/dev/null | sed -E 's/sk-ant-[A-Za-z0-9_-]+/[redacted]/g; s/gh[opsu]_[A-Za-z0-9]+/[redacted]/g; s/github_pat_[A-Za-z0-9_]+/[redacted]/g' > "$r"
-          cd "$d" && git add -A >/dev/null && git -c user.name=journeyseeker29-dotcom -c user.email=noreply@example.invalid commit -qm "report $AREA $RUN" >/dev/null 2>&1
-          for i in 1 2 3 4; do git push -q >/dev/null 2>&1 && { echo "report pushed"; exit 0; }; git pull -q --rebase >/dev/null 2>&1; done
-          echo "report push failed"
