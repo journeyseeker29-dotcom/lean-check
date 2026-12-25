@@ -40,7 +40,7 @@ on:
       lazy:
         description: unpack TauCeti's build files on demand instead of all of them before the agent starts (each run is alone on its machine)
         type: boolean
-        default: false
+        default: true
       dry_run:
         description: only show what the round would do
         type: boolean
