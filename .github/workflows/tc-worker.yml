@@ -236,11 +236,11 @@ jobs:
             [ "$DRY" = true ] && args+=(--dry-run)
             # setup takes ~10 of the job's 345 minutes, and the summary below must still print
             # Exit 75 within 15 minutes = the start failed before any proof work (start check, download): the same round
-            # begins again on this machine and keeps what it has downloaded, at most two more times.
+            # begins again on this machine and keeps what it has downloaded, at most five more times, with longer and longer waits (a refusal of the file server lasts minutes).
             # A start that hangs (no agent log 12 minutes after the begin; normal: 5) is stopped and counts as a failed start.
             local try t0 rc g hung="$RUNNER_TEMP/hung-$area"
             [ "$KIND" = fix ] || ld="$ld/worker${area#any}"
-            for try in 1 2 3; do
+            for try in 1 2 3 4 5 6; do
               echo "running $(date -u +%s) try $try" > "$RUNNER_TEMP/lane-$area"; t0=$SECONDS; rm -f "$hung"; touch "$hung.t"; g=
               if [ "$KIND" = roadmap ] && [ "$DRY" != true ] && [ "$area" != "${area#any}" ]; then
                 ( sleep 720; [ -n "$(find "$ld" -name 'agent-*.log' -newer "$hung.t" 2>/dev/null | head -1)" ] && exit
@@ -251,11 +251,11 @@ jobs:
               timeout --signal=INT --kill-after=120 $((19200 - SECONDS)) tauceti work "${args[@]}"; rc=$?
               [ -z "$g" ] || [ -f "$hung" ] || { pkill -P $g; kill $g; } 2>/dev/null   # after a stop it still has to end the rest of the group
               [ ! -f "$hung" ] || rc=75
-              [ $rc = 75 ] && [ "$DRY" != true ] && [ $((SECONDS - t0)) -lt 960 ] && [ $try -lt 3 ] || break
+              [ $rc = 75 ] && [ "$DRY" != true ] && [ $((SECONDS - t0)) -lt 960 ] && [ $try -lt 6 ] || break
               # a fix round begins again only if its agent was never started (a refused download)
               [ "$KIND" = roadmap ] || [ -z "$(find "$ld" -name 'agent-*.log' -newer "$hung.t" 2>/dev/null | head -1)" ] || break
               echo "tc-worker: start of $area failed (75) after $((SECONDS - t0)) s, starting it again"
-              sleep 90
+              sleep $((try * 90))
             done
             echo "ended $(date -u +%s) code $rc" > "$RUNNER_TEMP/lane-$area"
             return $rc
