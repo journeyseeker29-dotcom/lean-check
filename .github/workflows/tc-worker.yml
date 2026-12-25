@@ -227,7 +227,8 @@ jobs:
                 { echo "time $(date -u +%s)"; echo "minutes $((SECONDS / 60))"; echo "memory $x $m"; echo "disk $z $d"; echo "load $y $l"
                   for k in "$RUNNER_TEMP"/lane-*; do [ -f "$k" ] && echo "lane ${k##*/lane-} $(cat "$k")"; done
                   for k in "$HOME"/.local/share/tauceti/logs/*/; do
-                    k2=$(ls -t "$k" | head -1); [ -n "$k2" ] && echo "log $(basename "$k") $(( ($(date +%s) - $(stat -c %Y "$k$k2")) / 60 ))"; done
+                    # the logs of the project's own server lie deeper (sources/<id>/)
+                    k2=$(find "$k" -type f -printf '%T@\n' 2>/dev/null | sort -rn | head -1); [ -n "$k2" ] && echo "log $(basename "$k") $(( ($(date +%s) - ${k2%.*}) / 60 ))"; done
                   # which folders grow: measured at most twice, under 45 and under 20 GB free, at the lowest priority
                   w=0; [ "$z" -lt 45000 ] && w=1; [ "$z" -lt 20000 ] && w=2
                   if [ "$w" -gt "${big:-0}" ]; then big=$w
@@ -274,8 +275,12 @@ jobs:
             # A start that hangs (no agent log 12 minutes after the begin; normal: 5) is stopped and counts as a failed start.
             local try t0 rc g limit=720 hung="$RUNNER_TEMP/hung-$area"; [ "$FORGE" != project ] || limit=1500
             [ "$KIND" = fix ] || ld="$ld/worker${area#any}"
-            for try in 1 2 3 4 5 6; do
-              echo "running $(date -u +%s) try $try" > "$RUNNER_TEMP/lane-$area"; t0=$SECONDS; rm -f "$hung"; touch "$hung.t"; g=
+            # On the project's own server a round also ends with 75 within seconds while the list of all open pull requests is
+            # changing (the worker's guard against doubles waits for complete target coverage). Such a quick end is not a failed start:
+            # it waits 45 s and does not use up one of the six.
+            local bad=0 quick
+            for try in $(seq 1 30); do
+              echo "running $(date -u +%s) try $((bad + 1))" > "$RUNNER_TEMP/lane-$area"; t0=$SECONDS; rm -f "$hung"; touch "$hung.t"; g=
               if [ "$KIND" = roadmap ] && [ "$DRY" != true ] && [ "$area" != "${area#any}" ]; then
                 ( sleep $limit; [ -n "$(find "$ld" -name 'agent-*.log' -newer "$hung.t" 2>/dev/null | head -1)" ] && exit
                   touch "$hung"; echo "tc-worker: $area has not begun after $((limit / 60)) minutes, stopping this start"
@@ -285,11 +290,12 @@ jobs:
               timeout --signal=INT --kill-after=120 $((19200 - SECONDS)) tauceti work "${args[@]}"; rc=$?
               [ -z "$g" ] || [ -f "$hung" ] || { pkill -P $g; kill $g; } 2>/dev/null   # after a stop it still has to end the rest of the group
               [ ! -f "$hung" ] || rc=75
-              [ $rc = 75 ] && [ "$DRY" != true ] && [ $((SECONDS - t0)) -lt $((limit + 240)) ] && [ $try -lt 6 ] || break
+              [ $rc = 75 ] && [ "$DRY" != true ] && [ $((SECONDS - t0)) -lt $((limit + 240)) ] && [ $bad -lt 5 ] && [ $try -lt 30 ] || break
+              quick=; [ "$FORGE" = project ] && [ $((SECONDS - t0)) -lt 100 ] && quick=1 || bad=$((bad + 1))
               # a fix round begins again only if its agent was never started (a refused download)
               [ "$KIND" = roadmap ] || [ -z "$(find "$ld" -name 'agent-*.log' -newer "$hung.t" 2>/dev/null | head -1)" ] || break
-              echo "tc-worker: start of $area failed (75) after $((SECONDS - t0)) s, starting it again"
-              sleep $((try * 90))
+              if [ -n "$quick" ]; then echo "tc-worker: $area waits for a settled list of open pull requests, look number $try"; sleep 45
+              else echo "tc-worker: start of $area failed (75) after $((SECONDS - t0)) s, starting it again"; sleep $((bad * 90)); fi
             done
             echo "ended $(date -u +%s) code $rc" > "$RUNNER_TEMP/lane-$area"
             return $rc
