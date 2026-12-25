@@ -183,6 +183,11 @@ jobs:
                   for k in "$RUNNER_TEMP"/lane-*; do [ -f "$k" ] && echo "lane ${k##*/lane-} $(cat "$k")"; done
                   for k in "$HOME"/.local/share/tauceti/logs/*/; do
                     k2=$(ls -t "$k" | head -1); [ -n "$k2" ] && echo "log $(basename "$k") $(( ($(date +%s) - $(stat -c %Y "$k$k2")) / 60 ))"; done
+                  # which folders grow: measured at most twice, under 45 and under 20 GB free, at the lowest priority
+                  w=0; [ "$z" -lt 45000 ] && w=1; [ "$z" -lt 20000 ] && w=2
+                  if [ "$w" -gt "${big:-0}" ]; then big=$w
+                    timeout 200 nice -n 19 ionice -c3 du -xm --max-depth=6 "$HOME" /tmp 2>/dev/null | sort -rn | awk '$1>1500' | head -45 | sed "s|$HOME|~|; s|^|du |" > "$RUNNER_TEMP/du-$w.txt"; fi
+                  cat "$RUNNER_TEMP"/du-?.txt 2>/dev/null
                 } > "$f"
                 for i in 1 2 3; do
                   new=$(gh api -X PUT "$u" -f branch=live -f message=status -f content="$(base64 -w0 "$f")" ${sha:+-f sha="$sha"} --jq .content.sha) && { sha=$new; break; }
