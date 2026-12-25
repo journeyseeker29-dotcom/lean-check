@@ -37,6 +37,10 @@ on:
         description: give the agent our short note (worker/proof-note.txt for roadmap, worker/fix-note.md for fix)
         type: boolean
         default: true
+      lazy:
+        description: unpack TauCeti's build files on demand instead of all of them before the agent starts (each run is alone on its machine)
+        type: boolean
+        default: false
       dry_run:
         description: only show what the round would do
         type: boolean
@@ -136,6 +140,9 @@ jobs:
           KIND: ${{ inputs.kind }}
           INSTRUCTIONS: ${{ inputs.instructions }}
           SKIP: ${{ inputs.skip }}
+          # the worker's own switch (its docs/workers.md): 1 = unpack everything into a store that workers of one host share,
+          # 9 to 18 minutes on a fresh machine (6 runs of 12-25); 0 = a private store, Lake unpacks what a build needs.
+          TAUCETI_SHARED_ARTIFACTS: ${{ inputs.lazy && '0' || '1' }}
           TAUCETI_INHERIT_CLAUDE_CONFIG: ${{ inputs.instructions && inputs.kind == 'fix' && '1' || '0' }}
         run: |
           if [ "$KIND" = fix ]; then
