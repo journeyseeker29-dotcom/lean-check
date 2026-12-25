@@ -446,7 +446,7 @@ def nearModules (env : Environment) (input : String) (own : Array Import) (mainM
   for (m, k) in score.toList do
     if m == mainModule || own.any (·.module == m) then continue
     if ← System.FilePath.pathExists (modFile m) then cands := cands.push (m.toString, k)
-  let cands := cands.qsort fun x y => x.2 > y.2 || (x.2 == y.2 && x.1 < y.1)
+  cands := cands.qsort fun x y => x.2 > y.2 || (x.2 == y.2 && x.1 < y.1)
   let mut out := ""
   let mut n := 0
   let mut st : Std.HashMap Name Bool × Nat := ({}, 4000)
