@@ -164,7 +164,16 @@ jobs:
           fi
           [ "$DRY" = true ] && args+=(--dry-run)
           # 320 min: setup takes ~10 of the job's 345, and the summary below must still print
-          timeout --signal=INT --kill-after=120 19200 tauceti work "${args[@]}"
+          # The worker's 10 s OverlayFS probe times out when the disk is busy (exit 75 within minutes, before any claim or
+          # proof): a new round then starts on the same machine, at most two more times. Never for a fix round.
+          for try in 1 2 3; do
+            t0=$SECONDS; rc=0
+            timeout --signal=INT --kill-after=120 $((19200 - SECONDS)) tauceti work "${args[@]}" || rc=$?
+            [ $rc = 75 ] && [ "$KIND" = roadmap ] && [ "$DRY" != true ] && [ $((SECONDS - t0)) -lt 600 ] && [ $try -lt 3 ] || break
+            echo "tc-worker: round ended with 75 after $((SECONDS - t0)) s, starting it again"
+            sleep 60
+          done
+          exit $rc
       - name: Summary (status lines only)
         if: always()
         run: |
