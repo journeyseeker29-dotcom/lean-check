@@ -1,0 +1,141 @@
+# stepfind: which proof steps of a Lean file does one existing library lemma already close? (stepfind/StepFind.lean)
+# A measuring job: it runs the search on given files of given commits of the project and uploads what it printed.
+#
+# THIS REPOSITORY IS PUBLIC: logs and artifacts can be read by anyone.
+#   trigger   workflow_dispatch only, by the repository owner. Never add pull_request(_target), push, schedule or issue events.
+#   secrets   none. Do not add any: the job runs project code (`lake setup-file` builds the imports of a file).
+#   mode      selftest: toolchain only, stepfind on stepfind/test/Demo.lean, about two minutes.
+#             run: one clone of the project, Mathlib's built files once, then every item in turn (stepfind/run.sh).
+#   items     run only: blank-separated <40-hex commit>:<path of a .lean file>[:<Mod,Mod,..> more modules to search in].
+#   one job   never start a second one beside it: the concurrency group makes a second one wait.
+name: stepfind
+run-name: "stepfind | ${{ inputs.mode }} | ${{ inputs.tag }}"
+on:
+  workflow_dispatch:
+    inputs:
+      mode:
+        description: selftest or run
+        required: true
+        default: selftest
+      items:
+        description: "run: blank-separated <40-hex commit>:<path>[:<Mod,Mod>]"
+        required: false
+        default: ""
+      budget:
+        description: seconds for one file
+        required: false
+        default: "60"
+      tag:
+        description: name the client gives this run to find it again
+        required: true
+permissions:
+  contents: read
+concurrency:
+  group: stepfind
+  cancel-in-progress: false
+defaults:
+  run:
+    shell: bash
+jobs:
+  stepfind:
+    if: ${{ github.event_name == 'workflow_dispatch' && github.actor == github.repository_owner }}
+    runs-on: ubuntu-24.04
+    timeout-minutes: ${{ inputs.mode == 'selftest' && 12 || 170 }}
+    env:
+      ITEMS: ${{ inputs.items }}
+      BUDGET: ${{ inputs.budget }}
+      MODE: ${{ inputs.mode }}
+    steps:
+      - name: Request check
+        env:
+          TAG_INPUT: ${{ inputs.tag }}
+        run: |
+          refuse() { echo "::error::stepfind: REFUSED: $1"; exit 1; }
+          [[ "$MODE" =~ ^(selftest|run)$ ]] || refuse "mode must be selftest or run"
+          [[ "$TAG_INPUT" =~ ^[A-Za-z0-9._-]{1,60}$ ]] || refuse "malformed tag"
+          [[ "$BUDGET" =~ ^[0-9]{1,4}$ ]] || refuse "malformed budget"
+          if [ "$MODE" = run ]; then
+            one="[0-9a-f]{40}:TauCeti(/[A-Za-z0-9_']+)+\.lean(:[A-Za-z0-9_.',]+)?"
+            [[ "$ITEMS" =~ ^$one(\ $one){0,79}$ ]] || refuse "malformed items"
+          fi
+          echo "stepfind: mode $MODE, $(wc -w <<< "$ITEMS") item(s), $(nproc) CPUs, $(free -g | awk '/Mem:/{print $2}') GB RAM, $(df --output=avail -BG / | tail -1 | tr -dc 0-9) GB free"
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - name: Install elan
+        run: |
+          curl -sSfL https://raw.githubusercontent.com/leanprover/elan/master/elan-init.sh --retry 3 -o "$RUNNER_TEMP/elan-init.sh"
+          bash "$RUNNER_TEMP/elan-init.sh" -y --default-toolchain none
+          echo "$HOME/.elan/bin" >> "$GITHUB_PATH"
+      - name: Self test
+        if: ${{ inputs.mode == 'selftest' }}
+        timeout-minutes: 8
+        run: |
+          cd stepfind/test
+          lean --version
+          rc=0; /usr/bin/time -v -o "$RUNNER_TEMP/demo.time" lean --run ../StepFind.lean Demo.lean --budget "$BUDGET" --log "$RUNNER_TEMP/demo.log" > "$RUNNER_TEMP/demo.txt" 2> "$RUNNER_TEMP/demo.err" || rc=$?
+          echo "--- printed (exit $rc)"; cut -c1-600 "$RUNNER_TEMP/demo.txt"
+          echo "--- errors"; head -c 12000 "$RUNNER_TEMP/demo.err"
+          echo "--- log"; cut -c1-600 "$RUNNER_TEMP/demo.log" 2> /dev/null || true
+          grep -E 'Maximum resident|Elapsed' "$RUNNER_TEMP/demo.time" || true
+          bad=0
+          grep -q 'decl in demo_le: closed by `exact ' "$RUNNER_TEMP/demo.txt" || { echo "::error::self test: demo_le not found"; bad=1; }
+          grep -q 'step in demo_have: closed by `exact ' "$RUNNER_TEMP/demo.txt" || { echo "::error::self test: the step of demo_have not found"; bad=1; }
+          grep -qE '^same .*demo_term' "$RUNNER_TEMP/demo.log" || { echo "::error::self test: demo_term must be the same lemma as the source"; bad=1; }
+          if grep -E 'closed by' "$RUNNER_TEMP/demo.txt" | grep -qE 'demo_(term|same|open)'; then echo "::error::self test: a hit that must not be reported"; bad=1; fi
+          [ "$rc" = 0 ] || bad=1
+          exit $bad
+      - name: Day
+        if: ${{ inputs.mode == 'run' }}
+        id: day
+        run: echo "day=$(date -u +%F)" >> "$GITHUB_OUTPUT"
+      # Read only: this job runs project code and must not save what a later run restores.
+      - name: Git objects of an earlier clone
+        if: ${{ inputs.mode == 'run' }}
+        continue-on-error: true
+        uses: actions/cache/restore@v4
+        with:
+          path: ${{ runner.temp }}/TauCeti/.git
+          key: tc-git-v1-${{ steps.day.outputs.day }}
+          restore-keys: tc-git-v1-
+      - name: Clone (main, public, no login)
+        if: ${{ inputs.mode == 'run' }}
+        run: |
+          T="${RUNNER_TEMP:?}/TauCeti"; up=https://github.com/TauCetiProject/TauCeti; how="objects of an earlier clone"
+          if ! { [ -d "$T/.git" ] && [ "$(git -C "$T" remote get-url origin)" = "$up" ] &&
+                 git -C "$T" fetch -q origin +refs/heads/main:refs/remotes/origin/main; }; then
+            how="plain clone"; mv "$T" "$T.old" 2> /dev/null || true
+            git clone -q --filter=blob:none "$up" "$T"
+          fi
+          cd "$T"
+          git checkout -q -f --detach origin/main
+          echo "stepfind: $how, $(du -sm .git | cut -f1) MB, $SECONDS s; main $(git rev-parse --short=10 origin/main)"
+      - name: Lake cache service and Mathlib's built files
+        if: ${{ inputs.mode == 'run' }}
+        run: |
+          mkdir -p "$HOME/.lake"
+          cat > "$HOME/.lake/config.toml" <<'EOT'
+          [[cache.service]]
+          name = "tauceti-public"
+          kind = "s3"
+          artifactEndpoint = "https://cache.taucetiproject.org/artifacts"
+          revisionEndpoint = "https://cache.taucetiproject.org/revisions"
+          EOT
+          cd "$RUNNER_TEMP/TauCeti"
+          lake --version; echo "stepfind: toolchain installed after $SECONDS s"
+          lake exe cache get > "$RUNNER_TEMP/mathlib-cache.log" 2>&1 || { tail -20 "$RUNNER_TEMP/mathlib-cache.log"; exit 1; }
+          tail -2 "$RUNNER_TEMP/mathlib-cache.log"
+          git rev-parse "HEAD:lake-manifest.json" "HEAD:lean-toolchain" | tr '\n' ' ' > "$RUNNER_TEMP/pins.txt"
+          df -h / | tail -1; echo "stepfind: Mathlib's built files after $SECONDS s"
+      - name: Items
+        if: ${{ inputs.mode == 'run' }}
+        timeout-minutes: 150
+        run: bash "$GITHUB_WORKSPACE/stepfind/run.sh"
+      - name: Upload
+        if: ${{ always() && inputs.mode == 'run' }}
+        uses: actions/upload-artifact@v4
+        with:
+          name: stepfind-out
+          path: ${{ runner.temp }}/out
+          if-no-files-found: warn
+          retention-days: 3
