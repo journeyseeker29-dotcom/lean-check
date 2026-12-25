@@ -1,10 +1,13 @@
 /-
 stepfind: which proof steps of a Lean file does ONE existing library lemma already close?
 
-  lake env lean --run StepFind.lean <File.lean> [--budget <seconds>] [--narrow] [--also <Mod,Mod,..>] [--log <path>]
+  lake env lean --run StepFind.lean <File.lean> [--budget <seconds>] [--narrow] [--near <n>] [--also <Mod,Mod,..>] [--log <path>]
 
 The file is elaborated once, with its own imports plus `import Mathlib` (unless `--narrow`, or Mathlib's
-built files are not there) plus the modules of `--also`. For every proof block that closes one goal
+built files are not there) plus the modules of `--also` plus at most `--near` (default 40) project modules
+that the file does not import: the modules `Root.P` for the Mathlib modules `Mathlib.P` which the file imports
+or whose declarations its text names. Lake sets those up under a time limit; if it cannot, they are left out
+and a line says so. For every proof block that closes one goal
 (a `by` block of two or more lines, a bullet, a declaration body, the last three or more lines of a
 block, a proof term of two or more lines) the library search of `exact?` runs on the goal as it stood
 at the start of the block, in the environment as it was BEFORE the declaration (so neither the
@@ -312,6 +315,7 @@ structure Args where
   also   : Array Name := #[]
   log    : String := ""
   trace  : Bool := false
+  near   : Nat := 40
 
 def toName (s : String) : Name :=
   (s.splitOn ".").foldl (fun n c => Name.str n c) .anonymous
@@ -324,6 +328,10 @@ partial def parseArgs (a : Args) : List String → Except String Args
     | none => .error s!"--budget wants a number of seconds, got {v}"
   | "--narrow" :: r => parseArgs { a with narrow := true } r
   | "--trace" :: r => parseArgs { a with trace := true } r
+  | "--near" :: v :: r =>
+    match v.toNat? with
+    | some n => parseArgs { a with near := n } r
+    | none => .error s!"--near wants a number of modules, got {v}"
   | "--also" :: v :: r =>
     parseArgs { a with also := a.also ++ ((v.splitOn ",").filter (· ≠ "")).toArray.map toName } r
   | "--log" :: v :: r => parseArgs { a with log := v } r
@@ -352,11 +360,126 @@ def kindRank : String → Nat
   | "term" => 3
   | _ => 4
 
+/-- Identifier-like words of a text: letters, digits, `_`, `'` and inner dots. -/
+def identWords (s : String) : Array String := Id.run do
+  let mut out : Array String := #[]
+  let mut cur := ""
+  let mut dot := false
+  for c in s.toList do
+    if c.isAlphanum || c == '_' || c == '\'' then
+      if dot then cur := cur.push '.'
+      dot := false
+      cur := cur.push c
+    else if c == '.' && !cur.isEmpty && !dot then
+      dot := true
+    else
+      if !cur.isEmpty then out := out.push cur
+      cur := ""
+      dot := false
+  if !cur.isEmpty then out := out.push cur
+  return out
+
+def modFile (m : Name) : String :=
+  "/".intercalate (m.components.map (·.toString)) ++ ".lean"
+
+/-- The project modules a source file imports, read from its text. -/
+def importsOfFile (path : String) (root : String) : IO (Array Name) := do
+  let txt ← try IO.FS.readFile path catch _ => return #[]
+  let mut out : Array Name := #[]
+  for line in (txt.splitOn "\n").take 300 do
+    unless (line.splitOn "import ").length > 1 do continue
+    let ws := identWords line
+    for i in [0:3] do
+      if ws[i]? == some "import" then
+        if let some m := ws[i + 1]? then
+          if m.startsWith (root ++ ".") then out := out.push (toName m)
+  return out
+
+/-- Does module `m` import `target` (through project modules)? Unknown counts as yes. -/
+partial def reaches (root : String) (target : Name) (m : Name) :
+    StateT (Std.HashMap Name Bool × Nat) IO Bool := do
+  if m == target then return true
+  let (memo, fuel) ← get
+  if let some b := memo[m]? then return b
+  if fuel == 0 then return true
+  set (memo.insert m false, fuel - 1)
+  let mut r := false
+  for i in (← importsOfFile (modFile m) root) do
+    if (← reaches root target i) then
+      r := true
+      break
+  modify fun (memo, fuel) => (memo.insert m r, fuel)
+  return r
+
+/-- Project modules that are not imported but likely hold a lemma for this file: the modules `Root.P` for the Mathlib
+modules `Mathlib.P` that the file imports or whose declarations its text names. Most named first, at most `cap`,
+never one that imports the file itself. The answer is one fresh string (names separated by blanks). -/
+def nearModules (env : Environment) (input : String) (own : Array Import) (mainModule : Name) (cap : Nat) :
+    IO String := do
+  let root := mainModule.getRoot
+  if root.isAnonymous || root == `Mathlib then return ""
+  let mut opens : Array Name := #[.anonymous]
+  for line in input.splitOn "\n" do
+    let lw := identWords line
+    if lw[0]? == some "open" || lw[0]? == some "namespace" then
+      for w in lw.toList.drop 1 do
+        unless w == "in" || w == "scoped" || w == "hiding" || w == "renaming" do
+          opens := opens.push (toName w)
+  let mut score : Std.HashMap Name Nat := {}
+  for i in own do
+    if i.module.getRoot == `Mathlib then
+      score := score.insert (i.module.replacePrefix `Mathlib root) 1000
+  let mut seenW : Std.HashSet String := {}
+  for w in identWords input do
+    if w.length < 4 || seenW.contains w then continue
+    seenW := seenW.insert w
+    for ns in opens do
+      let n := ns ++ toName w
+      if env.contains n then
+        if let some idx := env.getModuleIdxFor? n then
+          let m := env.header.moduleNames[idx.toNat]?.getD .anonymous
+          if m.getRoot == `Mathlib then
+            let mir := m.replacePrefix `Mathlib root
+            score := score.insert mir (score.getD mir 0 + 1)
+        break
+  let mut cands : Array (String × Nat) := #[]
+  for (m, k) in score.toList do
+    if m == mainModule || own.any (·.module == m) then continue
+    if ← System.FilePath.pathExists (modFile m) then cands := cands.push (m.toString, k)
+  let cands := cands.qsort fun x y => x.2 > y.2 || (x.2 == y.2 && x.1 < y.1)
+  let mut out := ""
+  let mut n := 0
+  let mut st : Std.HashMap Name Bool × Nat := ({}, 4000)
+  for (m, _) in cands do
+    if n ≥ cap then break
+    let (r, st') ← (reaches root.toString mainModule (toName m)).run st
+    st := st'
+    unless r do
+      out := out ++ m ++ " "
+      n := n + 1
+  return out
+
+/-- `lake setup-file`, with a header that names more imports when `hdr?` is given. -/
+def lakeSetup (file : String) (hdr? : Option ModuleHeader) (limit : Nat) : IO (Except String ModuleSetup) := do
+  let largs := match hdr? with
+    | none => #["setup-file", file]
+    | some h => #["setup-file", file, (toJson h).compress]
+  let out ← try IO.Process.output { cmd := "timeout", args := #["-k", "5", toString limit, "lake"] ++ largs }
+    catch e => return .error s!"lake setup-file could not start: {e}"
+  if out.exitCode != 0 then
+    let tail := " | ".intercalate (((out.stderr.splitOn "\n").filter (· ≠ "")).reverse.take 4).reverse
+    return .error s!"lake setup-file failed (exit {out.exitCode}): {tail}"
+  let some js := ((out.stdout.splitOn "\n").filter (·.startsWith "{")).getLast?
+    | return .error "lake setup-file printed no setup"
+  match Json.parse js >>= fromJson? (α := ModuleSetup) with
+  | .ok s => return .ok s
+  | .error e => return .error s!"the setup of lake setup-file is unreadable: {e}"
+
 unsafe def run (args : List String) : IO UInt32 := do
   let t0 ← IO.monoMsNow
   let a ← match parseArgs {} args with
     | .ok a => pure a
-    | .error e => return (← refuse s!"{e}; usage: lean --run StepFind.lean <File.lean> [--budget <seconds>] [--narrow] [--also <Mod,..>] [--log <path>]")
+    | .error e => return (← refuse s!"{e}; usage: lean --run StepFind.lean <File.lean> [--budget <seconds>] [--narrow] [--near <n>] [--also <Mod,..>] [--log <path>]")
   let input ← try IO.FS.readFile a.file catch e => return (← refuse s!"cannot read {a.file}: {e}")
   enableInitializersExecution
   initSearchPath (← findSysroot)
@@ -369,20 +492,14 @@ unsafe def run (args : List String) : IO UInt32 := do
   let extra : Array Import := a.also.filterMap fun m =>
     if own.any (·.module == m) then none else some { module := m, isExported := false }
   -- what Lake knows about the file: where the built files of its imports are
+  let inLake := (← System.FilePath.pathExists "lakefile.toml") || (← System.FilePath.pathExists "lakefile.lean")
   let mut setup? : Option ModuleSetup := none
-  if (← System.FilePath.pathExists "lakefile.toml") || (← System.FilePath.pathExists "lakefile.lean") then
-    let hdr : ModuleHeader := { imports := own ++ extra, isModule := header.isModule }
-    let largs := if extra.isEmpty then #["setup-file", a.file] else #["setup-file", a.file, (toJson hdr).compress]
-    let out ← try IO.Process.output { cmd := "lake", args := largs }
-      catch e => return (← refuse s!"lake setup-file could not start: {e}")
-    if out.exitCode != 0 then
-      let tail := " | ".intercalate (((out.stderr.splitOn "\n").filter (· ≠ "")).reverse.take 6).reverse
-      return (← refuse s!"lake setup-file failed (exit {out.exitCode}): {tail}")
-    let some js := ((out.stdout.splitOn "\n").filter (·.startsWith "{")).getLast?
-      | return (← refuse "lake setup-file printed no setup")
-    match Json.parse js >>= fromJson? (α := ModuleSetup) with
+  if inLake then
+    let hdr? : Option ModuleHeader :=
+      if extra.isEmpty then none else some { imports := own ++ extra, isModule := header.isModule }
+    match ← lakeSetup a.file hdr? 1200 with
     | .ok s => setup? := some s
-    | .error e => return (← refuse s!"the setup of lake setup-file is unreadable: {e}")
+    | .error e => return (← refuse e)
   let mainModule := match setup? with
     | some s => s.name
     | none => moduleOfPath a.file
@@ -393,7 +510,28 @@ unsafe def run (args : List String) : IO UInt32 := do
         pure true
       catch _ => pure false
     wide := found
-  let imports := own ++ extra ++ (if wide then #[({ module := `Mathlib, isExported := false } : Import)] else #[])
+  let mathlibImport : Array Import := if wide then #[{ module := `Mathlib, isExported := false }] else #[]
+  -- project modules near the file that it does not import: found with Mathlib's names, set up by Lake under a time limit
+  let mut near : Array Import := #[]
+  let mut notes : Array String := #[]
+  if wide && inLake && a.near > 0 then
+    let found ← try
+        let envA ← importModules mathlibImport {} (loadExts := false) (level := .exported)
+        try nearModules envA input (own ++ extra) mainModule a.near finally envA.freeRegions
+      catch e => do
+        notes := notes.push ("stepfind: nearby modules not looked for: " ++ firstLine (toString e))
+        pure ""
+    let mods := ((found.splitOn " ").filter (· ≠ "")).toArray.map toName
+    unless mods.isEmpty do
+      let more : Array Import := mods.map fun m => { module := m, isExported := false }
+      let hdr : ModuleHeader := { imports := own ++ extra ++ more, isModule := header.isModule }
+      match ← lakeSetup a.file (some hdr) (max 20 (a.budget / 2)) with
+      | .ok s =>
+        setup? := some s
+        near := more
+      | .error e => notes := notes.push s!"stepfind: {mods.size} nearby modules left out: {e}"
+  let tNear ← IO.monoMsNow
+  let imports := own ++ extra ++ near ++ mathlibImport
   -- options of the package, without linters and without warnings as errors
   let mut opts : Options := {}
   if let some s := setup? then
@@ -412,7 +550,7 @@ unsafe def run (args : List String) : IO UInt32 := do
     let first ← match msgs.toList.find? (·.severity == .error) with
       | some m => m.data.toString
       | none => pure ""
-    return (← refuse ("the imports do not load: " ++ firstLine first))
+    return (← refuse (s!"the imports do not load ({near.size} nearby modules): " ++ firstLine first))
   let tImport ← IO.monoMsNow
   let narrow := narrowModules env own
   -- elaborate command by command; remember the environment before each command
@@ -505,11 +643,17 @@ unsafe def run (args : List String) : IO UInt32 := do
   let tInit ← IO.monoMsNow
   let logPath := if a.log.isEmpty then s!"{a.file}.stepfind.log" else a.log
   let mut logLines : Array String := traces
+  unless near.isEmpty do
+    logLines := logLines.push ("nearby modules: " ++ " ".intercalate (near.toList.map (·.module.toString)))
   let mut results : Array (Cand × Outcome × Nat) := #[]
-  let mut late : Array Cand := #[]
+  let mut late : Array (Cand × Nat) := #[]
   let mut notTried := 0
+  let mut nTimeout := 0
   let deadline := t0 + a.budget * 1000
-  for c in todo do
+  -- local facts, declarations and bullets first: short cap, then the long cap for those over it;
+  -- proof terms and block ends only with what is left of the budget
+  let isPrime (c : Cand) : Bool := c.kind == "have" || c.kind == "decl" || c.kind == "step"
+  for c in todo.filter isPrime do
     if (← IO.monoMsNow) > deadline then
       notTried := notTried + 1
       continue
@@ -517,16 +661,24 @@ unsafe def run (args : List String) : IO UInt32 := do
     let o ← runCand c 10000 narrow
     let ms := (← IO.monoMsNow) - s
     match o with
-    | .timeout => late := late.push c
+    | .timeout => late := late.push (c, ms)
     | _ => results := results.push (c, o, ms)
-  let mut nTimeout := 0
-  for c in late do
+  for (c, ms1) in late do
     if (← IO.monoMsNow) > deadline then
       nTimeout := nTimeout + 1
-      results := results.push (c, .timeout, 0)
+      results := results.push (c, .timeout, ms1)
       continue
     let s ← IO.monoMsNow
-    let o ← runCand c 100000 narrow
+    let o ← runCand c 60000 narrow
+    let ms := (← IO.monoMsNow) - s
+    if let .timeout := o then nTimeout := nTimeout + 1
+    results := results.push (c, o, ms1 + ms)
+  for c in todo.filter (fun c => !isPrime c) do
+    if (← IO.monoMsNow) > deadline then
+      notTried := notTried + 1
+      continue
+    let s ← IO.monoMsNow
+    let o ← runCand c 10000 narrow
     let ms := (← IO.monoMsNow) - s
     if let .timeout := o then nTimeout := nTimeout + 1
     results := results.push (c, o, ms)
@@ -563,18 +715,21 @@ unsafe def run (args : List String) : IO UInt32 := do
     logLines := logLines.push s!"{txt}  ({ms} ms, at {secs ((← IO.monoMsNow) - t0)} s)"
   for (_, l) in hitLines.qsort (fun x y => x.1 < y.1) do
     IO.println l
+  for n in notes do
+    IO.println n
   for e in errs do
     IO.println s!"stepfind: error in the file, its command is skipped: {e}"
   unless initErr.isEmpty do
     IO.println ("stepfind: the library index could not be built: " ++ firstLine initErr)
   let space := if wide then "own imports + Mathlib" else "own imports"
-  let space := if extra.isEmpty then space else s!"{space} + {extra.size} more"
+  let space := if extra.isEmpty then space else s!"{space} + {extra.size} named"
+  let space := if near.isEmpty then space else s!"{space} + {near.size} nearby project modules"
   let kinds := ", ".intercalate (["have", "decl", "step", "term", "tail"].map fun k => s!"{(todo.filter (·.kind == k)).size} {k}")
   let summary := s!"stepfind: {a.file}: {nHit} hit(s); {todo.size - nData} steps of {todo.size} blocks ({kinds}), " ++
     s!"{results.size} tried, {notTried} not tried (budget {a.budget} s), {nTimeout} over the cap, " ++
     s!"{nTrivial} trivial, {nSame} same lemma as the source, {nUnprinted} unprintable, {nSkip} skipped, " ++
     s!"{nRepeated} repeated blocks left out; {ncmd} commands, {nbad} with errors; search in {space}; " ++
-    s!"import {secs (tImport - t0)} s, elaboration {secs (tElab - tImport)} s, index {secs (tInit - tElab)} s, " ++
+    s!"nearby {secs (tNear - t0)} s, import {secs (tImport - tNear)} s, elaboration {secs (tElab - tImport)} s, index {secs (tInit - tElab)} s, " ++
     s!"search {secs (tEnd - tInit)} s, total {secs (tEnd - t0)} s; log {logPath}"
   IO.println summary
   try

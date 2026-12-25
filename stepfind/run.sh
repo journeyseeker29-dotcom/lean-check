@@ -1,6 +1,7 @@
 #!/bin/bash
 # run.sh: stepfind on files of given commits of the project, one after the other in one clone (one job, one download of
 # Mathlib's built files). Env: ITEMS (blank-separated <40-hex commit>:<path>[:<Mod,Mod>]), BUDGET (seconds for one file),
+# (the word near0 in place of the modules: no nearby project modules; named modules: only those),
 # RUNNER_TEMP, GITHUB_WORKSPACE, GITHUB_REPOSITORY_OWNER. Out: $RUNNER_TEMP/out/<n>.txt (what stepfind printed), <n>.log (every
 # step), <n>.err, <n>.time and summary.tsv. An item that fails is a row with its reason; it never stops the next one.
 set -u
@@ -46,7 +47,7 @@ for item in ${ITEMS:?}; do
     tail -n 8 "$out/$k.setup.err" | cut -c1-400
     row "$k" "${sha:0:10}" "$path" "$also" $((t1-t0)) 0 0 "$src" "imports not built"; echo "::endgroup::"; continue
   fi
-  args=(--budget "${BUDGET:-60}" --log "$out/$k.log"); [ -z "$also" ] || args+=(--also "$also")
+  args=(--budget "${BUDGET:-60}" --log "$out/$k.log"); if [ "$also" = near0 ]; then args+=(--near 0); elif [ -n "$also" ]; then args+=(--also "$also" --near 0); fi
   /usr/bin/time -v -o "$out/$k.time" nice -n 10 timeout -k 20 900 lake env lean --run "$SF" "$path" "${args[@]}" > "$out/$k.txt" 2> "$out/$k.err"; rc=$?
   t2=$(date +%s)
   rss=$(awk '/Maximum resident set size/{print int($NF/1024)}' "$out/$k.time" 2>/dev/null)
