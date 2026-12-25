@@ -32,7 +32,8 @@
 #             edited file) is fetched and proven present in the clone step, else "incomplete".
 #   limits    `deadline_s` is the verifier's own deadline (the caller passes 1.5 x its size estimate); `lane` sets the
 #             job limit (normal 90 min, long 330 min; a hosted job ends at 6 h). Fail fast: the moment the verifier
-#             prints its `build:` line, a whole-library build, or more modules than fit the time left (`spm_ms` each), stops
+#             prints its `build:` line, a whole-library build (unless its cause is the argument limit or a moved file and the
+#             modules to compile again fit), or more modules than fit the time left (`spm_ms` each), stops
 #             the job with `tc-verify: status too-big | N importers`. That is never a pass either.
 #   spm_ms    milliseconds per module in that size rule only, 500-2250 (default 2250 = 9 CPU-s on 4 cores); no other rule reads it.
 #             Counted are the modules Lake compiles again: a change reaches a module through `public import`s and one last import of any
@@ -336,7 +337,7 @@ jobs:
             chg=$(printf '%s\n' "$line" | sed -n -E 's/.*[^0-9]([0-9]+) changed modules.*/\1/p')
             left=$(( DEADLINE_S - ($(date +%s) - start) ))
             case "$line" in
-              "build: full build ("*"argument limit"*)
+              "build: full build ("*"argument limit"*|"build: full build ("*"deleted module"*)
                 if [ -n "$rb" ] && [ $(( rb * SPM_MS / 1000 + 900 )) -le "$left" ]; then echo "tc-verify: whole-library build, $rb modules to compile, the rest is replayed"
                 else toobig="whole-library build"; detail="${imp:-unknown number of} importers"; fi ;;
               "build: full build ("*)
