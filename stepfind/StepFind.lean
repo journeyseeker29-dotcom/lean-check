@@ -63,6 +63,73 @@ partial def tacticNode? : InfoTree → Option TacticInfo
 def isSeqKind (k : SyntaxNodeKind) : Bool :=
   k == ``Lean.Parser.Tactic.tacticSeq1Indented || k == ``Lean.Parser.Tactic.tacticSeqBracketed
 
+/-- Source range of a tactic block. A block that a macro rebuilt has no range of its own: then it is the range from its
+first to its last tactic, when all of them are source text (the goal before the block is the goal before the first). -/
+def seqRange? (ti : TacticInfo) (cs : PersistentArray InfoTree) : Option (Nat × Nat) :=
+  match origRange? ti.stx with
+  | some r => some r
+  | none =>
+    let rs := cs.toList.filterMap fun c => (tacticNode? c).map fun ci => origRange? ci.stx
+    match rs.head?, rs.getLast? with
+    | some (some (a, _)), some (some (_, b)) => if rs.all (·.isSome) && a < b then some (a, b) else none
+    | _, _ => none
+
+partial def firstLeaf : Syntax → Option Syntax
+  | .node _ _ args => args.findSome? firstLeaf
+  | .missing => none
+  | s => some s
+
+def headAtom (s : Syntax) : String :=
+  match firstLeaf s with
+  | some (.atom _ v) => v
+  | _ => ""
+
+/-- What the source says about a tactic block: number of tactics, first word, and whether it proves a local fact
+(`have`, `obtain`, `suffices`, `replace`, a `calc` step). -/
+structure SeqInfo where
+  tactics : Nat
+  head    : String
+  isHave  : Bool
+
+def haveWords : List String := ["have", "obtain", "suffices", "replace", "haveI", "rsuffices"]
+
+def ownedByHave (anc : List Syntax) : Bool := Id.run do
+  let (.cons _ (.cons b rest)) := anc | return false
+  unless b.isOfKind ``Lean.Parser.Term.byTactic do return false
+  let e := b.getTailPos?
+  if e.isNone then return false
+  let mut fuel := 8
+  for x in rest do
+    if fuel == 0 || isSeqKind x.getKind then return false
+    fuel := fuel - 1
+    let k := x.getKind
+    if k == ``Lean.calcStep || k == ``Lean.calcFirstStep then return x.getTailPos? == e
+    if haveWords.contains (headAtom x) then
+      if k == ``Lean.Parser.Term.have then return x[2].getTailPos? == e
+      return x.getArgs.any (·.getTailPos? == e)
+  return false
+
+partial def seqTable (stx : Syntax) (anc : List Syntax) (acc : Std.HashMap (Nat × Nat) SeqInfo) :
+    Std.HashMap (Nat × Nat) SeqInfo :=
+  match stx with
+  | .node _ k args =>
+    let acc := if isSeqKind k then
+        match origRange? stx with
+        | some r =>
+          let tacs := if k == ``Lean.Parser.Tactic.tacticSeq1Indented then stx[0].getSepArgs else stx[1].getSepArgs
+          acc.insert r { tactics := tacs.size, head := headAtom stx, isHave := ownedByHave anc }
+        | none => acc
+      else acc
+    args.foldl (fun acc c => seqTable c (stx :: anc) acc) acc
+  | _ => acc
+
+/-- One-line blocks of one such tactic are not steps worth a search. -/
+def plainWords : List String :=
+  ["exact", "rfl", "assumption", "trivial", "omega", "positivity", "linarith", "nlinarith", "ring", "ring_nf", "decide",
+   "simp", "simp_all", "aesop", "gcongr", "fun_prop", "measurability", "continuity", "infer_instance", "tauto", "grind",
+   "exact_mod_cast", "norm_cast", "push_cast", "norm_num", "apply", "refine", "bound", "field_simp", "abel", "module",
+   "order", "contradiction", "exact?", "constructor", "intro", "congr", "ext", "funext", "exists", "use", "lia", "cutsat"]
+
 def termKindOk (stx : Syntax) : Bool :=
   let k := stx.getKind
   !stx.isIdent && !stx.isAtom &&
@@ -84,7 +151,7 @@ partial def collect (cmd : Nat) (envB : Environment) (ctx? : Option ContextInfo)
       match i with
       | .ofTacticInfo ti =>
         if isSeqKind ti.stx.getKind && ti.goalsAfter.isEmpty then
-          match ti.goalsBefore, origRange? ti.stx with
+          match ti.goalsBefore, seqRange? ti cs with
           | [g], some (a, b) =>
             acc := acc.push { kind := "step", a, b, ctx, mctx := ti.mctxBefore, goal? := some g, cmd }
             let mut k := 0
@@ -116,9 +183,7 @@ partial def traceTree (depth : Nat) (hasCtx : Bool) (t : InfoTree) (acc : Array 
   | .node i cs => Id.run do
     let mut acc := acc
     if let .ofTacticInfo ti := i then
-      let k := ti.stx.getKind
-      if isSeqKind k || k == ``Lean.Parser.Term.byTactic || k == ``Lean.Parser.Tactic.tacticSeq then
-        acc := acc.push s!"trace {depth} {k} range {origRange? ti.stx} before {ti.goalsBefore.length} after {ti.goalsAfter.length} ctx {hasCtx}"
+      acc := acc.push s!"trace {depth} {ti.stx.getKind} range {origRange? ti.stx} / {seqRange? ti cs} before {ti.goalsBefore.length} after {ti.goalsAfter.length} ctx {hasCtx}"
     for c in cs do
       acc := traceTree (depth + 1) hasCtx c acc
     return acc
@@ -281,10 +346,11 @@ def secs (ms : Nat) : String :=
   s!"{ms / 1000}.{(ms % 1000) / 100}"
 
 def kindRank : String → Nat
-  | "decl" => 0
-  | "step" => 1
-  | "term" => 2
-  | _ => 3
+  | "have" => 0
+  | "decl" => 1
+  | "step" => 2
+  | "term" => 3
+  | _ => 4
 
 unsafe def run (args : List String) : IO UInt32 := do
   let t0 ← IO.monoMsNow
@@ -382,8 +448,18 @@ unsafe def run (args : List String) : IO UInt32 := do
           if a.trace then traces := traceTree 0 false t traces
         -- the body of the declaration is a step of its own kind
         let body? := bodyRange? cmd
-        found := found.map fun c =>
-          if (c.kind == "step" || c.kind == "term") && body? == some (c.a, c.b) then { c with kind := "decl" } else c
+        let tbl := seqTable cmd [] {}
+        found := found.filterMap fun c =>
+          if (c.kind == "step" || c.kind == "term") && body? == some (c.a, c.b) then some { c with kind := "decl" }
+          else if c.kind == "step" then
+            match tbl[(c.a, c.b)]? with
+            | some i =>
+              let oneLine := (fm.toPosition ⟨c.a⟩).line == (fm.toPosition ⟨c.b⟩).line
+              if i.tactics ≤ 1 && oneLine && plainWords.contains i.head then none
+              else if i.isHave then some { c with kind := "have" }
+              else some c
+            | none => some c
+          else some c
         cands := cands ++ found
       else
         nbad := nbad + 1
@@ -407,6 +483,7 @@ unsafe def run (args : List String) : IO UInt32 := do
     let lines := lineOf c.b - lineOf c.a + 1
     let big := match c.kind with
       | "decl" => true
+      | "have" => true
       | "tail" => lines ≥ 3
       | _ => lines ≥ 2
     unless big do continue
@@ -492,7 +569,7 @@ unsafe def run (args : List String) : IO UInt32 := do
     IO.println ("stepfind: the library index could not be built: " ++ firstLine initErr)
   let space := if wide then "own imports + Mathlib" else "own imports"
   let space := if extra.isEmpty then space else s!"{space} + {extra.size} more"
-  let kinds := ", ".intercalate (["decl", "step", "term", "tail"].map fun k => s!"{(todo.filter (·.kind == k)).size} {k}")
+  let kinds := ", ".intercalate (["have", "decl", "step", "term", "tail"].map fun k => s!"{(todo.filter (·.kind == k)).size} {k}")
   let summary := s!"stepfind: {a.file}: {nHit} hit(s); {todo.size - nData} steps of {todo.size} blocks ({kinds}), " ++
     s!"{results.size} tried, {notTried} not tried (budget {a.budget} s), {nTimeout} over the cap, " ++
     s!"{nTrivial} trivial, {nSame} same lemma as the source, {nUnprinted} unprintable, {nSkip} skipped, " ++

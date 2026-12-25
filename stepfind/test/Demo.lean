@@ -24,3 +24,9 @@ theorem demo_same (a b : Nat) : a + b = b + a := by
 theorem demo_open (a b : Nat) (h : a = b) : b * b + a = a * a + b := by
   subst h
   rfl
+
+theorem demo_short (a b : Nat) (h : a ≤ b) (f : Nat → Nat) (hf : ∀ x y, x ≤ y → f x ≤ f y) : f (a + 1) ≤ f (b + 1) := by
+  have h1 : a + 1 ≤ b + 1 := by
+    cases h <;> omega
+  have h3 : 0 ≤ a := by omega
+  exact hf _ _ h1

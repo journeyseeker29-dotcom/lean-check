@@ -76,11 +76,13 @@ jobs:
           rc=0; /usr/bin/time -v -o "$RUNNER_TEMP/demo.time" lean --run ../StepFind.lean Demo.lean --trace --budget "$BUDGET" --log "$RUNNER_TEMP/demo.log" > "$RUNNER_TEMP/demo.txt" 2> "$RUNNER_TEMP/demo.err" || rc=$?
           echo "--- printed (exit $rc)"; cut -c1-600 "$RUNNER_TEMP/demo.txt"
           echo "--- errors"; head -c 12000 "$RUNNER_TEMP/demo.err"
-          echo "--- log"; cut -c1-600 "$RUNNER_TEMP/demo.log" 2> /dev/null || true
+          echo "--- log"; cut -c1-300 "$RUNNER_TEMP/demo.log" 2> /dev/null || true
           grep -E 'Maximum resident|Elapsed' "$RUNNER_TEMP/demo.time" || true
           bad=0
           grep -q 'decl in demo_le: closed by `exact ' "$RUNNER_TEMP/demo.txt" || { echo "::error::self test: demo_le not found"; bad=1; }
-          grep -q 'step in demo_have: closed by `exact ' "$RUNNER_TEMP/demo.txt" || { echo "::error::self test: the step of demo_have not found"; bad=1; }
+          grep -q 'have in demo_have: closed by `exact ' "$RUNNER_TEMP/demo.txt" || { echo "::error::self test: the step of demo_have not found"; bad=1; }
+          grep -q 'Demo.lean:29-29: have in demo_short: closed by `exact ' "$RUNNER_TEMP/demo.txt" || { echo "::error::self test: the one-line step of demo_short not found"; bad=1; }
+          grep -q 'Demo.lean:30' "$RUNNER_TEMP/demo.log" && { echo "::error::self test: a plain one-tactic step was searched"; bad=1; }
           grep -qE '^same .*demo_term' "$RUNNER_TEMP/demo.log" || { echo "::error::self test: demo_term must be the same lemma as the source"; bad=1; }
           if grep -E 'closed by' "$RUNNER_TEMP/demo.txt" | grep -qE 'demo_(term|same|open)'; then echo "::error::self test: a hit that must not be reported"; bad=1; fi
           [ "$rc" = 0 ] || bad=1
