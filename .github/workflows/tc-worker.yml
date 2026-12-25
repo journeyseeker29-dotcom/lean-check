@@ -20,7 +20,7 @@ on:
         description: roadmap area (a subdirectory of TauCetiProject/TauCetiRoadmap/TauCetiRoadmap), or any1, any2, ... to let the worker choose the area itself
         required: true
       second:
-        description: a second worker on the same machine, any1, any2, ... (roadmap only); empty = one worker
+        description: more workers on the same machine, for example any2 or any2,any3 (roadmap only); empty = one worker
         default: ''
       again_min:
         description: a worker that is done starts another round while the job is younger than this many minutes (0 = one round each)
@@ -79,7 +79,8 @@ jobs:
           printf '%s' "$AREA" | grep -Eq '^[A-Za-z0-9]{2,100}$' || refuse "malformed area"
           [ -z "$SKIP" ] || printf '%s' "$SKIP" | grep -Eq '^[A-Za-z0-9,]{1,3000}$' || refuse "malformed skip list"
           if [ -n "$SECOND" ]; then
-            printf '%s' "$SECOND" | grep -Eq '^any[0-9]{1,2}$' && printf '%s' "$AREA" | grep -Eq '^any[0-9]{1,2}$' && [ "$KIND" = roadmap ] && [ "$SECOND" != "$AREA" ] || refuse "second needs two different numbers any1, any2, ... and kind roadmap"
+            printf '%s' "$AREA,$SECOND" | grep -Eq '^any[0-9]{1,2}(,any[0-9]{1,2}){1,7}$' && [ "$KIND" = roadmap ] || refuse "second needs numbers any1, any2, ... and kind roadmap"
+            [ -z "$(printf '%s' "$AREA,$SECOND" | tr ',' '\n' | sort | uniq -d)" ] || refuse "the same number twice"
           fi
           printf '%s' "$AGAIN" | grep -Eq '^[0-9]{1,3}$' || refuse "again_min must be a number"
           [ "$(printf '%s' "$AREA$SKIP$SECOND$AGAIN" | wc -l)" = 0 ] || refuse "line break in an input"
@@ -201,11 +202,13 @@ jobs:
             done
           }
           if [ -z "$SECOND" ]; then lane "$AREA"; exit $?; fi
-          lane "$AREA" & one=$!
-          sleep 100                    # one after the other: both fetch the project's build files at their start
-          lane "$SECOND" & two=$!
-          wait $one; a=$?; wait $two; b=$?
-          [ $a = 0 ] && [ $b = 0 ]
+          # one after the other: all fetch the project's build files at their start
+          pids=(); for x in $(printf '%s' "$AREA,$SECOND" | tr ',' ' '); do
+            [ ${#pids[@]} = 0 ] || sleep 100
+            lane "$x" & pids+=($!)
+          done
+          bad=0; for p in "${pids[@]}"; do wait "$p" || bad=1; done
+          exit $bad
       - name: Summary (status lines only)
         if: always()
         run: |
