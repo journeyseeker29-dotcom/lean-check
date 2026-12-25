@@ -123,6 +123,12 @@ main() {
   retry gh pr list -R TauCetiProject/TauCeti --author "$OWNER" --state open -L 100 \
     --json number,headRefOid,headRefName --jq '.[] | "\(.number) \(.headRefOid) \(.headRefName)"' > "$tmp/prs" \
     && [ -s "$tmp/prs" ] || die "could not list our open PRs"
+  # Bors squashes: a landed PR stands as "(#N)" at the end of a subject on main, and the project closes it only later;
+  # until then it is still OPEN. Such a PR is not a rival; its work is part of main.
+  cp "$tmp/prs" "$tmp/prs.all"
+  git log -3000 --format=%s "$mainsha" | grep -oE '\(#[0-9]+\)$' | tr -dc '0-9\n' > "$tmp/landed" || die "cannot read the subjects on main"
+  awk 'FILENAME==ARGV[1]{l[$1];next} !($1 in l)' "$tmp/landed" "$tmp/prs.all" > "$tmp/prs"
+  awk 'FILENAME==ARGV[1]{l[$1];next} ($1 in l){printf "note: #%s has landed on main, skipped\n", $1}' "$tmp/landed" "$tmp/prs.all"
 
   # (0) any open PR's head inside main..sha. Our own PRs are left to the loop below, which has their live heads.
   local cache age n h br who; cache="${TMPDIR:-/tmp}/dupcheck-open-prs.$(id -u)"
@@ -132,7 +138,7 @@ main() {
   cp "$cache" "$tmp/open" || die "cannot read $cache"
   git rev-list "$mainsha..$sha" > "$tmp/commits" && [ -s "$tmp/commits" ] || die "cannot list the commits of $sha"
   awk 'FILENAME==ARGV[1]{c[$1];next} FILENAME==ARGV[2]{own[$1];next} ($2 in c)&&!($1 in own)' \
-    "$tmp/commits" "$tmp/prs" "$tmp/open" > "$tmp/hits" || die "cannot compare the commits with the open PRs"
+    "$tmp/commits" "$tmp/prs.all" "$tmp/open" > "$tmp/hits" || die "cannot compare the commits with the open PRs"
   git rev-list --first-parent "$sha" > "$tmp/chain" && [ -s "$tmp/chain" ] || die "cannot list the first parents of $sha"
   while read -r n h who; do
     if [ "$n" = "${SELF:-}" ] && grep -qxF "$h" "$tmp/chain"; then
