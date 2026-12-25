@@ -67,13 +67,13 @@ jobs:
           curl -sSfL https://raw.githubusercontent.com/leanprover/elan/master/elan-init.sh --retry 3 -o "$RUNNER_TEMP/elan-init.sh"
           bash "$RUNNER_TEMP/elan-init.sh" -y --default-toolchain none
           echo "$HOME/.elan/bin" >> "$GITHUB_PATH"
+      # In both modes: a script that does not compile or fails its own examples stops the job here.
       - name: Self test
-        if: ${{ inputs.mode == 'selftest' }}
         timeout-minutes: 8
         run: |
           cd stepfind/test
           lean --version
-          rc=0; /usr/bin/time -v -o "$RUNNER_TEMP/demo.time" lean --run ../StepFind.lean Demo.lean --budget "$BUDGET" --log "$RUNNER_TEMP/demo.log" > "$RUNNER_TEMP/demo.txt" 2> "$RUNNER_TEMP/demo.err" || rc=$?
+          rc=0; /usr/bin/time -v -o "$RUNNER_TEMP/demo.time" lean --run ../StepFind.lean Demo.lean --budget 60 --log "$RUNNER_TEMP/demo.log" > "$RUNNER_TEMP/demo.txt" 2> "$RUNNER_TEMP/demo.err" || rc=$?
           echo "--- printed (exit $rc)"; cut -c1-600 "$RUNNER_TEMP/demo.txt"
           echo "--- errors"; head -c 12000 "$RUNNER_TEMP/demo.err"
           echo "--- log"; cut -c1-300 "$RUNNER_TEMP/demo.log" 2> /dev/null || true

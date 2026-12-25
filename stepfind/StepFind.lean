@@ -512,6 +512,7 @@ unsafe def run (args : List String) : IO UInt32 := do
     wide := found
   let mathlibImport : Array Import := if wide then #[{ module := `Mathlib, isExported := false }] else #[]
   -- project modules near the file that it does not import: found with Mathlib's names, set up by Lake under a time limit
+  let setup0? := setup?
   let mut near : Array Import := #[]
   let mut notes : Array String := #[]
   if wide && inLake && a.near > 0 then
@@ -542,15 +543,30 @@ unsafe def run (args : List String) : IO UInt32 := do
     for d in s.dynlibs do
       Lean.loadDynlib d
   opts := opts.setBool `linter.all false
-  let (env, msgs) ← processHeaderCore header.startPos imports
-    (header.isModule || (setup?.map (·.isModule)).getD false) opts {} inputCtx
-    (plugins := (setup?.map (·.plugins)).getD #[]) (mainModule := mainModule)
-    (package? := setup?.bind (·.package?)) (arts := (setup?.map (·.importArts)).getD {})
-  if msgs.hasErrors then
-    let first ← match msgs.toList.find? (·.severity == .error) with
-      | some m => m.data.toString
-      | none => pure ""
-    return (← refuse (s!"the imports do not load ({near.size} nearby modules): " ++ firstLine first))
+  let isMod := header.isModule || (setup?.map (·.isModule)).getD false
+  let load (imports : Array Import) (st? : Option ModuleSetup) : IO (Environment × String) := do
+    try
+      let (env, msgs) ← processHeaderCore header.startPos imports isMod opts {} inputCtx
+        (plugins := (st?.map (·.plugins)).getD #[]) (mainModule := mainModule)
+        (package? := st?.bind (·.package?)) (arts := (st?.map (·.importArts)).getD {})
+      if msgs.hasErrors then
+        let first ← match msgs.toList.find? (·.severity == .error) with
+          | some m => m.data.toString
+          | none => pure "error"
+        return (env, firstLine first)
+      return (env, "")
+    catch e => return (← mkEmptyEnvironment, firstLine (toString e))
+  let r ← load imports setup?
+  let mut env := r.1
+  let mut loadErr := r.2
+  if !loadErr.isEmpty && !near.isEmpty then
+    notes := notes.push s!"stepfind: {near.size} nearby modules left out, the imports do not load with them: {loadErr}"
+    near := #[]
+    let r ← load (own ++ extra ++ mathlibImport) setup0?
+    env := r.1
+    loadErr := r.2
+  unless loadErr.isEmpty do
+    return (← refuse ("the imports do not load: " ++ loadErr))
   let tImport ← IO.monoMsNow
   let narrow := narrowModules env own
   -- elaborate command by command; remember the environment before each command
