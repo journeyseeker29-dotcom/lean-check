@@ -4,13 +4,13 @@
 # THIS REPOSITORY IS PUBLIC: logs can be read by anyone.
 #   trigger   workflow_dispatch only, by the repository owner. Never add pull_request(_target), push, schedule
 #             or issue events: the job holds a subscription token and a GitHub token.
-#   secrets   CLAUDE_CODE_OAUTH_TOKEN and TC_GH_TOKEN go to the doctor and worker steps only. No `set -x`, no env
+#   secrets   CLAUDE_CODE_OAUTH_TOKEN and TC_GH_TOKEN go to the doctor and worker steps only, TC_FORGEJO_TOKEN (the project's own server) to its login step only. No `set -x`, no env
 #             dump. The worker writes the agent's stream to its own log files; they are never printed or uploaded.
 #   instructions  one short public note for proof rounds: worker/proof-note.txt through the worker's own flag
 #             --extra-roadmap-prompt. Fix rounds get none. Input instructions=false leaves proof rounds without it too.
 #   scope     always `--only roadmap`: the gh account also owns the Grok bot's PRs, which must never be tended.
 name: tc-worker
-run-name: "tc-worker | ${{ inputs.kind == 'fix' && 'fix ' || '' }}${{ inputs.area }}${{ inputs.second && '+' || '' }}${{ inputs.second }}${{ inputs.dry_run && ' | dry-run' || '' }}"
+run-name: "tc-worker | ${{ inputs.kind == 'fix' && 'fix ' || '' }}${{ inputs.area }}${{ inputs.second && '+' || '' }}${{ inputs.second }}${{ inputs.forge == 'project' && ' | project server' || '' }}${{ inputs.dry_run && ' | dry-run' || '' }}"
 on:
   workflow_dispatch:
     inputs:
@@ -45,6 +45,11 @@ on:
         description: unpack TauCeti's build files on demand instead of all of them before the agent starts (each run is alone on its machine)
         type: boolean
         default: true
+      forge:
+        description: github (as always) or project (the worker looks at open work on both servers and files its new PR on the project's own server)
+        type: choice
+        options: [github, project]
+        default: github
       dry_run:
         description: only show what the round would do
         type: boolean
@@ -67,6 +72,7 @@ jobs:
           MODEL: ${{ inputs.model }}
           HAVE_CLAUDE: ${{ secrets.CLAUDE_CODE_OAUTH_TOKEN != '' }}
           HAVE_GH: ${{ secrets.TC_GH_TOKEN != '' }}
+          HAVE_FORGE: ${{ inputs.forge != 'project' || secrets.TC_FORGEJO_TOKEN != '' }}
           DRY: ${{ inputs.dry_run }}
           KIND: ${{ inputs.kind }}
           SKIP: ${{ inputs.skip }}
@@ -89,6 +95,7 @@ jobs:
           printf '%s' "$MODEL" | grep -Eq '^claude-[a-z0-9-]{3,40}$' || refuse "malformed model"
           [ "$HAVE_CLAUDE" = true ] || refuse "secret CLAUDE_CODE_OAUTH_TOKEN is missing"
           [ "$HAVE_GH" = true ] || refuse "secret TC_GH_TOKEN is missing (the worker needs a user token, even to dry-run)"
+          [ "$HAVE_FORGE" = true ] || refuse "secret TC_FORGEJO_TOKEN is missing (needed to file on the project's own server)"
           printf '%s' "$KIND" | grep -Eq '^(roadmap|fix)$' || refuse "kind must be roadmap or fix"
           echo "tc-worker: kind $KIND, area $AREA, model $MODEL, effort $EFFORT, dry run $DRY"
       # In the background: the delete takes ~100 s and the worker does not need the space in its first minutes.
@@ -147,6 +154,12 @@ jobs:
           gh auth setup-git
           git config --global user.name "$(gh api user --jq .login 2>/dev/null || echo github-actions)"
           gh auth status 2>&1 | grep -E 'Logged in|scopes' || true
+      - name: Login of the worker for the project's own server
+        if: ${{ inputs.forge == 'project' }}
+        env:
+          TOK: ${{ secrets.TC_FORGEJO_TOKEN }}
+        run: |
+          umask 077; mkdir -p "$HOME/.config/tauceti-forgejo"; printf '%s' "$TOK" > "$HOME/.config/tauceti-forgejo/worker-token"
       - name: Doctor
         env:
           CLAUDE_CODE_OAUTH_TOKEN: ${{ secrets.CLAUDE_CODE_OAUTH_TOKEN }}
@@ -167,6 +180,7 @@ jobs:
           EFFORT: ${{ inputs.effort }}
           DRY: ${{ inputs.dry_run }}
           KIND: ${{ inputs.kind }}
+          FORGE: ${{ inputs.forge }}
           INSTRUCTIONS: ${{ inputs.instructions }}
           SKIP: ${{ inputs.skip }}
           SECOND: ${{ inputs.second }}
@@ -230,6 +244,7 @@ jobs:
               args=(--only roadmap --roadmap-only "$only" --max-open-prs 200 --self-tested --agent claude --author-model "$MODEL" --author-effort "$EFFORT" --quota-cmd "echo claude")
               if [ -z "$only" ] && [ -n "$SKIP" ]; then args+=(--roadmap-skip "$SKIP"); fi
               args+=("${wid[@]}")
+              [ "$FORGE" != project ] || args+=(--forgejo --new-pr-forge forgejo)
               if [ "$INSTRUCTIONS" = true ]; then args+=(--extra-roadmap-prompt "$(cat "$RUNNER_TEMP/worker/proof-note.txt")"); echo "tc-worker: proof note passed to the round"; fi
             fi
             [ "$DRY" = true ] && args+=(--dry-run)
