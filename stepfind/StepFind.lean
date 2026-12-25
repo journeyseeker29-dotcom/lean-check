@@ -279,7 +279,8 @@ unsafe def run (args : List String) : IO UInt32 := do
   initSearchPath (← findSysroot)
   let inputCtx := Parser.mkInputContext input a.file
   let fm := inputCtx.fileMap
-  let (header, parserState, hmsgs) ← Parser.parseHeader inputCtx
+  let (headerStx, parserState, hmsgs) ← Parser.parseHeader inputCtx
+  let header : Lean.Elab.HeaderSyntax := headerStx
   if hmsgs.hasErrors then return (← refuse "the header of the file does not parse")
   let own := header.imports
   let extra : Array Import := a.also.filterMap fun m =>
@@ -396,7 +397,7 @@ unsafe def run (args : List String) : IO UInt32 := do
     if seen.contains (c.a, c.b) then continue
     seen := seen.insert (c.a, c.b)
     todo := todo.push c
-  let todo := todo.qsort fun x y =>
+  todo := todo.qsort fun x y =>
     kindRank x.kind < kindRank y.kind || (kindRank x.kind == kindRank y.kind && x.a < y.a)
   -- the index of the library, built once and outside every cap
   let warm : ContextInfo := { env, fileMap := fm, ngen := { namePrefix := `_stepfind } }
