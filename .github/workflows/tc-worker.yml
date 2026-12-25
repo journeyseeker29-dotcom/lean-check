@@ -111,11 +111,10 @@ jobs:
           ninja -C _build >/dev/null && sudo ninja -C _build install >/dev/null
           sudo sysctl -w kernel.apparmor_restrict_unprivileged_userns=0 || true
           hash -r; which bwrap; bwrap --version
-      # Two workers on one machine: each unpacks its build files into a private store (45 GB after 20 minutes, more later).
-      # The workers' data folder therefore lies on a compressed btrfs file system in a sparse file. If anything here fails
+      # Each worker unpacks its build files into a private store (45 GB after 20 minutes, more later): two do not fit on
+      # a plain disk, and one alone left only 4 to 10 GB free. The workers' data folder therefore lies on a compressed btrfs file system in a sparse file. If anything here fails
       # the folder stays on the normal disk.
-      - name: Compressed data folder (several workers)
-        if: ${{ inputs.second != '' }}
+      - name: Compressed data folder
         run: |
           set +e
           d="$HOME/.local/share/tauceti"; img=/tc.btrfs
