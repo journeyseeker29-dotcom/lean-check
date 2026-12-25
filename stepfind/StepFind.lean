@@ -108,6 +108,21 @@ partial def collect (cmd : Nat) (envB : Environment) (ctx? : Option ContextInfo)
       acc := collect cmd envB ctx' c acc
     return acc
 
+/-- For `--trace`: every tactic block the info trees know, with what made it a step or not. -/
+partial def traceTree (depth : Nat) (hasCtx : Bool) (t : InfoTree) (acc : Array String) : Array String :=
+  match t with
+  | .context _ t => traceTree depth true t acc
+  | .hole _ => acc.push s!"trace {depth} HOLE"
+  | .node i cs => Id.run do
+    let mut acc := acc
+    if let .ofTacticInfo ti := i then
+      let k := ti.stx.getKind
+      if isSeqKind k || k == ``Lean.Parser.Term.byTactic || k == ``Lean.Parser.Tactic.tacticSeq then
+        acc := acc.push s!"trace {depth} {k} range {origRange? ti.stx} before {ti.goalsBefore.length} after {ti.goalsAfter.length} ctx {hasCtx}"
+    for c in cs do
+      acc := traceTree (depth + 1) hasCtx c acc
+    return acc
+
 /-- Source range of the body of the (first) declaration of a command: the tactic block after `by`, or the term. -/
 def bodyRange? (cmd : Syntax) : Option (Nat × Nat) := do
   let v ← cmd.find? (·.isOfKind ``Lean.Parser.Command.declValSimple)
@@ -231,6 +246,7 @@ structure Args where
   narrow : Bool := false
   also   : Array Name := #[]
   log    : String := ""
+  trace  : Bool := false
 
 def toName (s : String) : Name :=
   (s.splitOn ".").foldl (fun n c => Name.str n c) .anonymous
@@ -242,6 +258,7 @@ partial def parseArgs (a : Args) : List String → Except String Args
     | some n => parseArgs { a with budget := n } r
     | none => .error s!"--budget wants a number of seconds, got {v}"
   | "--narrow" :: r => parseArgs { a with narrow := true } r
+  | "--trace" :: r => parseArgs { a with trace := true } r
   | "--also" :: v :: r =>
     parseArgs { a with also := a.also ++ ((v.splitOn ",").filter (· ≠ "")).toArray.map toName } r
   | "--log" :: v :: r => parseArgs { a with log := v } r
@@ -337,8 +354,9 @@ unsafe def run (args : List String) : IO UInt32 := do
   let cmdState0 := { cmdState0 with infoState := { enabled := true } }
   let fctx : Frontend.Context := { inputCtx }
   let fstate : Frontend.State := { commandState := cmdState0, parserState, cmdPos := parserState.pos }
-  let loop : Frontend.FrontendM (Array Cand × Nat × Nat × Array String) := do
+  let loop : Frontend.FrontendM (Array Cand × Nat × Nat × Array String × Array String) := do
     let mut cands : Array Cand := #[]
+    let mut traces : Array String := #[]
     let mut ncmd := 0
     let mut nbad := 0
     let mut errs : Array String := #[]
@@ -361,6 +379,7 @@ unsafe def run (args : List String) : IO UInt32 := do
         let mut found : Array Cand := #[]
         for t in cs.infoState.trees do
           found := collect ncmd envB none t found
+          if a.trace then traces := traceTree 0 false t traces
         -- the body of the declaration is a step of its own kind
         let body? := bodyRange? cmd
         found := found.map fun c =>
@@ -373,8 +392,8 @@ unsafe def run (args : List String) : IO UInt32 := do
             let txt ← m.data.toString
             errs := errs.push (s!"{a.file}:{m.pos.line}: " ++ firstLine txt)
       go := !Parser.isTerminalCommand cmd
-    return (cands, ncmd, nbad, errs)
-  let ((cands, ncmd, nbad, errs), _) ← (loop.run fctx).run fstate
+    return (cands, ncmd, nbad, errs, traces)
+  let ((cands, ncmd, nbad, errs, traces), _) ← (loop.run fctx).run fstate
   let tElab ← IO.monoMsNow
   -- which steps are worth a search: size, and one candidate per source range
   let lineOf (p : Nat) : Nat := (fm.toPosition ⟨p⟩).line
@@ -408,7 +427,7 @@ unsafe def run (args : List String) : IO UInt32 := do
     catch e => pure (toString e)
   let tInit ← IO.monoMsNow
   let logPath := if a.log.isEmpty then s!"{a.file}.stepfind.log" else a.log
-  let mut logLines : Array String := #[]
+  let mut logLines : Array String := traces
   let mut results : Array (Cand × Outcome × Nat) := #[]
   let mut late : Array Cand := #[]
   let mut notTried := 0
@@ -445,7 +464,7 @@ unsafe def run (args : List String) : IO UInt32 := do
   let mut hitLines : Array (Nat × String) := #[]
   for (c, o, ms) in results do
     let decl := match c.ctx.parentDecl? with
-      | some n => s!" in {n}"
+      | some n => s!" in {privateToUserName n}"
       | none => ""
     let loc := s!"{a.file}:{lineOf c.a}-{lineOf c.b}: {c.kind}{decl}"
     let txt ← match o with

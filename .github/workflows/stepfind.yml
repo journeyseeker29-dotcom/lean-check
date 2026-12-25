@@ -73,7 +73,7 @@ jobs:
         run: |
           cd stepfind/test
           lean --version
-          rc=0; /usr/bin/time -v -o "$RUNNER_TEMP/demo.time" lean --run ../StepFind.lean Demo.lean --budget "$BUDGET" --log "$RUNNER_TEMP/demo.log" > "$RUNNER_TEMP/demo.txt" 2> "$RUNNER_TEMP/demo.err" || rc=$?
+          rc=0; /usr/bin/time -v -o "$RUNNER_TEMP/demo.time" lean --run ../StepFind.lean Demo.lean --trace --budget "$BUDGET" --log "$RUNNER_TEMP/demo.log" > "$RUNNER_TEMP/demo.txt" 2> "$RUNNER_TEMP/demo.err" || rc=$?
           echo "--- printed (exit $rc)"; cut -c1-600 "$RUNNER_TEMP/demo.txt"
           echo "--- errors"; head -c 12000 "$RUNNER_TEMP/demo.err"
           echo "--- log"; cut -c1-600 "$RUNNER_TEMP/demo.log" 2> /dev/null || true
