@@ -3,16 +3,26 @@
 #
 # THIS REPOSITORY IS PUBLIC: logs can be read by anyone.
 #   trigger   workflow_dispatch only, by the repository owner. Never add pull_request(_target), push, schedule
-#             or issue events: the job holds a subscription token and a GitHub token.
-#   secrets   CLAUDE_CODE_OAUTH_TOKEN and TC_GH_TOKEN go to the doctor and worker steps only, TC_FORGEJO_TOKEN (the project's own server) to its login step only. No `set -x`, no env
+#             or issue events: the job holds a subscription token or an API key, and a GitHub token.
+#   secrets   CLAUDE_CODE_OAUTH_TOKEN goes to the doctor and worker steps only, TC_GH_TOKEN to the GitHub login step only (that login serves the later
+#             steps), TC_FORGEJO_TOKEN (the project's own server) to its login step only. No `set -x`, no env
 #             dump. The worker writes the agent's stream to its own log files; they are never printed or uploaded.
+#   billing   input billing=api: the worker step gets ANTHROPIC_API_KEY and no step gets CLAUDE_CODE_OAUTH_TOKEN, so nothing can fall back to the
+#             subscription. The worker then runs in its own API mode (--claude-billing api --budget) under one local grant for the machine,
+#             recorded once before the first round. The grant admits new sessions; it never ends one that runs. A round that is not
+#             admitted ends at once with 76 and so does its lane; such a lane takes no waiting repair. One worker per machine: the worker
+#             admits a second session of a model only when the first has a recorded cost. The key is never an argument of a command.
+#             Of the worker's ledger only numbers are printed.
+#   targets   input targets=NAME: worker/NAME.md of this repository at the commit of the run, checked by the worker's own offline check and
+#             passed through its own flag --roadmap-targets. The round then authors only from that list (the worker's open-work fallback
+#             is never switched on). When nothing on it is free the lane ends: no second look, no waiting repair.
 #   instructions  one short public note for proof rounds: worker/proof-note.txt through the worker's own flag
 #             --extra-roadmap-prompt. Fix rounds get none. Input instructions=false leaves proof rounds without it too.
 #   scope     always `--only roadmap`: the gh account also owns the Grok bot's PRs, which must never be tended.
 #   refill    a lane that ended well takes the next waiting repair: one pull request number from queue/<forge>.txt in the
 #             private report repository (branch live). Only a number is read from that file; nothing in it is run.
 name: tc-worker
-run-name: "tc-worker | ${{ inputs.kind == 'fix' && 'fix ' || '' }}${{ inputs.area }}${{ inputs.second && '+' || '' }}${{ inputs.second }}${{ inputs.forge == 'project' && ' | project server' || '' }}${{ inputs.dry_run && ' | dry-run' || '' }}"
+run-name: "tc-worker | ${{ inputs.kind == 'fix' && 'fix ' || '' }}${{ inputs.area }}${{ inputs.second && '+' || '' }}${{ inputs.second }}${{ inputs.forge == 'project' && ' | project server' || '' }}${{ inputs.billing == 'api' && ' | api' || '' }}${{ inputs.dry_run && ' | dry-run' || '' }}"
 on:
   workflow_dispatch:
     inputs:
@@ -56,6 +66,17 @@ on:
         description: only show what the round would do
         type: boolean
         default: false
+      billing:
+        description: subscription (as always) or api (the worker is paid from the repository's API key and never from the subscription)
+        type: choice
+        options: [subscription, api]
+        default: subscription
+      grant:
+        description: only with billing api, the worker's local grant for this machine in whole dollars (1 to 60); new sessions start only while it lasts, a running one is not ended by it
+        default: '10'
+      targets:
+        description: only with kind roadmap, the name of a target list worker/NAME.md of this repository at the commit of the run; the workers then author only from that list and end when nothing on it is free
+        default: ''
 permissions:
   contents: read
 concurrency:
@@ -73,6 +94,10 @@ jobs:
           EFFORT: ${{ inputs.effort }}
           MODEL: ${{ inputs.model }}
           HAVE_CLAUDE: ${{ secrets.CLAUDE_CODE_OAUTH_TOKEN != '' }}
+          HAVE_API: ${{ secrets.ANTHROPIC_API_KEY != '' }}
+          BILLING: ${{ inputs.billing }}
+          GRANT: ${{ inputs.grant }}
+          TARGETS: ${{ inputs.targets }}
           HAVE_GH: ${{ secrets.TC_GH_TOKEN != '' }}
           HAVE_FORGE: ${{ inputs.forge != 'project' || secrets.TC_FORGEJO_TOKEN != '' }}
           DRY: ${{ inputs.dry_run }}
@@ -92,14 +117,22 @@ jobs:
             [ -z "$(printf '%s' "$AREA,$SECOND" | tr ',' '\n' | sort | uniq -d)" ] || refuse "the same number twice"
           fi
           printf '%s' "$AGAIN" | grep -Eq '^[0-9]{1,3}$' || refuse "again_min must be a number"
-          [ "$(printf '%s' "$AREA$SKIP$SECOND$AGAIN" | wc -l)" = 0 ] || refuse "line break in an input"
+          printf '%s' "$BILLING" | grep -Eq '^(subscription|api)$' || refuse "billing must be subscription or api"
+          printf '%s' "$GRANT" | grep -Eq '^([1-9]|[1-5][0-9]|60)$' || refuse "grant must be a whole number from 1 to 60"
+          [ "$(printf '%s' "$AREA$SKIP$SECOND$AGAIN$BILLING$GRANT$TARGETS" | wc -l)" = 0 ] || refuse "line break in an input"
           printf '%s' "$EFFORT" | grep -Eq '^(low|medium|high)$' || refuse "effort must be low, medium or high"
           printf '%s' "$MODEL" | grep -Eq '^claude-[a-z0-9-]{3,40}$' || refuse "malformed model"
-          [ "$HAVE_CLAUDE" = true ] || refuse "secret CLAUDE_CODE_OAUTH_TOKEN is missing"
+          if [ "$BILLING" = api ]; then [ "$HAVE_API" = true ] || refuse "secret ANTHROPIC_API_KEY is missing (billing api)"
+          else [ "$HAVE_CLAUDE" = true ] || refuse "secret CLAUDE_CODE_OAUTH_TOKEN is missing"; fi
           [ "$HAVE_GH" = true ] || refuse "secret TC_GH_TOKEN is missing (the worker needs a user token, even to dry-run)"
           [ "$HAVE_FORGE" = true ] || refuse "secret TC_FORGEJO_TOKEN is missing (needed to file on the project's own server)"
           printf '%s' "$KIND" | grep -Eq '^(roadmap|fix)$' || refuse "kind must be roadmap or fix"
           echo "tc-worker: kind $KIND, area $AREA, model $MODEL, effort $EFFORT, dry run $DRY"
+          [ -z "$TARGETS" ] || printf '%s' "$TARGETS" | grep -Eq '^[a-z0-9-]{1,40}$' || refuse "malformed targets name"
+          [ -z "$TARGETS" ] || [ "$KIND" = roadmap ] || refuse "targets needs kind roadmap"
+          [ "$BILLING" != api ] || [ -z "$SECOND" ] || refuse "billing api needs one worker per machine: the worker admits a second session of a model only when the first has a recorded cost"
+          [ "$BILLING" != api ] || echo "tc-worker: billing api, grant $GRANT"
+          [ -z "$TARGETS" ] || echo "tc-worker: target list $TARGETS"
       # In the background: the delete takes ~100 s and the worker does not need the space in its first minutes.
       - name: Free disk (background)
         run: |
@@ -182,7 +215,8 @@ jobs:
           mv "$C.new" "$C"; du -sm "$C" | cut -f1
       - name: Doctor
         env:
-          CLAUDE_CODE_OAUTH_TOKEN: ${{ secrets.CLAUDE_CODE_OAUTH_TOKEN }}
+          # the doctor reads no login and calls no model; with billing api it gets no token either
+          CLAUDE_CODE_OAUTH_TOKEN: ${{ inputs.billing != 'api' && secrets.CLAUDE_CODE_OAUTH_TOKEN || '' }}
         run: tauceti doctor --host
       - name: Worker instructions
         if: ${{ inputs.instructions && inputs.kind == 'roadmap' }}
@@ -192,9 +226,25 @@ jobs:
         run: |
           mkdir -p "$RUNNER_TEMP/worker" && cd "$RUNNER_TEMP/worker"
           curl -sSfL --retry 3 "$SRC/proof-note.txt" -o proof-note.txt
+      - name: Target list
+        if: ${{ inputs.targets != '' && inputs.kind == 'roadmap' }}
+        env:
+          TARGETS: ${{ inputs.targets }}
+          SRC: https://raw.githubusercontent.com/${{ github.repository }}/${{ github.sha }}/worker
+        run: |
+          mkdir -p "$RUNNER_TEMP/worker" && cd "$RUNNER_TEMP/worker"
+          curl -sSfL --retry 3 "$SRC/$TARGETS.md" -o "$TARGETS.md"
+          # the worker's own offline check: a list it would refuse stops the run here, before any round
+          j=$(tauceti _targets-inspect --file "$RUNNER_TEMP/worker/$TARGETS.md")
+          printf '%s' "$j" | jq -er --arg n "$TARGETS" '"tc-worker: target list \($n): \(.summary.total) items; by the file alone \(.summary.eligible) free, \(.summary.blocked) waiting on others, \(.summary.inflight) in flight, \(.summary.done) done"'
       - name: Worker round
         env:
-          CLAUDE_CODE_OAUTH_TOKEN: ${{ secrets.CLAUDE_CODE_OAUTH_TOKEN }}
+          # exactly one of the two holds a value; the script below removes the empty one
+          CLAUDE_CODE_OAUTH_TOKEN: ${{ inputs.billing != 'api' && secrets.CLAUDE_CODE_OAUTH_TOKEN || '' }}
+          ANTHROPIC_API_KEY: ${{ inputs.billing == 'api' && secrets.ANTHROPIC_API_KEY || '' }}
+          BILLING: ${{ inputs.billing }}
+          GRANT: ${{ inputs.grant }}
+          TARGETS: ${{ inputs.targets }}
           AREA: ${{ inputs.area }}
           MODEL: ${{ inputs.model }}
           EFFORT: ${{ inputs.effort }}
@@ -213,6 +263,8 @@ jobs:
           TAUCETI_SHARED_ARTIFACTS: ${{ inputs.lazy && '0' || '1' }}
           TAUCETI_INHERIT_CLAUDE_CONFIG: '0'
         run: |
+          # one way to pay: the variable of the other way is removed, not left empty
+          if [ "$BILLING" = api ]; then unset CLAUDE_CODE_OAUTH_TOKEN; else unset ANTHROPIC_API_KEY; fi
           # the background delete above slows the disk; twice (12-25) the worker's 10 s OverlayFS probe timed out because of it
           timeout 300 bash -c 'while pgrep -x rm >/dev/null; do sleep 2; done' || echo "tc-worker: the delete still runs"
           set +e
@@ -247,9 +299,11 @@ jobs:
               n=$((n + 1)); sleep 15
             done ) >/dev/null 2>&1 &
           round() {  # <area>: one round of the official worker
-            local area=$1 args only wid ld="$HOME/.local/share/tauceti/logs"
+            local area=$1 args only wid le ld="$HOME/.local/share/tauceti/logs"
+            # how the round is paid. api: the worker's own API mode under the grant of this machine; it refuses --quota-cmd there
+            local pay=(--quota-cmd "echo claude"); [ "$BILLING" != api ] || pay=(--claude-billing api --budget)
             if [ "$KIND" = fix ]; then
-              args=(--only fix,fix-ci,rebase --max-open-prs 200 --self-tested --agent claude --author-model "$MODEL" --author-effort "$EFFORT" --quota-cmd "echo claude")
+              args=(--only fix,fix-ci,rebase --max-open-prs 200 --self-tested --agent claude --author-model "$MODEL" --author-effort "$EFFORT" "${pay[@]}")
               # area fixNNNNN pins the round to that pull request (the worker's own --pr flag): parallel fix
               # runs no longer race for the same top item of the global queue.
               if printf '%s' "$area" | grep -Eq '^fix[0-9]{1,7}$'; then args+=(--pr "${area#fix}"); fi
@@ -262,8 +316,10 @@ jobs:
               only=$area; wid=(); if printf '%s' "$area" | grep -Eq '^any[0-9]{1,2}$'; then only=; wid=(--worker-id "worker${area#any}"); fi
               # Without an id of its own every run would call itself worker1, and the claims store would take
               # another run's claim for its own (two runs then prove the same target). Hence one official id per run number.
-              args=(--only roadmap --roadmap-only "$only" --max-open-prs 200 --self-tested --agent claude --author-model "$MODEL" --author-effort "$EFFORT" --quota-cmd "echo claude")
+              args=(--only roadmap --roadmap-only "$only" --max-open-prs 200 --self-tested --agent claude --author-model "$MODEL" --author-effort "$EFFORT" "${pay[@]}")
               if [ -z "$only" ] && [ -n "$SKIP" ]; then args+=(--roadmap-skip "$SKIP"); fi
+              # a target list: the worker takes one free item of it per round, claims it and authors only that
+              [ -z "$TARGETS" ] || args+=(--roadmap-targets "$RUNNER_TEMP/worker/$TARGETS.md")
               args+=("${wid[@]}")
               [ "$FORGE" != project ] || args+=(--forgejo --new-pr-forge forgejo)
               if [ "$INSTRUCTIONS" = true ]; then args+=(--extra-roadmap-prompt "$(cat "$RUNNER_TEMP/worker/proof-note.txt")"); echo "tc-worker: proof note passed to the round"; fi
@@ -290,6 +346,12 @@ jobs:
               timeout --signal=INT --kill-after=120 $((19200 - SECONDS)) tauceti work "${args[@]}"; rc=$?
               [ -z "$g" ] || [ -f "$hung" ] || { pkill -P $g; kill $g; } 2>/dev/null   # after a stop it still has to end the rest of the group
               [ ! -f "$hung" ] || rc=75
+              # A list round that found nothing free (the worker's own last log lines say so) is the end of the list for this
+              # lane, not a failed start: no second look. Only when the worker names an item for its next round is there one.
+              if [ $rc = 75 ] && [ -n "$TARGETS" ]; then
+                le=$(find "$ld" -name 'work-*.log' -newer "$hung.t" -exec tail -qn 15 {} + 2>/dev/null | grep -E 'roadmap: (the target list offers nothing to author|none of the [0-9]+ eligible target)' | tail -1)
+                case "$le" in *'the next round starts at'*|'') ;; *) echo "tc-worker: nothing on the list is free for $area"; touch "$RUNNER_TEMP/listend-$area"; rc=0; break ;; esac
+              fi
               [ $rc = 75 ] && [ "$DRY" != true ] && [ $((SECONDS - t0)) -lt $((limit + 240)) ] && [ $bad -lt 5 ] && [ $try -lt 30 ] || break
               quick=; [ "$FORGE" = project ] && [ $((SECONDS - t0)) -lt 100 ] && quick=1 || bad=$((bad + 1))
               # a fix round begins again only if its agent was never started (a refused download)
@@ -306,6 +368,9 @@ jobs:
             # "<number> <run> <time>" is taken by that run. A take replaces the file under its sha: of two machines that ask
             # at once, one gets 409 and reads again. Requests: one to look, two to take, and only when a lane ends.
             local own=$1 d="$HOME/.local/share/tauceti" u="repos/journeyseeker29-dotcom/tc-run-reports/contents/queue/$FORGE.txt" j sha body n i e free unsure=
+            # a lane paid under a grant takes no waiting repair: the grant is for the work this run was started with, and
+            # a repair taken after the grant is used up would only end with 76
+            [ "$BILLING" != api ] || return 1
             look() { j=$(gh api "$u?ref=live" 2>/dev/null) && sha=$(printf '%s' "$j" | jq -er .sha) && body=$(printf '%s' "$j" | jq -er .content | base64 -d); }
             waits() { printf '%s\n' "$body" | grep -Ex '[0-9]{1,7}' | head -1; }
             # the job ends at 345 minutes and a repair takes up to about 100: none is begun after minute 210 of this step
@@ -347,7 +412,7 @@ jobs:
           }
           lane() {  # <area> <place of the lane on this machine: 1, 2, ...>: rounds one after the other while the job is young; a failed
             # round ends the lane. A lane whose rounds ended well goes on with waiting repairs (refill), one after the other.
-            local rc n= a=$1 own= WID=
+            local rc n= a=$1 own= WID= good=
             # the worker id that names this lane's folders. A single repair gets none and the worker calls itself worker1.
             case "$KIND-$a" in
               fix-*) own=worker1; [ -z "$SECOND" ] || { WID="worker8$2"; own=$WID; } ;;
@@ -356,6 +421,14 @@ jobs:
             while :; do
               round "$a"; rc=$?
               echo "tc-worker: round of $a ended with $rc after $((SECONDS / 60)) minutes, $(df --output=avail -m / | tail -1 | tr -d ' ') MB disk free"
+              # the list has nothing free: the lane ends well, without another round and without a waiting repair
+              [ ! -e "$RUNNER_TEMP/listend-$a" ] || return 0
+              # 76 = the worker's "not admitted under the grant". In a single round it does not wait for it, and neither does
+              # this lane: it ends, well if it has finished a round before, as failed if it never began one.
+              if [ "$BILLING" = api ] && [ $rc = 76 ]; then
+                echo "tc-worker: $a was not admitted under the grant of this machine; the lane ends"; [ -z "$good" ] || return 0
+              fi
+              [ $rc != 0 ] || good=1
               du -xm --max-depth=5 "$HOME/.local/share/tauceti" "$HOME/.cache" 2>/dev/null | sort -rn | awk '$1>1500' | head -25
               [ $rc = 0 ] && [ "$DRY" != true ] || return $rc
               if [ -z "$n" ] && [ $((SECONDS / 60)) -lt "$AGAIN" ] && [ "$(df --output=avail -m / | tail -1)" -gt 60000 ]; then continue; fi
@@ -372,6 +445,12 @@ jobs:
               a="fix$n"; echo "tc-worker: lane $2 goes on with $a after $((SECONDS / 60)) minutes"
             done
           }
+          if [ "$BILLING" = api ]; then
+            # The worker's local grant: once for this machine, here, before the first round. A round that begins again (75)
+            # and a later round never add to it. Of the answer only the balance is printed.
+            b=$(tauceti budget --grant "$GRANT" --json | jq -er .balance) || { echo "::error::tc-worker: the grant was not recorded, no round begins"; exit 1; }
+            echo "tc-worker: billing api, grant $GRANT recorded once for this machine, balance $b"
+          fi
           if [ -z "$SECOND" ]; then lane "$AREA" 1; exit $?; fi
           # one after the other: all fetch the project's build files at their start
           pids=(); for x in $(printf '%s' "$AREA,$SECOND" | tr ',' ' '); do
@@ -382,7 +461,14 @@ jobs:
           exit $bad
       - name: Summary (status lines only)
         if: always()
+        env:
+          BILLING: ${{ inputs.billing }}
+          GRANT: ${{ inputs.grant }}
         run: |
+          # billing api: the numbers of the worker's ledger and nothing else of it
+          if [ "$BILLING" = api ]; then
+            tauceti budget --json 2>/dev/null | jq -er --arg g "$GRANT" '"tc-worker: grant \($g), balance \(.balance), recorded spend \(.spent), pending \(.pending), sessions not closed \(.active_sessions | length), unresolved \(.unresolved | length), provisional \(.provisional | length)"' || echo "tc-worker: no reading of the worker's ledger"
+          fi
           cat "$RUNNER_TEMP/load.txt" 2>/dev/null
           f=$(ls -t "$HOME"/.local/share/tauceti/logs/*/work-*.log 2>/dev/null)
           [ -n "$f" ] || echo "no worker log"
