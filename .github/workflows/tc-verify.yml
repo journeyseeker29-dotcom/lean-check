@@ -44,7 +44,7 @@
 #             Counted are the modules Lake compiles again: a change reaches a module through `public import`s and one last import of any
 #             kind, so most importers are only replayed (40 ms each here). If that count fails, every importer counts as before.
 name: tc-verify
-run-name: "TRIAL fast-build (not a check) | ${{ inputs.repo == 'TauCetiProject/TauCeti' && '#' || 'fork PR ' }}${{ inputs.pr }} trial ${{ inputs.mode }} @ ${{ inputs.head }}"
+run-name: "tc-verify${{ inputs.mode == 'fast' && ' fast' || '' }} | ${{ inputs.repo == 'TauCetiProject/TauCeti' && '#' || 'fork PR ' }}${{ inputs.pr }}${{ inputs.mode == 'fast' && ' fast' || '' }} @ ${{ inputs.head }}"
 on:
   workflow_dispatch:
     inputs:
@@ -76,7 +76,7 @@ on:
 permissions:
   contents: read
 concurrency:
-  group: trial-fast-build-${{ inputs.mode }}-${{ inputs.repo }}-${{ inputs.pr }}
+  group: tc-verify-${{ inputs.mode }}-${{ inputs.repo }}-${{ inputs.pr }}
   cancel-in-progress: true
 jobs:
   verify:
@@ -224,16 +224,6 @@ jobs:
       # (12-26, runs 51922701825, 51913633678, 51905206955). The project's CI fetches them before its build instead
       # (TauCetiTools, scripts/lake-cache-get.sh: `lake cache get`, retried over what is still missing, a pause after a
       # refusal). The same here, with 16 transfers at a time instead of Lake's default of 100.
-      - name: "TRIAL ONLY: one process per file, before the transfer"
-        if: ${{ inputs.mode != 'fast' }}
-        continue-on-error: true
-        run: |
-          nohup vmstat -n -t 30 > "$RUNNER_TEMP/vmstat.log" 2>&1 &
-          for h in 7c0de4ec225a1bff 2a38f2f2daae4798 6f10043eba959306 71772946975bc76f e8bc6bf8709ecaf5 d911dc5c42a053f2 e67ee9523dacd75a 079fcc5643413c3f b4e13c8d3ed71bee d4ad2e5a4ab1cb01 6f219e3949dc20aa f86f2159a6d49630 a58af9eed3b53d32 d4ff82fbb8927dab f0db84cbf093ab00 1f7164b7f3b07d4f 08853ea8caa410f6 19c44b23337caf51 acdcd3236c5b5bd8 c920cd0848e0c4d1 8e11d647dce25a29 c6a00a08983deb3c e50a25a7fa75cff5 3f88bf158c29c22f 11dba840d850cffc c7c7be69ec0f4834 6e12c8eb921b72eb 563e6dc00192da38 0cd1c77c0a8a568e 99297af1d7eafe3d; do
-            curl -s -S -f -o /dev/null -L "https://cache.taucetiproject.org/artifacts/TauCetiProject/TauCeti/$h.art" -w '%{http_code} %{http_version} %{time_connect} %{time_appconnect} %{time_starttransfer} %{time_total} %{size_download}\n' || echo "curl-exit-$?"
-          done > "$RUNNER_TEMP/probe.txt" 2>&1
-          sort -k6,6n "$RUNNER_TEMP/probe.txt" | awk '{c[$1" http/"$2]++; t[NR]=$6; s+=$6; a+=$4; f+=$5; b+=$7} END{for(k in c) print "trial: " c[k] " x status " k; printf "trial: one curl process per file, %d files: total time median %.3f s, mean %.3f s, max %.3f s; mean TLS done %.3f s, first byte %.3f s; mean size %d bytes\n", NR, t[int((NR+1)/2)], s/NR, t[NR], a/NR, f/NR, b/NR}'
-          nproc; free -m | sed -n 2p
       - name: Published outputs in one transfer (whole-library builds only)
         if: ${{ inputs.mode != 'fast' }}
         run: |
@@ -287,15 +277,6 @@ jobs:
           if [ -n "$got" ]; then echo "tc-verify: published outputs here after $SECONDS s; the build finds them in Lake's cache"
           else echo "tc-verify: NOTE the bulk transfer did not finish ($SECONDS s): the verifier's build fetches the rest one by one, as before"; fi
           df -h / | tail -1
-      - name: "TRIAL ONLY: one process per file, after the transfer"
-        if: ${{ inputs.mode != 'fast' }}
-        continue-on-error: true
-        run: |
-          for h in 8d52517832c8db6f 8f28c922698a6309 1c62f98fc477f8a6 615ade9899ecb3fe 0cf6a223415d2022 e42f299574e47fa3 d47d962c4e31646b 33213ea661e64a85 0d6257c232eca860 de871669c025c023 2839d9c192122148 4d4aac6964329497 22738257883f992e 8c54832712fdb152 788c84880a2eb5ae 0ce31edc6ef6539f 3966d604a5c4189a 6bd49c38ba8cb3d1 a79fac500a668792 8884a8e288324c04 33ccd6bfa665f855 233afd21ac771ece e7909a5d2c3a8d59 e13adfcfd6af0e81 8f77e9168db640b2 f64555e5f9221dc0 bc3a409e2c33f169 fb3b5b303d9a0f63 49518a2bede811c1 f981906e84c49e77; do
-            curl -s -S -f -o /dev/null -L "https://cache.taucetiproject.org/artifacts/TauCetiProject/TauCeti/$h.art" -w '%{http_code} %{http_version} %{time_connect} %{time_appconnect} %{time_starttransfer} %{time_total} %{size_download}\n' || echo "curl-exit-$?"
-          done > "$RUNNER_TEMP/probe.txt" 2>&1
-          sort -k6,6n "$RUNNER_TEMP/probe.txt" | awk '{c[$1" http/"$2]++; t[NR]=$6; s+=$6; a+=$4; f+=$5; b+=$7} END{for(k in c) print "trial: " c[k] " x status " k; printf "trial: one curl process per file, %d files: total time median %.3f s, mean %.3f s, max %.3f s; mean TLS done %.3f s, first byte %.3f s; mean size %d bytes\n", NR, t[int((NR+1)/2)], s/NR, t[NR], a/NR, f/NR, b/NR}'
-          nproc; free -m | sed -n 2p
       - name: Fast build (the changed modules only, not a full check)
         if: ${{ inputs.mode == 'fast' }}
         run: |
@@ -482,13 +463,3 @@ jobs:
           echo "tc-verify: #$PR $HEAD verifier exit $rc"
           if [ -s "$verdict" ]; then { read -r st; read -r why; } < "$verdict"; fi
           exit "$rc"
-      - name: "TRIAL ONLY: load of the machine, 5-minute means"
-        if: ${{ always() && inputs.mode != 'fast' }}
-        continue-on-error: true
-        run: |
-          awk 'NR>2 && $13 ~ /^[0-9]+$/ {k=substr($NF,1,4); m=substr($NF,5,1); k=k (m<5?"0":"5"); n[k]++; us[k]+=$13; sy[k]+=$14; id[k]+=$15; wa[k]+=$16; fr[k]+=$4; si[k]+=$7+$8; if(!(k in o)){o[k]=++q; ord[q]=k}}
-               END{for(i=1;i<=q;i++){k=ord[i]; printf "trial: %s  user %2.0f%% system %2.0f%% idle %2.0f%% io-wait %2.0f%%  free %5.0f MB  swap in+out %.0f\n", k, us[k]/n[k], sy[k]/n[k], id[k]/n[k], wa[k]/n[k], fr[k]/n[k]/1024, si[k]/n[k]}}' "$RUNNER_TEMP/vmstat.log"
-          v=$(ls -t "$RUNNER_TEMP"/verify-state/verification/*/*-build.log 2>/dev/null | sed -n 1p)
-          [ -z "$v" ] || { echo "trial: job lines of ${v##*/}:"; LC_ALL=C grep -a -o -E '\] (Built|Fetched|Replayed|Unpacked|Reused|Ran) ' "$v" | sort | uniq -c; }
-          grep -a -c 'downloaded artifact' "$RUNNER_TEMP/bulk-get.log" || true
-          df -h / | tail -1
