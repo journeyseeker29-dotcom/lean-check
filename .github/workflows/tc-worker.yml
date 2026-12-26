@@ -10,6 +10,9 @@
 #             tool call, read from those log files. Text only: no tool result, no raw event, no variable of the environment. Whatever
 #             looks like a key, a token or an e-mail address is replaced by ***, and a tool call that touches logins or the environment
 #             is printed as (hidden). The follower gets none of the job's secrets and cannot change how a round ends.
+#   cache     the worker step sets Claude Code's own CLAUDE_CODE_PROMPT_CACHE_TTL=1h for every run, whichever way it is paid: the prompt
+#             cache of the main conversation lasts one hour, set by us and not left to a default (with a key the default is five minutes;
+#             the subscription's hour is only a default and ends when it draws on usage credits). Other requests keep five minutes.
 #   instructions  one short public note for proof rounds: worker/proof-note.txt through the worker's own flag
 #             --extra-roadmap-prompt. Fix rounds get none. Input instructions=false leaves proof rounds without it too.
 #   scope     always `--only roadmap`: the gh account also owns the Grok bot's PRs, which must never be tended.
@@ -217,6 +220,10 @@ jobs:
           TAUCETI_SHARED_ARTIFACTS: ${{ inputs.lazy && '0' || '1' }}
           TAUCETI_INHERIT_CLAUDE_CONFIG: '0'
         run: |
+          # every run, both ways to pay: one-hour prompt cache for the main conversation (`claude -p`), set here and not left to a default.
+          # A Lean build longer than five minutes otherwise makes the whole context be written again. The worker hands its
+          # environment on to claude.
+          export CLAUDE_CODE_PROMPT_CACHE_TTL=1h
           # the background delete above slows the disk; twice (12-25) the worker's 10 s OverlayFS probe timed out because of it
           timeout 300 bash -c 'while pgrep -x rm >/dev/null; do sleep 2; done' || echo "tc-worker: the delete still runs"
           set +e
