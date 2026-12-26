@@ -30,6 +30,11 @@
 #             entry = the plain clone; the head is compared with the commit asked for in both cases. The clone has every
 #             commit but file contents only as needed; what the official lint reads without fetching (the old side of each
 #             edited file) is fetched and proven present in the clone step, else "incomplete".
+#   bulk      full mode, whole-library builds only (the build set does not fit the verifier's one command line, or a file
+#             was moved or deleted): the published outputs of the library are fetched before the verifier starts, with the
+#             command the project's own CI uses (`lake cache get`, one connection, 16 transfers at a time). Lake checks every
+#             file against its hash. It is a warm-up of Lake's cache and nothing else: the verifier runs unchanged afterwards,
+#             fetches its own map and whatever is still missing, and its verdict is the only one. A failed transfer costs time.
 #   limits    `deadline_s` is the verifier's own deadline (the caller passes 1.5 x its size estimate); `lane` sets the
 #             job limit (normal 90 min, long 330 min; a hosted job ends at 6 h). Fail fast: the moment the verifier
 #             prints its `build:` line, a whole-library build (unless its cause is the argument limit or a moved file and the
@@ -213,6 +218,64 @@ jobs:
           lake --version; echo "tc-verify: toolchain installed after $SECONDS s"
           lake exe cache get > "$RUNNER_TEMP/mathlib-cache.log" 2>&1 || { tail -20 "$RUNNER_TEMP/mathlib-cache.log"; exit 1; }
           tail -2 "$RUNNER_TEMP/mathlib-cache.log"
+          df -h / | tail -1
+      # A whole-library build restores every module from the published cache. Left to the build, each module is one `curl`
+      # process with a connection of its own, on one of Lake's 4 build threads: 91,090 of them took 41, 65 and 176 minutes
+      # (12-26, runs 51922701825, 51913633678, 51905206955). The project's CI fetches them before its build instead
+      # (TauCetiTools, scripts/lake-cache-get.sh: `lake cache get`, retried over what is still missing, a pause after a
+      # refusal). The same here, with 16 transfers at a time instead of Lake's default of 100.
+      - name: Published outputs in one transfer (whole-library builds only)
+        if: ${{ inputs.mode != 'fast' }}
+        run: |
+          cd "$RUNNER_TEMP/TauCeti"
+          # The verifier's own rule (verification_lazy.py, `plan`): the changed modules and all their importers are named
+          # on one command line unless their names pass 200,000 bytes; a deleted or moved file is a whole-library build too.
+          whole=$(python3 -I - "$BASE" "$HEAD" <<'PY' || true
+          import collections, re, subprocess, sys
+          def git(*a): return subprocess.run(["git", *a], capture_output=True, text=True, check=True).stdout
+          base, head = sys.argv[1:3]
+          users = collections.defaultdict(set)
+          for l in git("grep", "-E", r"^(public )?(meta )?import (all )?TauCeti", head, "--", "TauCeti", "TauCeti.lean").splitlines():
+              _, f, x = l.split(":", 2)
+              users[re.sub(r"\s*--.*", "", x).split()[-1]].add(f[:-5].replace("/", "."))
+          rows = [l.split("\t") for l in git("-c", "core.quotePath=false", "diff", "--no-renames", "--name-status", f"{base}...{head}", "--", "TauCeti", "TauCeti.lean").splitlines()]
+          gone = [r[-1] for r in rows if r[0] == "D" and r[-1].endswith(".lean")]
+          seen = {r[-1][:-5].replace("/", ".") for r in rows if r[0] != "D" and r[-1].endswith(".lean")}
+          todo = list(seen)
+          while todo:
+              for y in users[todo.pop()] - seen: seen.add(y); todo.append(y)
+          size = sum(len(m) + 2 for m in seen)
+          if gone: print(f"yes {len(gone)} deleted or moved file(s)")
+          elif size > 200000: print(f"yes {len(seen)} modules to build do not fit one command line ({size} bytes of names)")
+          else: print(f"no {len(seen)} modules to build fit one command line ({size} bytes of names)")
+          PY
+          )
+          case "$whole" in
+            "yes "*) echo "tc-verify: whole-library build expected (${whole#yes }): fetching the published outputs in one transfer" ;;
+            "no "*) echo "tc-verify: no bulk transfer: ${whole#no }; Lake fetches what the build asks for"; exit 0 ;;
+            *) echo "tc-verify: NOTE the build set could not be counted: no bulk transfer, Lake fetches what the build asks for"; exit 0 ;;
+          esac
+          log="$RUNNER_TEMP/bulk-get.log"; got=""; n=0; fails=0; waits=(60 120 240); w=0; SECONDS=0
+          while [ "$SECONDS" -lt 2400 ]; do
+            n=$((n + 1)); rc=0; t=$SECONDS
+            timeout -k 20 1800 lake cache get --service tauceti-public --repo TauCetiProject/TauCeti --max-revs=100 --max-transfers=16 > "$log" 2>&1 || rc=$?
+            echo "tc-verify: bulk transfer, attempt $n: exit $rc after $((SECONDS - t)) s, $(grep -a -c 'downloaded artifact' "$log" || true) file(s) fetched and checked"
+            if [ "$rc" = 0 ]; then got=1; break; fi
+            # Not a pass and not a verdict: say what happened, in counts, and keep what arrived (Lake installs only checked files).
+            LC_ALL=C grep -a -o -E '(status code: |error )[0-9]{3}|curl error: .{0,80}|^error: .{0,200}' "$log" | sort | uniq -c | sort -rn | sed -n '1,8p' | sed 's/^/  | /' || true
+            if grep -a -qE 'no outputs found|outputs not found for revision' "$log"; then
+              echo "tc-verify: NOTE no published outputs within 100 revisions of the head; the verifier says what that means"; break
+            fi
+            if grep -a -qE '(status code: |error )(403|429|503)' "$log"; then      # the server asks for a pause: give it one
+              if [ "$w" -ge "${#waits[@]}" ]; then echo "tc-verify: NOTE the cache server still refuses after ${waits[*]} s of pauses"; break; fi
+              echo "tc-verify: the cache server refused some transfers (403, 429 or 503): pause of ${waits[$w]} s, then only what is missing"
+              sleep "${waits[$w]}"; w=$((w + 1)); continue
+            fi
+            fails=$((fails + 1)); if [ "$fails" -ge 3 ]; then break; fi
+            sleep 5
+          done
+          if [ -n "$got" ]; then echo "tc-verify: published outputs here after $SECONDS s; the build finds them in Lake's cache"
+          else echo "tc-verify: NOTE the bulk transfer did not finish ($SECONDS s): the verifier's build fetches the rest one by one, as before"; fi
           df -h / | tail -1
       - name: Fast build (the changed modules only, not a full check)
         if: ${{ inputs.mode == 'fast' }}
