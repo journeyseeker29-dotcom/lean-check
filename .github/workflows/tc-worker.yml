@@ -5,7 +5,11 @@
 #   trigger   workflow_dispatch only, by the repository owner. Never add pull_request(_target), push, schedule
 #             or issue events: the job holds a subscription token and a GitHub token.
 #   secrets   CLAUDE_CODE_OAUTH_TOKEN and TC_GH_TOKEN go to the doctor and worker steps only, TC_FORGEJO_TOKEN (the project's own server) to its login step only. No `set -x`, no env
-#             dump. The worker writes the agent's stream to its own log files; they are never printed or uploaded.
+#             dump. The worker writes the agent's stream to its own log files; they are not uploaded.
+#   live view the owner's decision (2026-12-26): the step Worker round prints, while it runs, what the AI writes and one short line per
+#             tool call, read from those log files. Text only: no tool result, no raw event, no variable of the environment. Whatever
+#             looks like a key, a token or an e-mail address is replaced by ***, and a tool call that touches logins or the environment
+#             is printed as (hidden). The follower gets none of the job's secrets and cannot change how a round ends.
 #   instructions  one short public note for proof rounds: worker/proof-note.txt through the worker's own flag
 #             --extra-roadmap-prompt. Fix rounds get none. Input instructions=false leaves proof rounds without it too.
 #   scope     always `--only roadmap`: the gh account also owns the Grok bot's PRs, which must never be tended.
@@ -217,6 +221,234 @@ jobs:
           timeout 300 bash -c 'while pgrep -x rm >/dev/null; do sleep 2; done' || echo "tc-worker: the delete still runs"
           set +e
           export GIT_HTTP_LOW_SPEED_LIMIT=1000 GIT_HTTP_LOW_SPEED_TIME=120   # a download by git that stands still ends with an error
+          # Live view (see the header): a follower prints into this step's output, about every 12 s, what the AI writes and one short
+          # line per tool call, each line with the worker id of the lane and the UTC time. It reads the agent logs only (rendered text or
+          # raw events, a new file for every round, any number of lanes), starts with an empty environment, and ends within a second of
+          # this shell. With billing api it adds every 5 minutes the sum of the worker's own usage summaries. If it fails it prints one line at most.
+          cat > "$RUNNER_TEMP/follow.py" <<'PY'
+          # Live view for the step output: what the AI writes and one short line per tool call. No tool results, no raw
+          # events, no environment. Reads the worker's agent logs (rendered text, or raw JSON events), nothing else.
+          # Arguments: <process id of the step's shell> <billing>. It ends when that shell has ended.
+          import json, os, re, signal, sys, time
+
+          PARENT, API = sys.argv[1], sys.argv[2:3] == ["api"]
+          HOME = os.path.expanduser("~")
+          LOGS = os.path.join(HOME, ".local/share/tauceti/logs")
+          USAGE = os.path.join(HOME, ".local/state/tauceti/budget/usage")
+          HEAD = re.compile(r"^\[(subagent \S+ )?(assistant|tool result [^\]]+ \((?:completed|failed)\)|tool [^\]\s]+|session|result|usage|error|retry"
+                            r"|rate limit|compaction|warning|plugin install|claude (?:event [^\]]*|malformed event))\]( .*)?$")
+          # anything that looks like a key, a token or an e-mail address becomes ***
+          SECRET = [
+              (re.compile(r"sk-ant-[A-Za-z0-9_\-]+"), "***"),
+              (re.compile(r"\b(?:gh[pousr]_[A-Za-z0-9]{8,}|github_pat_[A-Za-z0-9_]+)"), "***"),
+              (re.compile(r"(?i)\b(bearer|basic)\s+[A-Za-z0-9._~+/=\-]{8,}"), r"\1 ***"),
+              (re.compile(r"(?i)(authorization[\"']?\s*[:=]\s*[\"']?(?:(?:token|bearer|basic)\s+)?)[^\s\"']{6,}"), r"\1***"),
+              (re.compile(r"\beyJ[A-Za-z0-9_\-]{8,}\.[A-Za-z0-9_\-]{8,}(?:\.[A-Za-z0-9_\-]+)?"), "***"),
+              (re.compile(r"-----BEGIN [A-Z ]*PRIVATE KEY-----.*|^\s*[A-Za-z0-9+/=]{60,}\s*$"), "***"),
+              (re.compile(r"://[^/\s:@]+:[^/\s@]+@"), "://***@"),
+              (re.compile(r"(?i)\b([A-Za-z0-9_\-]*(?:token|passw(?:or)?d|secret|api[_\-]?key)[A-Za-z0-9_\-]*)([\"']?\s*[=:]\s*[\"']?)[^\s\"',;]{8,}"), r"\1\2***"),
+              (re.compile(r"\b(?=[0-9]*[a-fA-F])(?=[a-fA-F]*[0-9])[0-9a-fA-F]{32,}\b"), "***"),
+              (re.compile(r"[A-Za-z0-9._%+\-]+@[A-Za-z0-9\-]+(?:\.[A-Za-z0-9\-]+)+"), "***"),
+          ]
+          # a tool call that touches logins or the environment is not shown at all
+          HIDE = re.compile(r"(?i:forgejo-token|worker-token|tauceti-forgejo|\bgh\s+auth\b|printenv|/environ\b|export\s+-p|declare\s+-[a-z]*[px]|git-credentials"
+                            r"|\.netrc|hosts\.yml|credential|\.config/gh\b|api_key|oauth_token|gh_token|github_token|tc_\w*token|id_rsa|id_ed25519|\.ssh/)"
+                            r"|(?<![\w.\-])env(?![\w.\-])|(?<![\w.\-])set\s*(?:$|[|;>&])", re.M)
+          BODIES = {"content", "old_string", "new_string", "new_source", "patch", "edits", "Content", "Target", "Replacement"}
+          FIRST = ("command", "file_path", "path", "notebook_path", "pattern", "query", "url", "description", "prompt")
+
+
+          def clean(text):
+              text = re.sub(r"[\x00-\x08\x0b-\x1f\x7f]", " ", text).replace("##[", "# [")   # no control characters, no runner commands
+              for pattern, new in SECRET:
+                  text = pattern.sub(new, text)
+              return text
+
+
+          def cut(text, limit):
+              return text if len(text) <= limit else f"{text[:limit]} ... (+{len(text) - limit} characters not shown)"
+
+
+          def tool_line(name, value):
+              """<tool name>: <the command, the file or the first arguments>, on one line."""
+              raw = value if isinstance(value, str) else json.dumps(value, ensure_ascii=False)
+              if HIDE.search(raw):
+                  return f"tool {name}: (hidden)"
+              if isinstance(value, str):
+                  try:
+                      value = json.loads(value)
+                  except ValueError:    # an input that the worker cut: the first known field, else its beginning
+                      m = re.search(r'"(%s)":\s*"((?:[^"\\]|\\.)*)' % "|".join(FIRST), value)
+                      value = {m.group(1): m.group(2).replace("\\n", " ").replace('\\"', '"')} if m else value
+              if isinstance(value, dict):
+                  if isinstance(value.get("command"), str):
+                      value = value["command"]
+                  else:
+                      keys = [k for k in FIRST if k in value] + [k for k in value if k not in FIRST and k not in BODIES]
+                      value = " ".join(f"{k}={cut(str(value[k]), 100)}" for k in keys if isinstance(value[k], (str, int, float, bool)))
+              return f"tool {name}: {cut(' '.join(str(value).split()), 160)}"
+
+
+          class Log:
+              def __init__(self, path):
+                  self.path, self.lane = path, os.path.relpath(path, LOGS).replace("\\", "/").split("/")[0]
+                  self.off, self.carry, self.rendered, self.out = 0, b"", False, []
+                  self.kind = self.name = None     # the open section: assistant, error, tool, or None (not shown)
+                  self.sub, self.body, self.shown, self.waited = "", [], 0, False
+                  self.say(f"-- new agent log {os.path.basename(path)} --")
+
+              def say(self, text):
+                  stamp = time.strftime("%H:%M:%SZ", time.gmtime())
+                  self.out += [f"{self.lane} {stamp} | {clean(line)}" for line in text.split("\n") if line.strip()]
+
+              def flush(self, end):
+                  """Print what the open section holds. `end`: the section is over."""
+                  if self.kind == "tool" and (self.body or end):
+                      if not end and not self.whole("\n".join(self.body)) and not self.waited:
+                          self.waited = True    # an input that is not complete yet waits for one more look
+                          return
+                      self.say(self.sub + tool_line(self.name, "\n".join(self.body)))
+                      self.kind = None          # later lines of this input are not shown
+                  elif self.kind in ("assistant", "error") and self.body:
+                      text, room = "\n".join(self.body).strip("\n"), 1500 - self.shown
+                      if room > 0:
+                          self.say("\n".join((self.sub + ("error: " if self.kind == "error" else "") + line) for line in cut(text, room).split("\n")))
+                      self.shown += len(text)
+                  self.body = []
+                  if end:
+                      self.kind, self.shown = None, 0
+
+              @staticmethod
+              def whole(text):
+                  try:
+                      json.loads(text)
+                      return True
+                  except ValueError:
+                      return False
+
+              def event(self, e):
+                  """One raw JSON event of the agent."""
+                  kind, sub = e.get("type"), "sub " if e.get("parent_tool_use_id") else ""
+                  if kind == "system" and e.get("subtype") == "init":
+                      self.say(f"session started model={e.get('model', '?')}")
+                  elif kind == "assistant" and isinstance(e.get("message"), dict):
+                      blocks = e["message"].get("content")
+                      for b in blocks if isinstance(blocks, list) else [blocks]:
+                          if isinstance(b, str) or isinstance(b, dict) and b.get("type") == "text" and isinstance(b.get("text"), str):
+                              self.say("\n".join(sub + line for line in cut((b if isinstance(b, str) else b["text"]).strip(), 1500).split("\n")))
+                          elif isinstance(b, dict) and b.get("type") == "tool_use":
+                              self.say(sub + tool_line(str(b.get("name", "?")), b.get("input", {})))
+                  elif kind == "result":
+                      cost = e.get("total_cost_usd")
+                      self.say(f"result: {e.get('subtype', '?')}; turns={e.get('num_turns', '?')}" + (f"; cost=${cost:.2f}" if isinstance(cost, (int, float)) else ""))
+
+              def line(self, text):
+                  m = HEAD.match(text)
+                  if m:
+                      self.flush(True)
+                      self.rendered, self.sub, label, detail = True, "sub " if m.group(1) else "", m.group(2), (m.group(3) or "").strip()
+                      if label in ("assistant", "error") and not detail:
+                          self.kind = label
+                      elif label.startswith("tool ") and not label.startswith("tool result "):
+                          self.kind, self.name, self.waited = "tool", label[5:], False
+                      elif label == "session":
+                          self.say("session started " + re.sub(r"^claude \S+ ?", "", detail))
+                      elif label in ("result", "usage", "error", "retry", "rate limit", "compaction", "warning", "plugin install"):
+                          self.say(self.sub + cut(f"{label}: {detail}" if detail else label, 300))
+                  elif self.kind:
+                      self.body.append(text)
+                  elif not self.rendered and text.startswith("{"):
+                      try:
+                          e = json.loads(text)
+                      except ValueError:
+                          return
+                      if isinstance(e, dict):
+                          self.event(e)
+
+              def poll(self):
+                  size = os.path.getsize(self.path)
+                  if size < self.off:
+                      self.off, self.carry = 0, b""
+                  if size > self.off:
+                      with open(self.path, "rb") as f:
+                          f.seek(self.off)
+                          data = f.read(min(size - self.off, 1 << 24))
+                      self.off += len(data)
+                      lines = (self.carry + data).split(b"\n")
+                      self.carry = lines.pop() if len(lines[-1]) < 1 << 25 else b""
+                      for raw in lines:
+                          self.line(raw.decode("utf-8", "replace").rstrip("\r"))
+                  if not self.carry:
+                      self.flush(False)
+                  out, self.out = self.out, []
+                  if len(out) > 300:
+                      out = out[:300] + [f"{self.lane} | ({len(out) - 300} more lines of this log are not shown here)"]
+                  return out
+
+
+          def spend(state):
+              """With billing api: the sum of the worker's own usage summaries (its estimate at list prices), numbers only."""
+              costs = {}
+              for folder, _, names in os.walk(USAGE):
+                  for name in names:
+                      if name.endswith((".summary", ".summary.json")):
+                          try:
+                              with open(os.path.join(folder, name), encoding="utf-8") as f:
+                                  v = json.load(f)
+                              costs[str(v["id"])] = (max(float(v["cost"]), costs.get(str(v["id"]), (0, 0))[0]), not v.get("closed"))
+                          except (OSError, ValueError, KeyError, TypeError):
+                              pass
+              stamp = time.strftime("%H:%M:%SZ", time.gmtime())
+              if costs:
+                  return [f"machine {stamp} | spend so far by the worker's own estimate (list prices): ${sum(c for c, _ in costs.values()):.2f}"
+                          f" in {len(costs)} session(s), {sum(1 for _, o in costs.values() if o)} not closed"]
+              if not state.get("told"):
+                  state["told"] = True
+                  return [f"machine {stamp} | no spend reading yet (the worker has written no usage summary)"]
+              return []
+
+
+          def main():
+              logs, start, state, last = {}, time.time(), {}, time.time()
+              while True:
+                  alive = os.path.exists(f"/proc/{PARENT}") and time.time() - start < 21600
+                  signal.alarm(60)              # a round of this loop that hangs ends the follower
+                  out = []
+                  for folder, _, names in os.walk(LOGS):
+                      for name in sorted(names):
+                          path = os.path.join(folder, name)
+                          if name.startswith("agent-") and name.endswith(".log") and path not in logs:
+                              logs[path] = Log(path)
+                  for log in sorted(logs.values(), key=lambda x: x.path):
+                      try:
+                          out += log.poll()
+                      except Exception as error:      # one unreadable log does not end the view of the others
+                          out.append(f"{log.lane} | (this log could not be read: {type(error).__name__})")
+                          log.poll = list             # an empty answer from now on
+                  if API and (time.time() - last >= 300 or not alive):
+                      out, last = out + spend(state), time.time()
+                  for line in out:
+                      sys.stdout.buffer.write((line + "\n").encode("utf-8", "replace"))
+                      sys.stdout.buffer.flush()
+                  if not alive:
+                      return
+                  for _ in range(24):
+                      time.sleep(0.5)
+                      if not os.path.exists(f"/proc/{PARENT}"):
+                          break
+
+
+          try:
+              main()
+          except BaseException as error:        # never more than one line, never an exit code that anyone reads
+              if not isinstance(error, (SystemExit, BrokenPipeError)):
+                  try:
+                      print(f"tc-worker: the live view has ended ({type(error).__name__})", flush=True)
+                  except Exception:
+                      pass
+          os._exit(0)
+          PY
+          nice -n 5 env -i HOME="$HOME" PATH="$PATH" python3 -I "$RUNNER_TEMP/follow.py" $$ "${BILLING:-}" 2>/dev/null &
           # Every 15 s: lowest free memory, highest load, lowest free disk. Every 5 min: a short status file in the private
           # report repository (branch live, no log text), so that a machine that hangs or runs full is seen from outside.
           ( m=99999999; l=0; d=99999999; n=0; sha=; f="$RUNNER_TEMP/live.txt"; u="repos/journeyseeker29-dotcom/tc-run-reports/contents/live/$GITHUB_RUN_ID.txt"
