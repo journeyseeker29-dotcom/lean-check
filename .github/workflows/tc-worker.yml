@@ -17,6 +17,8 @@
 #             admitted ends at once with 76 and so does its lane; such a lane takes no waiting repair. One worker per machine: the worker
 #             admits a second session of a model only when the first has a recorded cost. The key is never an argument of a command.
 #             Of the worker's ledger only numbers are printed.
+#             The worker step also sets Claude Code's own CLAUDE_CODE_PROMPT_CACHE_TTL=1h there: with a key the main conversation's prompt
+#             cache lasts five minutes by default (the subscription has the hour already). Subscription runs do not get the variable.
 #   targets   input targets=NAME: worker/NAME.md of this repository at the commit of the run, checked by the worker's own offline check and
 #             passed through its own flag --roadmap-targets. The round then authors only from that list (the worker's open-work fallback
 #             is never switched on). When nothing on it is free the lane ends: no second look, no waiting repair.
@@ -269,6 +271,9 @@ jobs:
         run: |
           # one way to pay: the variable of the other way is removed, not left empty
           if [ "$BILLING" = api ]; then unset CLAUDE_CODE_OAUTH_TOKEN; else unset ANTHROPIC_API_KEY; fi
+          # billing api only: one-hour prompt cache for the main conversation (`claude -p`). With a key the default is five minutes, so a
+          # Lean build longer than that made the whole context be written again. The worker hands its environment on to claude.
+          [ "$BILLING" != api ] || export CLAUDE_CODE_PROMPT_CACHE_TTL=1h
           # the background delete above slows the disk; twice (12-25) the worker's 10 s OverlayFS probe timed out because of it
           timeout 300 bash -c 'while pgrep -x rm >/dev/null; do sleep 2; done' || echo "tc-worker: the delete still runs"
           set +e
