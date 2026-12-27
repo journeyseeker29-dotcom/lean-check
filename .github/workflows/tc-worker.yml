@@ -17,6 +17,13 @@
 #             admitted ends at once with 76 and so does its lane; such a lane takes no waiting repair. One worker per machine: the worker
 #             admits a second session of a model only when the first has a recorded cost. The key is never an argument of a command.
 #             Of the worker's ledger only numbers are printed.
+#   deepseek  input billing=openrouter: the worker's own OpenRouter agent (--agent deepseek, the worker's default model for it), which the
+#             worker starts through pi (github.com/badlogic/pi-mono, npm @earendil-works/pi-coding-agent, fixed version, installed for
+#             this billing only). The worker step gets OPENROUTER_API_KEY and no step gets CLAUDE_CODE_OAUTH_TOKEN or ANTHROPIC_API_KEY,
+#             so nothing can fall back to Claude; the other two billings never get that key. No model, effort, quota or grant flag is
+#             passed (the worker refuses an effort for this agent and does not pace it). One worker per machine, no waiting repair.
+#             The live view prints of this agent's log only what it can read as text or tool call, else its status lines. Of the
+#             key's usage only numbers are printed. The key is never an argument of a command.
 #   cache     the worker step sets Claude Code's own CLAUDE_CODE_PROMPT_CACHE_TTL=1h for every run, whichever way it is paid: the prompt
 #             cache of the main conversation lasts one hour, set by us and not left to a default (with a key the default is five minutes;
 #             the subscription's hour is only a default and ends when it draws on usage credits). Other requests keep five minutes.
@@ -34,7 +41,7 @@
 #   refill    a lane that ended well takes the next waiting repair: one pull request number from queue/<forge>.txt in the
 #             private report repository (branch live). Only a number is read from that file; nothing in it is run.
 name: tc-worker
-run-name: "tc-worker | ${{ inputs.kind == 'fix' && 'fix ' || '' }}${{ inputs.area }}${{ inputs.second && '+' || '' }}${{ inputs.second }}${{ inputs.forge == 'project' && ' | project server' || '' }}${{ inputs.billing == 'api' && ' | api' || '' }}${{ inputs.dry_run && ' | dry-run' || '' }}${{ inputs.keep && ' | keep' || '' }}${{ inputs.resume && ' | resume' || '' }}"
+run-name: "tc-worker | ${{ inputs.kind == 'fix' && 'fix ' || '' }}${{ inputs.area }}${{ inputs.second && '+' || '' }}${{ inputs.second }}${{ inputs.forge == 'project' && ' | project server' || '' }}${{ inputs.billing == 'api' && ' | api' || '' }}${{ inputs.billing == 'openrouter' && ' | deepseek' || '' }}${{ inputs.dry_run && ' | dry-run' || '' }}${{ inputs.keep && ' | keep' || '' }}${{ inputs.resume && ' | resume' || '' }}"
 on:
   workflow_dispatch:
     inputs:
@@ -79,9 +86,9 @@ on:
         type: boolean
         default: false
       billing:
-        description: subscription (as always) or api (the worker is paid from the repository's API key and never from the subscription)
+        description: subscription (as always), api (the worker is paid from the repository's API key and never from the subscription) or openrouter (the worker's DeepSeek agent, paid from the repository's OpenRouter key and never by Claude; the inputs model, effort and grant are not used)
         type: choice
-        options: [subscription, api]
+        options: [subscription, api, openrouter]
         default: subscription
       grant:
         description: only with billing api, the worker's local grant for this machine in whole dollars (1 to 60); new sessions start only while it lasts, a running one is not ended by it
@@ -114,6 +121,7 @@ jobs:
           MODEL: ${{ inputs.model }}
           HAVE_CLAUDE: ${{ secrets.CLAUDE_CODE_OAUTH_TOKEN != '' }}
           HAVE_API: ${{ secrets.ANTHROPIC_API_KEY != '' }}
+          HAVE_OPENROUTER: ${{ secrets.OPENROUTER_API_KEY != '' }}
           BILLING: ${{ inputs.billing }}
           GRANT: ${{ inputs.grant }}
           TARGETS: ${{ inputs.targets }}
@@ -138,12 +146,13 @@ jobs:
             [ -z "$(printf '%s' "$AREA,$SECOND" | tr ',' '\n' | sort | uniq -d)" ] || refuse "the same number twice"
           fi
           printf '%s' "$AGAIN" | grep -Eq '^[0-9]{1,3}$' || refuse "again_min must be a number"
-          printf '%s' "$BILLING" | grep -Eq '^(subscription|api)$' || refuse "billing must be subscription or api"
+          printf '%s' "$BILLING" | grep -Eq '^(subscription|api|openrouter)$' || refuse "billing must be subscription, api or openrouter"
           printf '%s' "$GRANT" | grep -Eq '^([1-9]|[1-5][0-9]|60)$' || refuse "grant must be a whole number from 1 to 60"
           [ "$(printf '%s' "$AREA$SKIP$SECOND$AGAIN$BILLING$GRANT$TARGETS$RESUME" | wc -l)" = 0 ] || refuse "line break in an input"
           printf '%s' "$EFFORT" | grep -Eq '^(low|medium|high)$' || refuse "effort must be low, medium or high"
           printf '%s' "$MODEL" | grep -Eq '^claude-[a-z0-9-]{3,40}$' || refuse "malformed model"
           if [ "$BILLING" = api ]; then [ "$HAVE_API" = true ] || refuse "secret ANTHROPIC_API_KEY is missing (billing api)"
+          elif [ "$BILLING" = openrouter ]; then [ "$HAVE_OPENROUTER" = true ] || refuse "secret OPENROUTER_API_KEY is missing (billing openrouter)"
           else [ "$HAVE_CLAUDE" = true ] || refuse "secret CLAUDE_CODE_OAUTH_TOKEN is missing"; fi
           [ "$HAVE_GH" = true ] || refuse "secret TC_GH_TOKEN is missing (the worker needs a user token, even to dry-run)"
           [ "$HAVE_FORGE" = true ] || refuse "secret TC_FORGEJO_TOKEN is missing (needed to file on the project's own server)"
@@ -157,6 +166,8 @@ jobs:
           [ -z "$RESUME" ] || [ "$AGAIN" = 0 ] || refuse "resume needs again_min 0: the earlier files belong to one target, a second round would take another"
           [ "$BILLING" != api ] || [ -z "$SECOND" ] || refuse "billing api needs one worker per machine: the worker admits a second session of a model only when the first has a recorded cost"
           [ "$BILLING" != api ] || echo "tc-worker: billing api, grant $GRANT"
+          [ "$BILLING" != openrouter ] || [ -z "$SECOND" ] || refuse "billing openrouter needs one worker per machine"
+          [ "$BILLING" != openrouter ] || echo "tc-worker: billing openrouter: agent deepseek with the worker's default model; the inputs model, effort and grant are not used"
           [ -z "$TARGETS" ] || echo "tc-worker: target list $TARGETS"
       # In the background: the delete takes ~100 s and the worker does not need the space in its first minutes.
       - name: Free disk (background)
@@ -206,6 +217,15 @@ jobs:
           echo "$HOME/.npm-global/bin" >> "$GITHUB_PATH"
           uv tool install git+https://github.com/TauCetiProject/TauCetiWorker
           echo "$HOME/.local/bin" >> "$GITHUB_PATH"
+      # pi starts the worker's OpenRouter agents (github.com/badlogic/pi-mono; the npm name and the Node.js it needs are from that
+      # project's README and npm metadata). Fixed version, bumped by hand; no install scripts, as that README installs it.
+      - name: pi for the worker's OpenRouter agent
+        if: ${{ inputs.billing == 'openrouter' }}
+        run: |
+          node -e 'const [a, b] = process.versions.node.split(".").map(Number); process.exit(a > 22 || (a === 22 && b >= 19) ? 0 : 1)' \
+            || { echo "::error::tc-worker: REFUSED: pi needs Node.js 22.19 or newer, this machine has $(node --version)"; exit 1; }
+          npm install -g --ignore-scripts --no-fund --no-audit --prefix "$HOME/.npm-global" @earendil-works/pi-coding-agent@1.12.0
+          command -v pi >/dev/null || { echo "::error::tc-worker: REFUSED: pi is not on the PATH after its install"; exit 1; }
       - name: GitHub login for the worker
         env:
           TOK: ${{ secrets.TC_GH_TOKEN }}
@@ -240,8 +260,8 @@ jobs:
           mv "$C.new" "$C"; du -sm "$C" | cut -f1
       - name: Doctor
         env:
-          # the doctor reads no login and calls no model; with billing api it gets no token either
-          CLAUDE_CODE_OAUTH_TOKEN: ${{ inputs.billing != 'api' && secrets.CLAUDE_CODE_OAUTH_TOKEN || '' }}
+          # the doctor reads no login and calls no model; with billing api or openrouter it gets no token either
+          CLAUDE_CODE_OAUTH_TOKEN: ${{ inputs.billing == 'subscription' && secrets.CLAUDE_CODE_OAUTH_TOKEN || '' }}
         run: tauceti doctor --host
       - name: Worker instructions
         if: ${{ inputs.instructions && inputs.kind == 'roadmap' }}
@@ -335,9 +355,10 @@ jobs:
           [ -s "$d/earlier/BASE" ] || refuse "the stored work of run $RESUME was not unpacked"
       - name: Worker round
         env:
-          # exactly one of the two holds a value; the script below removes the empty one
-          CLAUDE_CODE_OAUTH_TOKEN: ${{ inputs.billing != 'api' && secrets.CLAUDE_CODE_OAUTH_TOKEN || '' }}
+          # exactly one of the three holds a value; the script below removes the empty ones
+          CLAUDE_CODE_OAUTH_TOKEN: ${{ inputs.billing == 'subscription' && secrets.CLAUDE_CODE_OAUTH_TOKEN || '' }}
           ANTHROPIC_API_KEY: ${{ inputs.billing == 'api' && secrets.ANTHROPIC_API_KEY || '' }}
+          OPENROUTER_API_KEY: ${{ inputs.billing == 'openrouter' && secrets.OPENROUTER_API_KEY || '' }}
           BILLING: ${{ inputs.billing }}
           GRANT: ${{ inputs.grant }}
           TARGETS: ${{ inputs.targets }}
@@ -361,8 +382,29 @@ jobs:
           TAUCETI_SHARED_ARTIFACTS: ${{ inputs.lazy && '0' || '1' }}
           TAUCETI_INHERIT_CLAUDE_CONFIG: '0'
         run: |
-          # one way to pay: the variable of the other way is removed, not left empty
-          if [ "$BILLING" = api ]; then unset CLAUDE_CODE_OAUTH_TOKEN; else unset ANTHROPIC_API_KEY; fi
+          # one way to pay: the variables of the other ways are removed, not left empty
+          case "$BILLING" in
+            api) unset CLAUDE_CODE_OAUTH_TOKEN OPENROUTER_API_KEY ;;
+            openrouter) unset CLAUDE_CODE_OAUTH_TOKEN ANTHROPIC_API_KEY ;;
+            *) unset ANTHROPIC_API_KEY OPENROUTER_API_KEY ;;
+          esac
+          if [ "$BILLING" = openrouter ]; then
+            # On the host the worker starts its OpenRouter agent as `$PI_RUN openrouter <model> --prompt <prompt>`. Its default for
+            # PI_RUN is a script of its operators' own setup that the worker does not ship; this one starts pi with the arguments
+            # the worker's own sandbox start uses. Anything else than that one call is refused. The key stays in the environment.
+            cat > "$RUNNER_TEMP/pi-run.sh" <<'SH'
+          #!/bin/sh
+          [ "$#" = 4 ] && [ "$1" = openrouter ] && [ "$3" = --prompt ] || { echo "pi-run: REFUSED: unexpected arguments" >&2; exit 2; }
+          exec env ANTHROPIC_API_KEY= OPENAI_API_KEY= pi --provider openrouter --model "$2" --print "$4" </dev/null
+          SH
+            chmod 755 "$RUNNER_TEMP/pi-run.sh"; export PI_RUN="$RUNNER_TEMP/pi-run.sh"
+          fi
+          orusage() {  # <when>: billing openrouter only, the key's own usage as the worker's reader gets it from OpenRouter; numbers only
+            [ "$BILLING" = openrouter ] || return 0
+            timeout 60 tauceti usage --provider openrouter --json 2>/dev/null \
+              | jq -er --arg w "$1" '.openrouter | select(.ok) | .key | "tc-worker: OpenRouter key \($w): used \(.used), limit \(.limit), remaining \(.remaining) (USD)"' 2>/dev/null \
+              || echo "tc-worker: no reading of the OpenRouter key's usage ($1)"
+          }
           # every run, both ways to pay: one-hour prompt cache for the main conversation (`claude -p`), set here and not left to a default.
           # A Lean build longer than five minutes otherwise makes the whole context be written again. The worker hands its
           # environment on to claude.
@@ -389,7 +431,7 @@ jobs:
                             r"|rate limit|compaction|warning|plugin install|claude (?:event [^\]]*|malformed event))\]( .*)?$")
           # anything that looks like a key, a token or an e-mail address becomes ***
           SECRET = [
-              (re.compile(r"sk-ant-[A-Za-z0-9_\-]+"), "***"),
+              (re.compile(r"sk-(?:ant|or)-[A-Za-z0-9_\-]+"), "***"),
               (re.compile(r"\b(?:gh[pousr]_[A-Za-z0-9]{8,}|github_pat_[A-Za-z0-9_]+)"), "***"),
               (re.compile(r"(?i)\b(bearer|basic)\s+[A-Za-z0-9._~+/=\-]{8,}"), r"\1 ***"),
               (re.compile(r"(?i)(authorization[\"']?\s*[:=]\s*[\"']?(?:(?:token|bearer|basic)\s+)?)[^\s\"']{6,}"), r"\1***"),
@@ -776,8 +818,11 @@ jobs:
             local area=$1 args only wid le ld="$HOME/.local/share/tauceti/logs"
             # how the round is paid. api: the worker's own API mode under the grant of this machine; it refuses --quota-cmd there
             local pay=(--quota-cmd "echo claude"); [ "$BILLING" != api ] || pay=(--claude-billing api --budget)
+            # who authors. openrouter: the worker's DeepSeek agent with its default model; the worker does not pace it (no quota
+            # command), refuses an effort for it, and its API mode and grant are Claude's
+            local who=(--agent claude --author-model "$MODEL" --author-effort "$EFFORT" "${pay[@]}"); [ "$BILLING" != openrouter ] || who=(--agent deepseek)
             if [ "$KIND" = fix ]; then
-              args=(--only fix,fix-ci,rebase --max-open-prs 200 --self-tested --agent claude --author-model "$MODEL" --author-effort "$EFFORT" "${pay[@]}")
+              args=(--only fix,fix-ci,rebase --max-open-prs 200 --self-tested "${who[@]}")
               # area fixNNNNN pins the round to that pull request (the worker's own --pr flag): parallel fix
               # runs no longer race for the same top item of the global queue.
               if printf '%s' "$area" | grep -Eq '^fix[0-9]{1,7}$'; then args+=(--pr "${area#fix}"); fi
@@ -790,7 +835,7 @@ jobs:
               only=$area; wid=(); if printf '%s' "$area" | grep -Eq '^any[0-9]{1,2}$'; then only=; wid=(--worker-id "worker${area#any}"); fi
               # Without an id of its own every run would call itself worker1, and the claims store would take
               # another run's claim for its own (two runs then prove the same target). Hence one official id per run number.
-              args=(--only roadmap --roadmap-only "$only" --max-open-prs 200 --self-tested --agent claude --author-model "$MODEL" --author-effort "$EFFORT" "${pay[@]}")
+              args=(--only roadmap --roadmap-only "$only" --max-open-prs 200 --self-tested "${who[@]}")
               if [ -z "$only" ] && [ -n "$SKIP" ]; then args+=(--roadmap-skip "$SKIP"); fi
               # a target list: the worker takes one free item of it per round, claims it and authors only that
               [ -z "$TARGETS" ] || args+=(--roadmap-targets "$RUNNER_TEMP/worker/$TARGETS.md")
@@ -848,8 +893,9 @@ jobs:
             # at once, one gets 409 and reads again. Requests: one to look, two to take, and only when a lane ends.
             local own=$1 d="$HOME/.local/share/tauceti" u="repos/journeyseeker29-dotcom/tc-run-reports/contents/queue/$FORGE.txt" j sha body n i e free unsure=
             # a lane paid under a grant takes no waiting repair: the grant is for the work this run was started with, and
-            # a repair taken after the grant is used up would only end with 76
-            [ "$BILLING" != api ] || return 1
+            # a repair taken after the grant is used up would only end with 76. Nor does a lane of the OpenRouter agent: it
+            # works only on what its run was started with
+            [ "$BILLING" = subscription ] || return 1
             look() { j=$(gh api "$u?ref=live" 2>/dev/null) && sha=$(printf '%s' "$j" | jq -er .sha) && body=$(printf '%s' "$j" | jq -er .content | base64 -d); }
             waits() { printf '%s\n' "$body" | grep -Ex '[0-9]{1,7}' | head -1; }
             # the job ends at 345 minutes and a repair takes up to about 100: none is begun after minute 210 of this step
@@ -900,6 +946,7 @@ jobs:
             while :; do
               round "$a"; rc=$?
               echo "tc-worker: round of $a ended with $rc after $((SECONDS / 60)) minutes, $(df --output=avail -m / | tail -1 | tr -d ' ') MB disk free"
+              orusage "after the round of $a"
               # the list has nothing free: the lane ends well, without another round and without a waiting repair
               [ ! -e "$RUNNER_TEMP/listend-$a" ] || return 0
               # 76 = the worker's "not admitted under the grant". In a single round it does not wait for it, and neither does
@@ -930,6 +977,7 @@ jobs:
             b=$(tauceti budget --grant "$GRANT" --json | jq -er .balance) || { echo "::error::tc-worker: the grant was not recorded, no round begins"; exit 1; }
             echo "tc-worker: billing api, grant $GRANT recorded once for this machine, balance $b"
           fi
+          orusage "before the first round"
           # keepwork: the last copy of kept work (it does nothing without keep)
           if [ -z "$SECOND" ]; then lane "$AREA" 1; rc=$?; keepwork; exit $rc; fi
           # one after the other: all fetch the project's build files at their start
@@ -975,7 +1023,7 @@ jobs:
               grep -v '^{' "$a" 2>/dev/null | tail -n 30
               echo '```'
             done
-          } 2>/dev/null | sed -E 's/sk-ant-[A-Za-z0-9_-]+/[redacted]/g; s/gh[opsu]_[A-Za-z0-9]+/[redacted]/g; s/github_pat_[A-Za-z0-9_]+/[redacted]/g' > "$r"
+          } 2>/dev/null | sed -E 's/sk-(ant|or)-[A-Za-z0-9_-]+/[redacted]/g; s/gh[opsu]_[A-Za-z0-9]+/[redacted]/g; s/github_pat_[A-Za-z0-9_]+/[redacted]/g' > "$r"
           cd "$d" && git add -A >/dev/null && git -c user.name=journeyseeker29-dotcom -c user.email=noreply@example.invalid commit -qm "report $AREA $RUN" >/dev/null 2>&1
           for i in 1 2 3 4; do git push -q >/dev/null 2>&1 && { echo "report pushed"; exit 0; }; git pull -q --rebase >/dev/null 2>&1; done
           echo "report push failed"
