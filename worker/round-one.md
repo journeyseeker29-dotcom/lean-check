@@ -14,6 +14,7 @@ Goal: the generalized Riemann hypothesis for Dirichlet L-functions, along the ro
 - [ ] `PadicComparisonForFunctorCohomology.5.4` — §5.4 From almost coefficients to period coefficients (serves: CohomologyOfFunctorsOnTestRings; fp: 660baceed738; needs: none)
 - [ ] `AbelianSchemesWithThetaStructuresAndTheirCohomology.6.5` — §6.5 Ideals cut out by points, and flat closures (fp: 683bd4d9a703; needs: none)
 - [ ] `CompositeThetaLiftsAndShortForms.1.6` — §1.6 An invariant average on polynomials in the entries of a matrix (fp: 033fb819c4a7; needs: none)
+- [ ] `IdelicReciprocityCountsAndCyclotomicClassGroups.10.5` — §10.5 Reciprocity at auxiliary primes; annihilation and detection of odd components (fp: 09f1fe5d9ee2; needs: none)
 
 ## LFunctions
 
