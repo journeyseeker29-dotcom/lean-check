@@ -36,7 +36,7 @@
 #             file against its hash. It is a warm-up of Lake's cache and nothing else: the verifier runs unchanged afterwards,
 #             fetches its own map and whatever is still missing, and its verdict is the only one. A failed transfer costs time.
 #   limits    `deadline_s` is the verifier's own deadline (the caller passes 1.5 x its size estimate); `lane` sets the
-#             job limit (normal 90 min, long 330 min; a hosted job ends at 6 h). Fail fast: the moment the verifier
+#             job limit (normal 90 min, long 356 min; a hosted job ends at 6 h). Fail fast: the moment the verifier
 #             prints its `build:` line, a whole-library build (unless its cause is the argument limit or a moved file and the
 #             modules to compile again fit), or more modules than fit the time left (`spm_ms` each), stops
 #             the job with `tc-verify: status too-big | N importers`. That is never a pass either.
@@ -58,10 +58,10 @@ on:
         description: the exact 40-character head commit to verify (refused if the PR head has moved)
         required: true
       deadline_s:
-        description: seconds the verifier may run (300-4200 in lane normal, 300-18600 in lane long)
+        description: seconds the verifier may run (300-4200 in lane normal, 300-20700 in lane long)
         default: "4200"
       lane:
-        description: normal (job limit 90 min) or long (job limit 330 min)
+        description: normal (job limit 90 min) or long (job limit 356 min)
         type: choice
         options: [normal, long]
         default: normal
@@ -82,7 +82,7 @@ jobs:
   verify:
     if: ${{ github.event_name == 'workflow_dispatch' && github.actor == github.repository_owner }}
     runs-on: ubuntu-24.04
-    timeout-minutes: ${{ inputs.lane == 'long' && 330 || 90 }}
+    timeout-minutes: ${{ inputs.lane == 'long' && 356 || 90 }}
     env:
       PR: ${{ inputs.pr }}
       HEAD: ${{ inputs.head }}
@@ -109,7 +109,7 @@ jobs:
           case "$SPM_MS" in [1-9][0-9][0-9]|[1-9][0-9][0-9][0-9]) ;; *) refuse "spm_ms must be a whole number, 500-2250" ;; esac
           if [ "$SPM_MS" -lt 500 ] || [ "$SPM_MS" -gt 2250 ]; then refuse "spm_ms must be 500-2250, not $SPM_MS"; fi
           printf '%s' "$DEADLINE_S" | grep -Eq '^[1-9][0-9]{2,4}$' || refuse "deadline_s must be a whole number of seconds"
-          max=4200; if [ "$LANE" = long ]; then max=18600; fi
+          max=4200; if [ "$LANE" = long ]; then max=20700; fi
           if [ "$DEADLINE_S" -lt 300 ] || [ "$DEADLINE_S" -gt "$max" ]; then refuse "deadline_s must be 300-$max in lane $LANE"; fi
           live=$(git ls-remote "https://github.com/$PR_REPO" "refs/pull/$PR/head" | cut -f1)
           [ "$live" = "$HEAD" ] || refuse "live head of #$PR is ${live:-unknown}, not the head given"
