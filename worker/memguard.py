@@ -12,16 +12,16 @@ What it does, as root, in its own session, beside the round (it never touches th
                  that compiles a file of the list HEAVY is paused (SIGSTOP) right at its start while another listed one
                  runs, and continued (SIGCONT) when that one has ended. Under 6500 MB free the same holds for every
                  `lean` compilation of 1000 MB or more, listed or not, until 8500 MB are free again (then one more is
-                 let go every 5 s). The oldest one always runs on; lake is never paused; a paused process loses nothing,
-                 its build only takes longer.
+                 let go every 5 s). One always runs on: the listed one that runs, else the oldest; lake is never paused; a
+                 paused process loses nothing, its build only takes longer.
   never left paused: the one that runs has ended -> the oldest paused one goes on; paused for 45 minutes -> continued and
                  never paused again; its lake has gone -> continued; an error in the guard -> all continued; the guard
                  itself ended or killed -> a second small process (the keeper) continues all; a new start -> all continued.
   under 4000 MB  notes the ten biggest processes (name, memory, lane, for Lean the file) and sends them at once to
                  killed/<run>.txt on branch live of the private report repository (at most once in 5 minutes).
-  under 1500 MB  and free memory plus free swap under 3000 MB: last resort. It ends (SIGKILL) the biggest process of the Lean family
-                 (lean, lake, the toolchain's programs, the verifier's native checkers) that holds at least 500 MB, at
-                 most one every 3 seconds, and sends the note again with what it ended. No such process: it ends nothing
+  under 1500 MB  and free memory plus free swap under 3000 MB: last resort. It ends (SIGKILL) the biggest process of the
+                 Lean family (lean, lake, the toolchain's programs, the verifier's native checkers) that holds at least
+                 500 MB, at most one every 3 seconds, and sends the note again with what it ended. No such process: it ends nothing
                  and says so in the note. While swap is left nothing is ended: two files of the library need 13.9 GB
                  alone (measured 28 Dec 2026, runs 52406422662 and 52406432337) and fit only with the swap.
   always         the runner's own programs are made the last choice of the kernel (oom_score_adj -900), Lean
