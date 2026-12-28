@@ -282,6 +282,27 @@ jobs:
         run: |
           mkdir -p "$RUNNER_TEMP/worker" && cd "$RUNNER_TEMP/worker"
           curl -sSfL --retry 3 "$SRC/proof-note.txt" -o proof-note.txt
+      # Memory guard (worker/memguard.py, fixed at this commit): as root, in its own session, beside the round. 28 Dec 2026:
+      # five machines were lost from outside when the free memory fell from over 11 GB to nothing within seconds during the
+      # official full local verification. Under 4 GB free it notes the ten biggest processes in the private report repository
+      # (killed/<run>.txt on branch live; no file while nothing happens), under 1.5 GB it ends the biggest Lean process: that
+      # check fails and is repeated instead of both lanes being lost. It never touches the official worker or what it checks;
+      # its one state line goes into the 5-minute status report. No guard = the round runs as always, with a warning.
+      - name: Memory guard
+        continue-on-error: true
+        timeout-minutes: 2
+        env:
+          SRC: https://raw.githubusercontent.com/${{ github.repository }}/${{ github.sha }}/worker/memguard.py
+        run: |
+          t="$RUNNER_TEMP/memguard.py"; l=/usr/local/lib/tc-memguard.py
+          if curl -sSfL --retry 3 "$SRC" -o "$t" && python3 -I "$t" --selftest > /dev/null &&
+             sudo -n install -o root -g root -m 0444 "$t" $l &&
+             { gh auth token 2> /dev/null || echo; } | sudo -n env -i python3 -I $l start "$GITHUB_RUN_ID" journeyseeker29-dotcom/tc-run-reports > /dev/null 2>&1 &&
+             sleep 2 && grep -q '^guard on ' /run/tc-memguard/state; then
+            echo "tc-worker: memory guard runs ($(sha256sum < "$t" | cut -c1-12)); swap $(awk '/SwapTotal/{print int($2/1024)}' /proc/meminfo) MB"
+          else
+            echo "::warning::tc-worker: no memory guard on this machine; the round runs as always"
+          fi
       - name: Worker round
         env:
           # The same no-reply address for author and committer. Git takes these before any configured address. The official
@@ -553,7 +574,7 @@ jobs:
               z=$(df --output=avail -m / | tail -1 | tr -d ' '); [ "$z" -lt "$d" ] && d=$z
               echo "lowest free memory $m MB, highest load $l, lowest free disk $d MB" > "$RUNNER_TEMP/load.txt"
               if [ $((n % 20)) = 0 ]; then
-                { echo "time $(date -u +%s)"; echo "minutes $((SECONDS / 60))"; echo "memory $x $m"; echo "disk $z $d"; echo "load $y $l"
+                { echo "time $(date -u +%s)"; echo "minutes $((SECONDS / 60))"; echo "memory $x $m"; echo "disk $z $d"; echo "load $y $l"; cat /run/tc-memguard/state 2>/dev/null || echo "guard off"
                   for k in "$RUNNER_TEMP"/lane-*; do [ -f "$k" ] && echo "lane ${k##*/lane-} $(cat "$k")"; done
                   for k in "$HOME"/.local/share/tauceti/logs/*/; do
                     # the logs of the project's own server lie deeper (sources/<id>/)

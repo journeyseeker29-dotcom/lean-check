@@ -1,35 +1,80 @@
-# Runs one test file of the branch it is started on, klaus-test/<test>. Public or made-up data only.
+# TEST VERSION, branch killed-rec-test only (never merge this file into another branch): the memory guard
+# (worker/memguard.py) with a harmless memory eater that is named like a Lean process. No AI, no Lean, no official worker,
+# no claim, no pull request, no request to the project's server.
 #   trigger   workflow_dispatch only, by the repository owner. Never add pull_request(_target), push, schedule or issue events.
-#   rights    no secret; the job's own token can only read.
+#   rights    TC_GH_TOKEN goes to the GitHub login step only, as in tc-worker; the guard sends its note to the private
+#             report repository with that login. No login of any AI and no API key. No `set -x`, no dump of the environment.
 name: try
-run-name: "try | ${{ inputs.test }} @ ${{ github.ref_name }}"
+run-name: "try | memguard @ ${{ github.ref_name }} | dry-run"
 on:
   workflow_dispatch:
-    inputs:
-      test:
-        description: file name in klaus-test/
-        required: true
 permissions:
   contents: read
 jobs:
   try:
-    if: ${{ github.event_name == 'workflow_dispatch' && github.actor == github.repository_owner && github.triggering_actor == github.repository_owner }}
+    if: ${{ github.event_name == 'workflow_dispatch' && github.actor == github.repository_owner && github.triggering_actor == github.repository_owner && github.ref_name == 'killed-rec-test' }}
     runs-on: ubuntu-24.04
-    timeout-minutes: 40
+    timeout-minutes: 12
     steps:
-      - uses: actions/checkout@v4
-        with:
-          persist-credentials: false
-      - name: Git objects of an earlier clone
-        continue-on-error: true
-        uses: actions/cache/restore@v4
-        with:
-          path: ${{ runner.temp }}/TauCeti/.git
-          key: tc-git-v1-none
-          restore-keys: tc-git-v1-
-      - name: Test
+      - name: GitHub login for the worker
         env:
-          TEST: ${{ inputs.test }}
+          TOK: ${{ secrets.TC_GH_TOKEN }}
         run: |
-          [[ $TEST =~ ^test_[a-z_]+\.py$ ]]
-          python3 -I -X utf8 "klaus-test/$TEST"
+          printf '%s' "$TOK" | env -u GH_TOKEN -u GITHUB_TOKEN gh auth login --with-token
+          gh auth status >/dev/null 2>&1 && echo "logged in"
+      - name: Memory guard
+        continue-on-error: true
+        timeout-minutes: 2
+        env:
+          SRC: https://raw.githubusercontent.com/${{ github.repository }}/${{ github.sha }}/worker/memguard.py
+        run: |
+          t="$RUNNER_TEMP/memguard.py"; l=/usr/local/lib/tc-memguard.py
+          if curl -sSfL --retry 3 "$SRC" -o "$t" && python3 -I "$t" --selftest > /dev/null &&
+             sudo -n install -o root -g root -m 0444 "$t" $l &&
+             { gh auth token 2> /dev/null || echo; } | sudo -n env -i python3 -I $l start "$GITHUB_RUN_ID" journeyseeker29-dotcom/tc-run-reports > /dev/null 2>&1 &&
+             sleep 2 && grep -q '^guard on ' /run/tc-memguard/state; then
+            echo "tc-worker: memory guard runs ($(sha256sum < "$t" | cut -c1-12)); swap $(awk '/SwapTotal/{print int($2/1024)}' /proc/meminfo) MB"
+          else
+            echo "::warning::tc-worker: no memory guard on this machine; the round runs as always"
+          fi
+      - name: Test
+        run: |
+          set +e
+          g=$(pgrep -f 'tc-memguard.py start' | head -1); echo "guard pid ${g:-none}, user $(ps -o user= -p "$g"), session $(ps -o sid= -p "$g"), parent $(ps -o ppid= -p "$g"), oom_score_adj $(cat /proc/$g/oom_score_adj)"
+          echo "runner programs: $(for p in $(pgrep -f 'Runner\.|provjobd'); do echo "$(ps -o comm= -p $p)=$(cat /proc/$p/oom_score_adj)"; done | tr '\n' ' ')"
+          echo "state at start: $(cat /run/tc-memguard/state)"; free -m | sed 's/^/  /'
+          echo "token visible in the guard's arguments or environment: $( { tr '\0' ' ' < /proc/$g/cmdline; sudo -n cat /proc/$g/environ | tr '\0' ' '; } | grep -cE 'gh[opsu]_|github_pat_')"
+          echo "runner logs (names only): $(ls -d /home/runner/actions-runner/*/_diag /home/runner/runners/*/_diag /opt/actions-runner/_diag 2>/dev/null | tr '\n' ' ') files $(ls /home/runner/actions-runner/*/_diag /home/runner/runners/*/_diag 2>/dev/null | wc -l)"
+          sleep 20
+          echo "quiet phase: state $(cat /run/tc-memguard/state); note in the private repository: $(gh api "repos/journeyseeker29-dotcom/tc-run-reports/contents/killed/$GITHUB_RUN_ID.txt?ref=live" --jq .size 2>/dev/null || echo none)"
+          # bystanders that must survive: 1 GB in a python3, 600 MB in a small process named lean
+          py=$(readlink -f "$(command -v python3)"); mkdir -p "$RUNNER_TEMP/worker81" "$RUNNER_TEMP/worker82"; cp "$py" "$RUNNER_TEMP/lean"
+          python3 -I -c 'import time; b=bytearray(1000<<20); time.sleep(90)' & by1=$!
+          ( cd "$RUNNER_TEMP/worker82" && exec "$RUNNER_TEMP/lean" -I -c 'import time; b=bytearray(600<<20); time.sleep(90)' ) & by2=$!
+          # the eater: named lean, in a lane folder, 500 MB a second; it gives up by itself at 300 MB free
+          cat > "$RUNNER_TEMP/Eater.lean" <<'PY'
+          import time
+          def free():
+              return next(int(l.split()[1]) // 1024 for l in open("/proc/meminfo") if l.startswith("MemAvailable"))
+          held = []; low = free()
+          while free() > 300 and len(held) < 170:
+              held.append(bytearray(100 << 20)); low = min(low, free()); time.sleep(0.2)
+          print(f"eater: NOT ended by the guard: gave up with {free()} MB free, holding {len(held) * 100} MB", flush=True)
+          time.sleep(20)
+          PY
+          sed -i 's/^          //' "$RUNNER_TEMP/Eater.lean"
+          ( while :; do awk '/MemAvailable/{print int($2/1024)}' /proc/meminfo; sleep 0.2; done > "$RUNNER_TEMP/free.txt" ) & sm=$!
+          t0=$(date +%s.%N)
+          ( cd "$RUNNER_TEMP/worker81" && exec "$RUNNER_TEMP/lean" -I "$RUNNER_TEMP/Eater.lean" ); rc=$?
+          t1=$(date +%s.%N); sleep 1; kill $sm
+          echo "eater ended with exit code $rc (137 = ended by the guard) after $(echo "$t1 - $t0" | bc) s; lowest free memory seen every 0.2 s: $(sort -n "$RUNNER_TEMP/free.txt" | head -1) MB; now $(awk '/MemAvailable/{print int($2/1024)}' /proc/meminfo) MB"
+          echo "bystanders alive: python3 $(kill -0 $by1 2>/dev/null && echo yes || echo NO), small lean $(kill -0 $by2 2>/dev/null && echo yes || echo NO)"
+          echo "state after: $(cat /run/tc-memguard/state)"
+          sleep 8
+          f=$(gh api -H "Accept: application/vnd.github.raw" "repos/journeyseeker29-dotcom/tc-run-reports/contents/killed/$GITHUB_RUN_ID.txt?ref=live" 2>/dev/null)
+          echo "note in the private repository: $(printf '%s\n' "$f" | wc -l) lines, $(printf '%s\n' "$f" | grep -c 'ENDED lean') line(s) ENDED lean, eater's file named: $(printf '%s\n' "$f" | grep -c 'Eater.lean'), lane worker81 named: $(printf '%s\n' "$f" | grep -c 'lane worker81')"
+          kill $by1 $by2 2>/dev/null
+          echo "guard cpu so far: $(awk '{print ($14+$15)/100}' /proc/$g/stat) s in $(ps -o etimes= -p $g) s, memory $(awk '/VmRSS/{print int($2/1024)}' /proc/$g/status) MB"
+      - name: After (the machine is still here)
+        if: always()
+        run: echo "state at the end $(cat /run/tc-memguard/state); guard alive $(pgrep -f 'tc-memguard.py start' > /dev/null && echo yes || echo NO)"
