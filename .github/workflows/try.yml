@@ -1,35 +1,48 @@
-# Runs one test file of the branch it is started on, klaus-test/<test>. Public or made-up data only.
+# TEST VERSION, branches keep-fix and keep-fix-page only (never merge this file into another branch): test of kept repairs
+# (worker/keepfix.sh, worker/keepfix.py, their places in tc-worker), worker/test/keep-fix-test.sh. Made-up files and
+# made-up pull request numbers only: no AI, no Lean, no official worker, no claim, no pull request, no request to the
+# project's server.
 #   trigger   workflow_dispatch only, by the repository owner. Never add pull_request(_target), push, schedule or issue events.
-#   rights    no secret; the job's own token can only read.
+#   rights    in mode fix TC_GH_TOKEN goes to the GitHub login step only, as in tc-worker; that login serves the test
+#             step, which stores its made-up archives in the private report repository, reads them back and deletes them,
+#             as a real run stores them. No login of any AI and no API key in any step. No `set -x`, no dump of the
+#             environment. The job's own token can only read.
 name: try
-run-name: "try | ${{ inputs.test }} @ ${{ github.ref_name }}"
+run-name: "try | keep-fix ${{ inputs.test }} @ ${{ github.ref_name }} | dry-run"
 on:
   workflow_dispatch:
     inputs:
       test:
-        description: file name in klaus-test/
+        description: offline (stand-in folders on the machine, no login) or fix (also two stand-in repair lanes through the workflow's own steps, about 15 minutes)
         required: true
 permissions:
   contents: read
 jobs:
   try:
-    if: ${{ github.event_name == 'workflow_dispatch' && github.actor == github.repository_owner && github.triggering_actor == github.repository_owner }}
+    if: ${{ github.event_name == 'workflow_dispatch' && github.actor == github.repository_owner && github.triggering_actor == github.repository_owner && (github.ref_name == 'keep-fix' || github.ref_name == 'keep-fix-page') && (inputs.test == 'offline' || inputs.test == 'fix') }}
     runs-on: ubuntu-24.04
-    timeout-minutes: 40
+    timeout-minutes: 30
     steps:
       - uses: actions/checkout@v4
         with:
           persist-credentials: false
-      - name: Git objects of an earlier clone
-        continue-on-error: true
-        uses: actions/cache/restore@v4
-        with:
-          path: ${{ runner.temp }}/TauCeti/.git
-          key: tc-git-v1-none
-          restore-keys: tc-git-v1-
+      - name: GitHub login (mode fix)
+        if: ${{ inputs.test == 'fix' }}
+        env:
+          TOK: ${{ secrets.TC_GH_TOKEN }}
+        run: |
+          printf '%s' "$TOK" | env -u GH_TOKEN -u GITHUB_TOKEN gh auth login --with-token
+          gh auth status >/dev/null 2>&1 && echo "logged in"
+      - name: Background loop
+        # does a step end at once while a loop like the one of kept repairs (stdout kept, stderr closed) is still alive?
+        run: |
+          ( while sleep 600; do echo tick; done ) 2>/dev/null &
+          echo "loop started"
       - name: Test
         env:
-          TEST: ${{ inputs.test }}
+          MODE: ${{ inputs.test }}
         run: |
-          [[ $TEST =~ ^test_[a-z_]+\.py$ ]]
-          python3 -I -X utf8 "klaus-test/$TEST"
+          # two branches can be tested at the same time: each has its own made-up pull request numbers
+          b=99999; [ "$GITHUB_REF_NAME" = keep-fix ] || b=99998
+          sed "s/99999/$b/g" worker/test/keep-fix-test.sh > "$RUNNER_TEMP/keep-fix-test.sh"
+          bash "$RUNNER_TEMP/keep-fix-test.sh"
