@@ -230,7 +230,7 @@ jobs:
           sudo chown "$(id -u):$(id -g)" "$d"; findmnt "$d"; losetup -l "$l"
       - name: Install elan
         run: |
-          curl -sSfL --retry 6 --retry-all-errors https://raw.githubusercontent.com/leanprover/elan/master/elan-init.sh -o "$RUNNER_TEMP/elan-init.sh"
+          curl -sSfL --retry 8 --retry-all-errors --retry-max-time 240 https://raw.githubusercontent.com/leanprover/elan/master/elan-init.sh -o "$RUNNER_TEMP/elan-init.sh"
           bash "$RUNNER_TEMP/elan-init.sh" -y --default-toolchain none
           echo "$HOME/.elan/bin" >> "$GITHUB_PATH"
       - uses: astral-sh/setup-uv@v6
@@ -323,14 +323,14 @@ jobs:
           restore-keys: tc-lake-v1-
       - name: Copy of the project's build files (check)
         continue-on-error: true
-        timeout-minutes: 5
+        timeout-minutes: 9
         env:
           SRC: https://raw.githubusercontent.com/${{ github.repository }}/${{ github.sha }}/worker
         run: |
           c="$HOME/.local/share/tauceti/lake-copy"; s=/usr/local/lib/tc-lake-copy.sh
           # The script and the checked copy belong to root from here on: no later process of this job's user, and so no
           # agent, can change what the lanes run and what they hand to a worker. The mark is the last thing written.
-          if [ -d "$c" ] && curl -sSfL --retry 3 "$SRC/lake-copy.sh" -o "$RUNNER_TEMP/lake-copy.sh" &&
+          if [ -d "$c" ] && curl -sSfL --retry 8 --retry-all-errors --retry-max-time 240 "$SRC/lake-copy.sh" -o "$RUNNER_TEMP/lake-copy.sh" &&
              sudo install -o root -g root -m 0555 "$RUNNER_TEMP/lake-copy.sh" "$s" &&
              timeout 200 bash "$s" check "$c" && sudo chown -R root:root "$c" && sudo touch "$s.ok"; then exit 0; fi
           sudo rm -rf "$c" "$s.ok"
@@ -342,10 +342,10 @@ jobs:
           SRC: https://raw.githubusercontent.com/${{ github.repository }}/${{ github.sha }}/worker
         run: |
           mkdir -p "$RUNNER_TEMP/worker" && cd "$RUNNER_TEMP/worker"
-          curl -sSfL --retry 3 "$SRC/proof-note.txt" -o proof-note.txt
+          curl -sSfL --retry 8 --retry-all-errors --retry-max-time 240 "$SRC/proof-note.txt" -o proof-note.txt
           # worker/taken.py (no AI): the table of ALL open pull requests of both servers; the note names it by its full path, the
           # worker asks it before it picks and before it files, and it renews itself when older than ten minutes
-          curl -sSfL --retry 3 "$SRC/taken.py" -o taken.py
+          curl -sSfL --retry 8 --retry-all-errors --retry-max-time 240 "$SRC/taken.py" -o taken.py
           sed -i "s|__TAKEN__|python3 $RUNNER_TEMP/worker/taken.py|g" proof-note.txt
           timeout 300 python3 -I -X utf8 taken.py refresh || echo "::warning::tc-worker: the table of open pull requests is not complete; it is renewed when a worker asks"
       - name: Target list
@@ -355,7 +355,7 @@ jobs:
           SRC: https://raw.githubusercontent.com/${{ github.repository }}/${{ github.sha }}/worker
         run: |
           mkdir -p "$RUNNER_TEMP/worker" && cd "$RUNNER_TEMP/worker"
-          curl -sSfL --retry 3 "$SRC/$TARGETS.md" -o "$TARGETS.md"
+          curl -sSfL --retry 8 --retry-all-errors --retry-max-time 240 "$SRC/$TARGETS.md" -o "$TARGETS.md"
           # the worker's own offline check: a list it would refuse stops the run here, before any round
           j=$(tauceti _targets-inspect --file "$RUNNER_TEMP/worker/$TARGETS.md")
           printf '%s' "$j" | jq -er --arg n "$TARGETS" '"tc-worker: target list \($n): \(.summary.total) items; by the file alone \(.summary.eligible) free, \(.summary.blocked) waiting on others, \(.summary.inflight) in flight, \(.summary.done) done"'
@@ -371,10 +371,10 @@ jobs:
           set +e
           d="$RUNNER_TEMP/worker"; mkdir -p "$d"; ok=1
           for f in fresh-check.sh fresh-check-loop.sh fresh-check-prompt.txt check-note.txt; do
-            curl -sSfL --retry 3 --max-time 60 "$SRC/$f" -o "$d/$f" && [ -s "$d/$f" ] || ok=
+            curl -sSfL --retry 8 --retry-all-errors --retry-max-time 240 --max-time 60 "$SRC/$f" -o "$d/$f" && [ -s "$d/$f" ] || ok=
           done
           # the part of the check that needs no AI (a program that reads the change); without it the check runs as before
-          curl -sSfL --retry 3 --max-time 60 "$SRC/machine-check.py" -o "$d/machine-check.py" && [ -s "$d/machine-check.py" ] || rm -f "$d/machine-check.py"
+          curl -sSfL --retry 8 --retry-all-errors --retry-max-time 240 --max-time 60 "$SRC/machine-check.py" -o "$d/machine-check.py" && [ -s "$d/machine-check.py" ] || rm -f "$d/machine-check.py"
           [ -z "$ok" ] || bash -n "$d/fresh-check.sh" || ok=
           [ -z "$ok" ] || bash -n "$d/fresh-check-loop.sh" || ok=
           [ -z "$ok" ] || grep -q '__CHECK__' "$d/check-note.txt" || ok=
@@ -473,19 +473,24 @@ jobs:
           env -i HOME="$HOME" PATH="$PATH" python3 -I "$RUNNER_TEMP/unpack.py" "$d/earlier.tar.gz" "$d/earlier" || { rm -rf "$d/earlier"; refuse "the stored work of run $RESUME was not unpacked"; }
           [ -s "$d/earlier/BASE" ] || refuse "the stored work of run $RESUME was not unpacked"
       # Memory guard (worker/memguard.py, fixed at this commit): as root, in its own session, beside the round. 28 Dec 2026:
-      # five machines were lost from outside when the free memory fell from over 11 GB to nothing within seconds during the
-      # official full local verification. Under 4 GB free it notes the ten biggest processes in the private report repository
-      # (killed/<run>.txt on branch live; no file while nothing happens), under 1.5 GB it ends the biggest Lean process: that
-      # check fails and is repeated instead of both lanes being lost. It never touches the official worker or what it checks;
-      # its one state line goes into the 5-minute status report. No guard = the round runs as always, with a warning.
+      # five machines were lost from outside when their memory ran out: `lake build` of one lane compiled several huge files
+      # of the library at the same time (5-7 GB each). The guard lets huge compilations run one after the other on the
+      # machine, across both lanes (a `lean` is paused at its start and continued when the one before it has ended; nothing
+      # of its result changes). Under 4 GB free it notes the ten biggest processes in the private report repository
+      # (killed/<run>.txt on branch live; no file while nothing happens); under 1.5 GB, as the last resort, it ends the
+      # biggest Lean process: that check fails instead of both lanes being lost. 8 GB more swap give paused compilations
+      # room, if the disk has 60 GB or more free. It never touches the official worker or what it checks; its one state
+      # line goes into the 5-minute status report. No guard = the round runs as always, with a warning.
       - name: Memory guard
         continue-on-error: true
-        timeout-minutes: 2
+        timeout-minutes: 6
         env:
           SRC: https://raw.githubusercontent.com/${{ github.repository }}/${{ github.sha }}/worker/memguard.py
         run: |
           t="$RUNNER_TEMP/memguard.py"; l=/usr/local/lib/tc-memguard.py
-          if curl -sSfL --retry 3 "$SRC" -o "$t" && python3 -I "$t" --selftest > /dev/null &&
+          if [ "$(df --output=avail -m / | tail -1 | tr -d ' ')" -ge 60000 ] && sudo -n fallocate -l 8G /tc-swap && sudo -n chmod 600 /tc-swap &&
+             sudo -n mkswap /tc-swap > /dev/null 2>&1 && sudo -n swapon /tc-swap; then :; else sudo -n rm -f /tc-swap || true; fi
+          if curl -sSfL --retry 8 --retry-all-errors --retry-max-time 240 "$SRC" -o "$t" && python3 -I "$t" --selftest > /dev/null &&
              sudo -n install -o root -g root -m 0444 "$t" $l &&
              { gh auth token 2> /dev/null || echo; } | sudo -n env -i python3 -I $l start "$GITHUB_RUN_ID" journeyseeker29-dotcom/tc-run-reports > /dev/null 2>&1 &&
              sleep 2 && grep -q '^guard on ' /run/tc-memguard/state; then
