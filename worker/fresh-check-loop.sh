@@ -1,6 +1,7 @@
 #!/usr/bin/env bash
 # fresh-check-loop.sh <worker folder> <process to follow> <root of the checkouts>...   starts the second sessions
 # fresh-check-loop.sh --summary <worker folder>                                        status lines for the run's summary
+# fresh-check-loop.sh --test <worker folder>                                           the test of the second session alone; exit 1 when it fails
 #
 # Why it exists. The second session of the check before filing (worker/fresh-check.sh) needs the login of the run. That
 # login is a variable of the workflow step only, and Claude Code does not hand it to the shells an AI session starts
@@ -21,13 +22,15 @@
 # Never silent. At its start the loop tests the second session ONCE with one tiny request (same model, same flags) and
 # says in the log, as a warning of the run, when it does not work. Every request and every answer is one line of the
 # step's log (numbers, or the masked reason of a failure). --summary prints one line per target at the end of the run.
+# --test (the step "Check before filing works", before any round) runs that same test in the foreground and ends with
+# exit 1 and an error of the run when it fails: a machine that was asked for the check never proves without it unnoticed.
 #
 # It cannot lose or block a proof: it changes nothing in a checkout, and when it is not there, or slow, or wrong,
 # fresh-check.sh tells the author after its time limit to go on without the check. It ends with the step that started it.
 set -u
 main() {
   local mode=loop d
-  if [ "${1:-}" = --summary ]; then mode=summary; shift; fi
+  if [ "${1:-}" = --summary ]; then mode=summary; shift; elif [ "${1:-}" = --test ]; then mode=test; shift; fi
   d=${1:-}; [ -n "$d" ] && [ -d "$d" ] || { echo "tc-worker: check before filing: no worker folder"; return 0; }
   d=$(cd "$d" && pwd) || return 0
   local store="$d/check"; local req="$store/req" run="$store/run" ans="$store/ans"
@@ -38,6 +41,7 @@ main() {
   if [ "$mode" = summary ]; then
     # one line for the self-test and one per target: what the author's side recorded and what the second session did
     local f key n=0 ok=0 bad=0 a b x
+    [ ! -s "$own/early" ] || say "test of the second session before the rounds: $(one "$own/early")"
     if [ -s "$own/selftest" ]; then say "test of the second session at the start: $(one "$own/selftest")"
     else say "test of the second session at the start: NO RESULT (the starter of the second sessions did not run or did not get that far)"; fi
     for f in "$store"/*.status; do
@@ -55,11 +59,13 @@ main() {
     return 0
   fi
 
+  [ "$mode" != test ] || set -- "$d" $$      # the test alone: nothing to follow, no checkout to read
   local follow=${2:-}; shift 2 2>/dev/null || { say "the starter of the second sessions was called without its arguments"; return 0; }
   printf '%s' "$follow" | grep -Eq '^[0-9]{1,9}$' || { say "the starter of the second sessions got no process to follow"; return 0; }
   local roots=() x
   for x in "$@"; do x=$(realpath -e -- "$x" 2>/dev/null) && [ -d "$x" ] && [ "$x" != / ] && roots+=("$x"); done
   mkdir -p "$req" "$run" "$ans" "$own" 2>/dev/null || { say "the starter of the second sessions cannot write its folder"; return 0; }
+  [ "$mode" != test ] || rm -f "$own/selftest" "$own/early"
   # model, effort and time limit of the run: written by the workflow step, read once here; a request cannot change them
   local MODEL=claude-opus-5-6 EFFORT=high LIMIT=1200 MAXP=800000 MAXREQ=24 m
   if [ -r "$d/check.conf" ]; then
@@ -202,6 +208,7 @@ PY
     esac
   }
 
+  if [ "$mode" = test ]; then selftest; rm -rf "$priv"; priv=; return 0; fi      # its result is read at the end of this file
   # everything this loop starts is in one group of its own, so that its end can end all of it
   [ "$(ps -o pgid= -p $$ 2>/dev/null | tr -d ' ')" != "$$" ] || lead=1
   trap 'trap "" TERM; rm -f "$own/alive"; if [ -n "$lead" ]; then kill -TERM 0 2>/dev/null; else kill $(jobs -rp) 2>/dev/null; fi; [ -z "$priv" ] || rm -rf "$priv"' EXIT
@@ -226,7 +233,15 @@ PY
   return 0
 }
 # the loop runs in a group of its own where the system allows it (see the trap above)
-if [ "${1:-}" != --summary ] && [ -z "${FRESH_CHECK_LOOP_GROUP:-}" ] && command -v setsid >/dev/null 2>&1 && [ -f "$0" ]; then
+if [ "${1:-}" != --summary ] && [ "${1:-}" != --test ] && [ -z "${FRESH_CHECK_LOOP_GROUP:-}" ] && command -v setsid >/dev/null 2>&1 && [ -f "$0" ]; then
   export FRESH_CHECK_LOOP_GROUP=1; exec setsid bash "$0" "$@"
 fi
-main "$@"; exit 0
+main "$@"
+if [ "${1:-}" = --test ]; then   # the result of the test is kept apart from the loop's own later test (check/loop/early); exit 1 unless it says ok
+  mv -f "${own:-/nowhere}/selftest" "${own:-/nowhere}/early" 2>/dev/null
+  r=$(head -c 700 "${own:-/nowhere}/early" 2>/dev/null | head -1 | tr -d '\000-\037\177' | sed -E 's/sk-ant-[A-Za-z0-9_-]+/***/g' | cut -c1-600)
+  case "$r" in ok\ *) exit 0 ;; esac
+  echo "::error::tc-worker: THE CHECK BEFORE FILING DOES NOT WORK on this machine; the job ends here, before any proof work: ${r:-the test gave no result}"
+  exit 1
+fi
+exit 0
