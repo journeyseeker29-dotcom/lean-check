@@ -13,6 +13,9 @@ on:
       tag:
         description: short name of this run
         default: modules
+      together:
+        description: "MB that stand-ins of a second lane hold (0 = off). Not 0: the memory guard of this branch is started as on a worker machine (without a token: it sends nothing), then ALL modules are compiled by one lake build beside the stand-ins"
+        default: "0"
 permissions:
   contents: read
 jobs:
@@ -22,10 +25,12 @@ jobs:
     timeout-minutes: 75
     env:
       MODS: ${{ inputs.mods }}
+      OTHER: ${{ inputs.together }}
     steps:
       - name: Input check
         run: |
           for MOD in $MODS; do printf '%s' "$MOD" | grep -qxE "TauCeti(\.[A-Za-z_][A-Za-z0-9_']*)+" || { echo "bad module name"; exit 1; }; done
+          printf '%s' "$OTHER" | grep -qxE "[0-9]{1,5}" || { echo "bad number"; exit 1; }
       - name: Install elan
         run: |
           curl -sSfL --retry 8 --retry-all-errors --retry-max-time 240 https://raw.githubusercontent.com/leanprover/elan/master/elan-init.sh -o "$RUNNER_TEMP/elan-init.sh"
@@ -53,6 +58,48 @@ jobs:
         run: |
           cd "$RUNNER_TEMP/TauCeti"; log="$RUNNER_TEMP/build.log"
           curl -sSfL --retry 8 --retry-all-errors --retry-max-time 240 "https://raw.githubusercontent.com/${{ github.repository }}/${{ github.sha }}/worker/test/measure.py" -o "$RUNNER_TEMP/measure.py"
+          if [ "$OTHER" != 0 ]; then
+            # as on a worker machine: more swap, the guard as root; no token, so it sends no note
+            l=/usr/local/lib/tc-memguard.py; t="$RUNNER_TEMP/memguard.py"
+            curl -sSfL --retry 8 --retry-all-errors --retry-max-time 240 "https://raw.githubusercontent.com/${{ github.repository }}/${{ github.sha }}/worker/memguard.py" -o "$t"
+            if [ "$(df --output=avail -m / | tail -1 | tr -d ' ')" -ge 60000 ] && sudo -n fallocate -l 8G /tc-swap && sudo -n chmod 600 /tc-swap &&
+               sudo -n mkswap /tc-swap > /dev/null 2>&1 && sudo -n swapon /tc-swap; then :; else sudo -n rm -f /tc-swap || true; fi
+            python3 -I "$t" --selftest && sudo -n install -o root -g root -m 0444 "$t" $l
+            echo | sudo -n env -i python3 -I $l start "$GITHUB_RUN_ID" journeyseeker29-dotcom/tc-run-reports > /dev/null 2>&1
+            sleep 2; echo "measure | $(cat /run/tc-memguard/state)"; free -m | sed 's/^/measure |   /'
+            targets=; files=
+            for MOD in $MODS; do
+              f="$(printf '%s' "$MOD" | tr . /).lean"; [ -f "$f" ] || continue
+              rc=0; timeout -k 20 900 lake build --iofail "+$MOD" > "$log" 2>&1 || rc=$?; echo "measure | $MOD imports ready: exit $rc"
+              targets="$targets +$MOD"; files="$files $f"
+            done
+            for f in $files; do printf '\n-- measured\n' >> "$f"; done
+            # the second lane: two stand-ins named lean (files that are not listed) and one other program, a third of the memory each
+            py=$(readlink -f "$(command -v python3)"); d="$RUNNER_TEMP/worker81/sources/y/checkout/TauCeti"; mkdir -p "$RUNNER_TEMP/bin" "$d"; cp "$py" "$RUNNER_TEMP/bin/lean"
+            {
+              echo 'import os, random, sys, time'
+              echo 'block = os.urandom(1 << 20); held = []       # pages that do not compress, as real memory'
+              echo 'while len(held) * 100 < int(sys.argv[1]):'
+              echo '    held.append(block * 100); time.sleep(0.2)'
+              echo 'while True:                                  # it goes on using its memory'
+              echo '    for _ in range(200): held[random.randrange(len(held))][random.randrange(100 << 20)]'
+              echo '    time.sleep(0.1)'
+            } > "$d/A.lean"; cp "$d/A.lean" "$d/B.lean"
+            each=$((OTHER / 3)); hp=
+            "$RUNNER_TEMP/bin/lean" "$d/A.lean" $each & hp="$hp $!"; "$RUNNER_TEMP/bin/lean" "$d/B.lean" $each & hp="$hp $!"; python3 -I "$d/A.lean" $each & hp="$hp $!"
+            sleep $((each / 500 + 4)); echo "measure | the second lane holds $OTHER MB: $(cat /run/tc-memguard/state)"; free -m | sed 's/^/measure |   /'
+            SECONDS=0; rc=0
+            timeout -k 20 2400 lake build --iofail $targets > "$log" 2>&1 & b=$!
+            nice -n 5 python3 -I "$RUNNER_TEMP/measure.py" "$b" nokill & s=$!
+            wait "$b" || rc=$?; wait "$s"
+            echo "measure | TOGETHER beside $OTHER MB of a second lane: lake build exit $rc after $SECONDS s (0 = all built; 1 = error or one was ended); built $(grep -a -c '\] Built ' "$log" || true)"
+            echo "measure | stand-ins of the second lane now: $(for p in $hp; do [ -d /proc/$p ] && printf '%s ' "$(awk '{print $3}' /proc/$p/stat)"; done) (S or R = runs, T = paused; 3 letters = all alive)"
+            echo "measure | $(cat /run/tc-memguard/state)   (guard on <lowest free> <ended> <last end> swap <MB> paused <now> <pauses so far>)"
+            free -m | sed 's/^/measure |   /'
+            [ "$rc" = 0 ] || LC_ALL=C grep -a -v -E $'^(\xe2\x9c\x94 |trace: )' "$log" | tail -n 8 | cut -c1-300 | sed 's/^/measure |   /'
+            kill $hp 2>/dev/null; sleep 8; echo "measure | after the end: $(cat /run/tc-memguard/state); stopped lean processes left: $(ps -eo stat,comm | awk '$1 ~ /^T/ && $2 == "lean"' | wc -l)"
+            exit 0
+          fi
           for MOD in $MODS; do
             f="$(printf '%s' "$MOD" | tr . /).lean"; [ -f "$f" ] || continue
             SECONDS=0; rc=0; timeout -k 20 900 lake build --iofail "+$MOD" > "$log" 2>&1 || rc=$?
