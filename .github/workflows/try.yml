@@ -3,26 +3,29 @@
 # no login, NO secret, no AI, no official worker, no push, no request to the project's server besides its public cache.
 #   trigger   workflow_dispatch only, by the repository owner. Never add pull_request(_target), push, schedule or issue events.
 name: try
-run-name: "try | measure ${{ inputs.mod }} | dry-run"
+run-name: "try | measure ${{ inputs.tag }} | dry-run"
 on:
   workflow_dispatch:
     inputs:
-      mod:
-        description: one module of TauCeti, dotted
+      mods:
+        description: modules of TauCeti, dotted, separated by spaces; compiled one after the other, each alone
         required: true
+      tag:
+        description: short name of this run
+        default: modules
 permissions:
   contents: read
 jobs:
   try:
     if: ${{ github.event_name == 'workflow_dispatch' && github.actor == github.repository_owner && github.triggering_actor == github.repository_owner && github.ref_name == 'killed-rec-measure' }}
     runs-on: ubuntu-24.04
-    timeout-minutes: 50
+    timeout-minutes: 75
     env:
-      MOD: ${{ inputs.mod }}
+      MODS: ${{ inputs.mods }}
     steps:
       - name: Input check
         run: |
-          printf '%s' "$MOD" | grep -qxE "TauCeti(\.[A-Za-z_][A-Za-z0-9_']*)+" || { echo "bad module name"; exit 1; }
+          for MOD in $MODS; do printf '%s' "$MOD" | grep -qxE "TauCeti(\.[A-Za-z_][A-Za-z0-9_']*)+" || { echo "bad module name"; exit 1; }; done
       - name: Install elan
         run: |
           curl -sSfL --retry 8 --retry-all-errors --retry-max-time 240 https://raw.githubusercontent.com/leanprover/elan/master/elan-init.sh -o "$RUNNER_TEMP/elan-init.sh"
@@ -40,8 +43,7 @@ jobs:
           revisionEndpoint = "https://cache.taucetiproject.org/revisions"
           EOC
           cd "$RUNNER_TEMP/TauCeti"; git log -1 --format='main %h %cI'
-          f="$(printf '%s' "$MOD" | tr . /).lean"; [ -f "$f" ] || { echo "measure | no such file on main: $f"; exit 1; }
-          echo "measure | $f: $(wc -l < "$f") lines, $(wc -c < "$f") bytes"
+          for MOD in $MODS; do f="$(printf '%s' "$MOD" | tr . /).lean"; [ -f "$f" ] && echo "measure | $f: $(wc -l < "$f") lines, $(wc -c < "$f") bytes" || echo "measure | no such file on main: $f"; done
           lake exe cache get > "$RUNNER_TEMP/mathlib-cache.log" 2>&1 || { tail -20 "$RUNNER_TEMP/mathlib-cache.log"; exit 1; }
           tail -1 "$RUNNER_TEMP/mathlib-cache.log"
           ok=""; for pause in 5 60 0; do
@@ -49,16 +51,19 @@ jobs:
           [ -n "$ok" ] || { tail -n 5 "$RUNNER_TEMP/map.log" | cut -c1-600; echo "measure | the published cache map could not be fetched"; exit 1; }
       - name: The module's imports (from the published cache), then the module alone
         run: |
-          cd "$RUNNER_TEMP/TauCeti"; f="$(printf '%s' "$MOD" | tr . /).lean"; log="$RUNNER_TEMP/build.log"
+          cd "$RUNNER_TEMP/TauCeti"; log="$RUNNER_TEMP/build.log"
           curl -sSfL --retry 8 --retry-all-errors --retry-max-time 240 "https://raw.githubusercontent.com/${{ github.repository }}/${{ github.sha }}/worker/test/measure.py" -o "$RUNNER_TEMP/measure.py"
-          SECONDS=0; rc=0; timeout -k 20 900 lake build --iofail "+$MOD" > "$log" 2>&1 || rc=$?
-          echo "measure | imports ready: lake build exit $rc after $SECONDS s; fetched $(grep -a -c '\] Fetched ' "$log" || true), built $(grep -a -c '\] Built ' "$log" || true)"
-          printf '\n-- measured\n' >> "$f"       # the source changes, so Lake compiles this module again, and only this one is asked for
-          free -m | sed 's/^/measure |   /'
-          SECONDS=0; rc=0
-          timeout -k 20 2100 lake build --iofail "+$MOD" > "$log" 2>&1 & b=$!
-          nice -n 5 python3 -I "$RUNNER_TEMP/measure.py" "$b" & s=$!
-          wait "$b" || rc=$?; wait "$s"
-          echo "measure | $MOD: lake build exit $rc after $SECONDS s (124/137 = the 35-minute limit or ended for memory); fetched $(grep -a -c '\] Fetched ' "$log" || true), built $(grep -a -c '\] Built ' "$log" || true)"
-          [ "$rc" = 0 ] || LC_ALL=C grep -a -v -E $'^(\xe2\x9c\x94 |trace: )' "$log" | tail -n 12 | cut -c1-300 | sed 's/^/measure |   /'
+          for MOD in $MODS; do
+            f="$(printf '%s' "$MOD" | tr . /).lean"; [ -f "$f" ] || continue
+            SECONDS=0; rc=0; timeout -k 20 900 lake build --iofail "+$MOD" > "$log" 2>&1 || rc=$?
+            echo "measure | $MOD imports ready: lake build exit $rc after $SECONDS s; fetched $(grep -a -c '\] Fetched ' "$log" || true), built $(grep -a -c '\] Built ' "$log" || true)"
+            printf '\n-- measured\n' >> "$f"       # the source changes, so Lake compiles this module again, and only this one is asked for
+            SECONDS=0; rc=0
+            timeout -k 20 1100 lake build --iofail "+$MOD" > "$log" 2>&1 & b=$!
+            nice -n 5 python3 -I "$RUNNER_TEMP/measure.py" "$b" & s=$!
+            wait "$b" || rc=$?; wait "$s"
+            echo "measure | $MOD: lake build exit $rc after $SECONDS s (124/137 = the 18-minute limit; 1 = error or ended for memory); fetched $(grep -a -c '\] Fetched ' "$log" || true), built $(grep -a -c '\] Built ' "$log" || true)"
+            [ "$rc" = 0 ] || LC_ALL=C grep -a -v -E $'^(\xe2\x9c\x94 |trace: )' "$log" | tail -n 8 | cut -c1-300 | sed 's/^/measure |   /'
+            git checkout -q -- "$f"
+          done
           exit 0
