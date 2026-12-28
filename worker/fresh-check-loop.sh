@@ -33,7 +33,7 @@ main() {
   local store="$d/check"; local req="$store/req" run="$store/run" ans="$store/ans"
   own="$store/loop"; priv=; lead=    # not local: the trap at the end of the script reads them
   say() { echo "tc-worker: check before filing: $*"; }
-  one() { head -c 700 "$1" 2>/dev/null | head -1 | tr -cd '[:print:]' | sed -E 's/sk-ant-[A-Za-z0-9_-]+/***/g' | cut -c1-600; }
+  one() { head -c 700 "$1" 2>/dev/null | head -1 | tr -d '\000-\037\177' | sed -E 's/sk-ant-[A-Za-z0-9_-]+/***/g' | cut -c1-600; }
 
   if [ "$mode" = summary ]; then
     # one line for the self-test and one per target: what the author's side recorded and what the second session did

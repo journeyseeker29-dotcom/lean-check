@@ -32,7 +32,7 @@ if [ -n "$here" ] && [ -r "$here/check.conf" ]; then
   l=$(sed -n 's/^LIMIT=\([0-9]\{1,4\}\)$/\1/p' "$here/check.conf" | head -1); [ -z "$l" ] || LIMIT=$l
 fi
 t0=$(date +%s); status=; key=; store=
-clean() { tr -cd '[:print:]' | sed -E 's/sk-ant-[A-Za-z0-9_-]+/***/g; s/[A-Za-z0-9_+=-]{28,}/***/g' | cut -c1-400; }
+clean() { tr -d '\000-\037\177' | sed -E 's/sk-ant-[A-Za-z0-9_-]+/***/g; s/[A-Za-z0-9_+=-]{28,}/***/g' | cut -c1-400; }
 go_on() {  # <why> [<detail>]: the one line for the author when there is no check, and the status line; always exit 0
   # the author gets the short reason; the status line for the run's summary also gets the detail (the masked error text)
   echo "fresh-check: the check is not available ($1). Go on at once as if this step did not exist: verify and file the pull request as your prompt says. Do not run this check again."
@@ -98,7 +98,7 @@ while [ ! -s "$ans/status" ]; do
   alive 300 || go_on "the starter of the second session stopped before it answered"
   sleep 3
 done
-line=$(head -c 700 "$ans/status" | head -1 | tr -cd '[:print:]')
+line=$(head -c 700 "$ans/status" | head -1 | tr -d '\000-\037\177')
 case "$line" in
   "ok "*) stats=${line#ok } ;;
   "fail "*) line=${line#fail }; go_on "${line%%: *}" "$(case "$line" in *": "*) printf '%s' "${line#*: }" ;; esac)" ;;
