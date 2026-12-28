@@ -35,6 +35,12 @@
 #             command the project's own CI uses (`lake cache get`, one connection, 16 transfers at a time). Lake checks every
 #             file against its hash. It is a warm-up of Lake's cache and nothing else: the verifier runs unchanged afterwards,
 #             fetches its own map and whatever is still missing, and its verdict is the only one. A failed transfer costs time.
+#   disk      a whole-library build unpacks every module of the library (12-28: 99,294 modules, more than 70 GB; run
+#             52372669249 ran full at build step 215112 of 215118 and called that "fail"). Only such a build, in the bulk
+#             step: the big unused tool folders are deleted while the transfer runs, the build folder `.lake/build` lies on
+#             a compressed btrfs file system in a file (if that cannot be set up: on the plain disk, as before), and too
+#             little room for the library is `tc-verify: status incomplete | disk too small ...` at once. The verify step
+#             prints the free space at its end, however it ends. Nothing of this touches what the verifier checks.
 #   limits    `deadline_s` is the verifier's own deadline (the caller passes 1.5 x its size estimate); `lane` sets the
 #             job limit (normal 90 min, long 330 min; a hosted job ends at 6 h). Fail fast: the moment the verifier
 #             prints its `build:` line, a whole-library build (unless its cause is the argument limit or a moved file and the
@@ -116,6 +122,7 @@ jobs:
           echo "tc-verify: #$PR at $HEAD (live head matches); mode $MODE, lane $LANE, deadline $DEADLINE_S s"
       # The clean-up took 61-113 s of a run (12-23); a hosted runner has about 90 GB free without it, and Mathlib plus a
       # normal-lane build use about 15 GB. The long lane, less than 40 GB or an unreadable number: cleaned as before.
+      # A whole-library build needs far more and is known only later: it makes its own room in the bulk step.
       - name: Free disk
         run: |
           avail=$(df --output=avail -BG / 2>/dev/null | tail -1 | tr -dc 0-9 || true)
@@ -255,6 +262,11 @@ jobs:
             "no "*) echo "tc-verify: no bulk transfer: ${whole#no }; Lake fetches what the build asks for"; exit 0 ;;
             *) echo "tc-verify: NOTE the build set could not be counted: no bulk transfer, Lake fetches what the build asks for"; exit 0 ;;
           esac
+          # Room for the unpacked library, part one: the clean-up the first step skipped, beside the transfer (other folders).
+          t0=$(date +%s); a0=$(df --output=avail -m / | tail -1 | tr -dc 0-9 || true)
+          { sudo rm -rf /usr/share/dotnet /usr/local/lib/android /opt/ghc /opt/hostedtoolcache/CodeQL /usr/local/share/boost > /dev/null 2>&1
+            echo $(( $(date +%s) - t0 )) > "$RUNNER_TEMP/cleanup.s"; } &
+          delpid=$!
           log="$RUNNER_TEMP/bulk-get.log"; got=""; n=0; fails=0; waits=(60 120 240); w=0; SECONDS=0
           while [ "$SECONDS" -lt 2400 ]; do
             n=$((n + 1)); rc=0; t=$SECONDS
@@ -277,6 +289,47 @@ jobs:
           if [ -n "$got" ]; then echo "tc-verify: published outputs here after $SECONDS s; the build finds them in Lake's cache"
           else echo "tc-verify: NOTE the bulk transfer did not finish ($SECONDS s): the verifier's build fetches the rest one by one, as before"; fi
           df -h / | tail -1
+          wait "$delpid" 2> /dev/null || true
+          echo "tc-verify: clean-up beside the transfer took $(cat "$RUNNER_TEMP/cleanup.s" 2> /dev/null || echo an unknown number of) s; free before it and the transfer ${a0:-?} MB, now $(df --output=avail -m / | tail -1 | tr -dc 0-9 || true) MB"
+          # Part two: the build folder on a compressed file system (the same as the data folder in tc-worker.yml). Its file
+          # is 12 GB smaller than the free disk, so a full folder is the plain "No space left on device", never a broken
+          # file system. Lake's cache stays on the disk: Lake copies where it cannot hard-link (Lake/Build/Common.lean).
+          B="$RUNNER_TEMP/TauCeti/.lake/build"; img=/tc-build.btrfs; old="$B.plain"
+          packed_folder() {
+            local size loop
+            if mountpoint -q "$B" || [ -e "$old" ] || [ -e "$img" ]; then echo "tc-verify: NOTE $B, $old or $img is in an unexpected state"; return 1; fi
+            size=$(( $(df --output=avail -m / | tail -1 | tr -dc 0-9) - 12000 ))
+            if [ "$size" -lt 20000 ]; then echo "tc-verify: NOTE too little disk for a compressed folder"; return 1; fi
+            command -v mkfs.btrfs > /dev/null || sudo apt-get install -y -q btrfs-progs > /dev/null 2>&1 || return 1
+            sudo truncate -s "${size}M" "$img" && sudo mkfs.btrfs -q -m single -d single "$img" || return 1
+            loop=$(sudo losetup -f --show --direct-io=on "$img" 2> /dev/null) || loop=$(sudo losetup -f --show "$img") || return 1
+            if [ -e "$B" ]; then mv "$B" "$old" || return 1; fi
+            if mkdir -p "$B" && sudo mount -t btrfs -o compress-force=zstd:1,noatime,discard=async "$loop" "$B" &&
+               sudo chown "$(id -u):$(id -g)" "$B" && { [ ! -e "$old" ] || { cp -a "$old/." "$B/" && rm -rf "$old"; }; }; then return 0; fi
+            # back to the plain folder, with what was in it
+            if mountpoint -q "$B"; then sudo umount "$B" || return 1; fi
+            if [ -e "$old" ]; then rm -rf "$B" && mv "$old" "$B"; fi
+            return 1
+          }
+          if packed_folder; then per=400; kind="compressed build folder"; findmnt -n -o SOURCE,FSTYPE,OPTIONS "$B" | cut -c1-200
+          else per=750; kind="plain disk"; echo "tc-verify: NOTE no compressed build folder: the build unpacks onto the plain disk, as before"; fi
+          # Enough room? Measured 12-28: over 705 kB a module on the plain disk (70 GB did not hold 99,294 modules).
+          mkdir -p "$B"
+          mods=$(git ls-tree -r --name-only HEAD -- TauCeti | grep -c '\.lean$' || true)
+          room=$(df --output=avail -m "$B" | tail -1 | tr -dc 0-9 || true)
+          case "$mods:$room" in
+            [1-9]*:[0-9]*)
+              need=$(( mods * per / 1000 ))
+              echo "tc-verify: disk: $mods modules need about $(( need / 1000 )) GB unpacked ($per kB each, $kind), $(( room / 1000 )) GB are free there"
+              if [ "$room" -lt $(( need + 3000 )) ]; then
+                echo "tc-verify: status incomplete | disk too small for a whole-library build: $mods modules need about $(( need / 1000 )) GB ($kind), $(( room / 1000 )) GB are free"
+                echo "::error::tc-verify: incomplete, not a pass: the disk of this machine cannot hold the unpacked library. Nothing was built."
+                exit 1
+              fi
+              if [ $(( room - need )) -lt 25000 ]; then echo "tc-verify: NOTE less than 25 GB will be left after this build: the library outgrows this machine's disk soon"; fi ;;
+            *) echo "tc-verify: NOTE the room for the library could not be measured (modules '$mods', free MB '$room'); the build goes on" ;;
+          esac
+          df -h / "$B" | sed 1d | awk '!seen[$0]++'
       - name: Fast build (the changed modules only, not a full check)
         if: ${{ inputs.mode == 'fast' }}
         run: |
@@ -338,6 +391,11 @@ jobs:
           finish() {               # every way out of this step
             rc=$?; trap - EXIT; trap '' TERM INT; set +e
             [ -n "$st" ] || { st=incomplete; why="the step ended early (exit $rc) without a verdict"; }
+            # Free space at the end, however the step ends: the disk and, where it is one, the compressed build folder.
+            df -h / "$RUNNER_TEMP/TauCeti/.lake/build" 2> /dev/null | sed 1d | awk '!seen[$0]++' | sed 's/^/tc-verify: disk at the end | /'
+            low=$(df --output=avail -m / "$RUNNER_TEMP/TauCeti/.lake/build" 2> /dev/null | sed 1d | tr -dc '0-9\n' | sort -n | sed -n 1p)
+            if [ -n "$low" ] && [ "$low" -lt 1000 ]; then echo "tc-verify: NOTE the disk ran full: a failure reported below can be the disk, not the proof"
+            elif [ -n "$low" ] && [ "$low" -lt 25000 ]; then echo "tc-verify: NOTE only $(( low / 1000 )) GB of disk were left at the end (under 25 GB)"; fi
             echo "tc-verify: status $st | $why"
             [ "$st" != pass ] || exit 0
             log=$(ls -t "$RUNNER_TEMP"/verify-state/verification/*/*.log 2>/dev/null | sed -n 1p)
