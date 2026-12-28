@@ -14,7 +14,7 @@ jobs:
   try:
     if: ${{ github.event_name == 'workflow_dispatch' && github.actor == github.repository_owner && github.triggering_actor == github.repository_owner && github.ref_name == 'killed-rec-test' }}
     runs-on: ubuntu-24.04
-    timeout-minutes: 15
+    timeout-minutes: 20
     steps:
       - name: GitHub login for the worker
         env:
@@ -45,16 +45,16 @@ jobs:
           g=$(pgrep -f 'tc-memguard.py start' | head -1); echo "guard pid ${g:-none}, user $(ps -o user= -p "$g"), oom_score_adj $(cat /proc/$g/oom_score_adj); processes of the guard: $(pgrep -f 'tc-memguard.py start' | wc -l)"
           echo "state at start: $(cat /run/tc-memguard/state)"; free -m | sed 's/^/  /'; df -h / /mnt 2>/dev/null | sed 's/^/  /'; swapon --show | sed 's/^/  /'
           py=$(readlink -f "$(command -v python3)"); mkdir -p "$RUNNER_TEMP/bin"; cp "$py" "$RUNNER_TEMP/bin/lean"; lean="$RUNNER_TEMP/bin/lean"
-          # an eater: `lean <file.lean> <MB> <hold s>`; 500 MB a second; it gives up by itself at 300 MB free
+          # an eater: `lean <file.lean> <MB> <hold s>`; 500 MB a second
           eater() { mkdir -p "$(dirname "$1")"; cat > "$1" <<'PY'
-          import sys, time
-          def free():
-              return next(int(l.split()[1]) // 1024 for l in open("/proc/meminfo") if l.startswith("MemAvailable"))
-          held = []
+          import os, random, sys, time
+          block = os.urandom(1 << 20); held = []       # pages that do not compress, as real memory
           while len(held) * 100 < int(sys.argv[1]):
-              if free() < 300: print("eater: gave up, no memory", flush=True); sys.exit(3)
-              held.append(bytearray(100 << 20)); time.sleep(0.2)
-          time.sleep(float(sys.argv[2]))
+              held.append(block * 100); time.sleep(0.2)
+          end = time.time() + float(sys.argv[2])
+          while time.time() < end:                     # it goes on using its memory while it holds it
+              for _ in range(200): held[random.randrange(len(held))][random.randrange(100 << 20)]
+              time.sleep(0.1)
           PY
           }
           lowest() { ( while :; do awk '/MemAvailable/{print int($2/1024)}' /proc/meminfo; sleep 0.2; done > "$RUNNER_TEMP/free.txt" ) & sm=$!; }
@@ -74,7 +74,15 @@ jobs:
           sleep 6
           f=$(gh api -H "Accept: application/vnd.github.raw" "repos/journeyseeker29-dotcom/tc-run-reports/contents/killed/$GITHUB_RUN_ID.txt?ref=live" 2>/dev/null)
           echo "note in the private repository: $(printf '%s\n' "$f" | wc -l) lines, PAUSED $(printf '%s\n' "$f" | grep -c 'PAUSED lean'), CONTINUED $(printf '%s\n' "$f" | grep -c 'CONTINUED lean'), ENDED $(printf '%s\n' "$f" | grep -c 'ENDED ')"
-          echo "== 3. the guard is killed while two listed files are paused"
+          echo "== 3. a listed file that needs 14 GB (as two real ones do) beside two listed ones of 7 GB: nothing may be ended"
+          lowest; SECONDS=0; pids=; for a in "Conway/Two/Order.lean 14000" "Held/Order.lean 7000" "Janko/Three/Sylow.lean 7000"; do set -- $a; "$lean" "$S82/$1" $2 8 & pids="$pids $!"; sleep 0.3; done
+          rcs=; for p in $pids; do wait $p; rcs="$rcs $?"; done; report "14 GB" "$rcs" $SECONDS; free -m | sed 's/^/  /'
+          echo "== 4. one that wants 32 GB, more than memory and swap together: it must be ended (137), the machine must stay"
+          lowest; SECONDS=0; "$lean" "$S81/A.lean" 32000 5; report "32 GB" "$?" $SECONDS; free -m | sed 's/^/  /'
+          sleep 6
+          f=$(gh api -H "Accept: application/vnd.github.raw" "repos/journeyseeker29-dotcom/tc-run-reports/contents/killed/$GITHUB_RUN_ID.txt?ref=live" 2>/dev/null)
+          echo "note in the private repository now: $(printf '%s\n' "$f" | wc -l) lines, PAUSED $(printf '%s\n' "$f" | grep -c 'PAUSED lean'), ENDED $(printf '%s\n' "$f" | grep -c 'ENDED '): $(printf '%s\n' "$f" | grep 'ENDED ' | cut -c1-75 | tr '\n' ';')"
+          echo "== 5. the guard is killed while two listed files are paused"
           SECONDS=0; pids=; for f in "$S82/Held/Order.lean" "$S82/Conway/Two/Order.lean" "$S82/Janko/Three/Sylow.lean"; do "$lean" "$f" 300 20 & pids="$pids $!"; sleep 0.3; done
           sleep 3; echo "before: states $(for p in $pids; do awk '{printf "%s ", $3}' /proc/$p/stat; done), list on disk $(wc -l < /run/tc-memguard/paused) line(s)"
           ( sleep 70; kill -CONT $pids 2>/dev/null && echo "keeper FAILED: after 70 s the test itself continued them" ) & wd=$!

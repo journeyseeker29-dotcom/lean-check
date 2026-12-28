@@ -19,9 +19,11 @@ What it does, as root, in its own session, beside the round (it never touches th
                  itself ended or killed -> a second small process (the keeper) continues all; a new start -> all continued.
   under 4000 MB  notes the ten biggest processes (name, memory, lane, for Lean the file) and sends them at once to
                  killed/<run>.txt on branch live of the private report repository (at most once in 5 minutes).
-  under 1500 MB  last resort: ends (SIGKILL) the biggest process of the Lean family (lean, lake, the toolchain's programs,
-                 the verifier's native checkers) that holds at least 500 MB, at most one every 3 seconds, and sends the
-                 note again with what it ended. No such process: it ends nothing and says so in the note.
+  under 1500 MB  and less than 1500 MB of swap left: last resort. It ends (SIGKILL) the biggest process of the Lean family
+                 (lean, lake, the toolchain's programs, the verifier's native checkers) that holds at least 500 MB, at
+                 most one every 3 seconds, and sends the note again with what it ended. No such process: it ends nothing
+                 and says so in the note. While swap is left nothing is ended: two files of the library need 13.9 GB
+                 alone (measured 28 Dec 2026, runs 52406422662 and 52406432337) and fit only with the swap.
   always         the runner's own programs are made the last choice of the kernel (oom_score_adj -900), Lean
                  processes seen in a low-memory scan the first (800).
 An ended process is a failed check, never a pass: lake reports the module as failed, and the verifier's stages take
@@ -39,7 +41,7 @@ usage: memguard.py --selftest
 import base64, json, os, re, signal, sys, threading, time
 
 NOTE_MB, KILL_MB, MIN_VICTIM_MB, KILL_GAP_S, NOTE_GAP_S, MAX_SENDS = 4000, 1500, 500, 3, 300, 20
-PAUSE_MB, RESUME_MB, BIG_MB, RELEASE_GAP_S, MAX_PAUSE_S = 6500, 8500, 1000, 5, 2700
+PAUSE_MB, RESUME_MB, BIG_MB, RELEASE_GAP_S, MAX_PAUSE_S, SWAP_KEEP_MB = 6500, 8500, 1000, 5, 2700, 1500
 STATE_DIR = "/run/tc-memguard"
 PROTECT = ("Runner.Listener", "Runner.Worker", "provjobd", "hosted-compute-agent")
 LANE = re.compile(r"\b(worker\d+|any\d+|fix\d+)\b")
@@ -267,7 +269,7 @@ def guard(run, sender, ours):
     stamp = lambda t: time.strftime('%H:%M:%S', time.gmtime(t))
     def note():
         head = [f"run {run} | written {time.strftime('%Y-%m-%d %H:%M:%S', time.gmtime())} UTC | lowest free memory {lowest} MB | processes ended by the guard {ended} | paused and continued {pauses}",
-                f"levels: huge compilations in turn (listed files always, every lean of {BIG_MB} MB or more under {PAUSE_MB} MB free), note under {NOTE_MB} MB, end the biggest Lean process under {KILL_MB} MB", ""]
+                f"levels: huge compilations in turn (listed files always, every lean of {BIG_MB} MB or more under {PAUSE_MB} MB free), note under {NOTE_MB} MB, end the biggest Lean process under {KILL_MB} MB with less than {SWAP_KEEP_MB} MB of swap left", ""]
         sender.push("\n".join(head + events[-160:]) + "\n")
     def go(pid, why):
         o = ours.pop(pid, None)
@@ -308,14 +310,14 @@ def guard(run, sender, ours):
                     last_note = now
                     events.append(f"{stamp(now)} free {av} MB (swap free {swapfree} of {swap} MB): the biggest processes")
                     events.extend(table(procs)); note()
-                if av < KILL_MB and now - last_end >= KILL_GAP_S:
+                if av < KILL_MB and (swapfree is None or swapfree < SWAP_KEEP_MB) and now - last_end >= KILL_GAP_S:
                     for p in procs:
                         if p["family"]: adjust(p["pid"], 800)
                     v = pick(procs)
                     if v:
                         try:
                             os.kill(v["pid"], signal.SIGKILL); ended += 1; last_end = now
-                            events.append(f"{stamp(now)} free {av} MB: ENDED {v['name']} pid {v['pid']} with {v['rss']:.0f} MB, lane {v['lane']}{' | ' + v['what'] if v['what'] else ''}"
+                            events.append(f"{stamp(now)} free {av} MB, swap free {swapfree} MB: ENDED {v['name']} pid {v['pid']} with {v['rss']:.0f} MB, lane {v['lane']}{' | ' + v['what'] if v['what'] else ''}"
                                           + (" (it was paused)" if v["pid"] in ours else ""))
                         except OSError as e:
                             events.append(f"{stamp(now)} free {av} MB: could not end {v['name']} pid {v['pid']}: {type(e).__name__}")
