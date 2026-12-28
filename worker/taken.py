@@ -199,8 +199,12 @@ def store(name, obj):
 
 def refresh(force=False, quiet=False):
     "renew what is due; -> status dict. Never raises: a server that fails is marked incomplete with the reason."
-    os.makedirs(DIR, exist_ok=True)
+    try:
+        os.makedirs(DIR, exist_ok=True)
+    except OSError:
+        return load("status.json", {}) or {}
     lock = os.path.join(DIR, "lock")
+    st = load("status.json", {}) or {}
     for i in range(90):                                  # another process of this machine is fetching: wait for it, at most 3 minutes
         try:
             os.mkdir(lock)
@@ -255,6 +259,8 @@ def refresh(force=False, quiet=False):
                 pass
         store("status.json", st)
         table(st)
+    except OSError:                                      # the folder cannot be written here: the answer comes from the table as it is,
+        st = load("status.json", {}) or {}               # and a table that is too old is named as such (problems)
     finally:
         try:
             os.rmdir(lock)
