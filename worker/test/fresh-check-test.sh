@@ -178,6 +178,7 @@ fix)
   say "the summary of part 1:"; printf '%s\n' "$sm" | mask 400 | sed 's/^::/(annotation) ::/; s/^/    /'
   [ "$bad" = 0 ] || { say "part 1: $bad expectation(s) WRONG, no AI is started"; exit 1; }
   say "part 1: all expectations hold"
+  [ -z "${FCT_PART1_ONLY:-}" ] || exit 0
   # --- part 2, with AI (cheapest model): the loop as tc-worker starts it, its test at the start, one check through the nesting
   say "part 2 (cheapest model): options of this claude with 'tools' in them: $(claude --help 2>&1 | grep -oE -- '--[a-zA-Z-]*[tT]ools[a-zA-Z-]*' | sort -u | tr '\n' ' ')"
   cp "$here/../fresh-check.sh" "$here/../fresh-check-loop.sh" "$here/../fresh-check-prompt.txt" "$W/"; printf 'MODEL=%s\nEFFORT=low\nLIMIT=300\n' "$m" > "$W/check.conf"
@@ -198,6 +199,11 @@ fix)
   say "part 2: all expectations hold"
   ;;
 real)
+  # first the part without AI of mode fix, on the scripts as they are in this commit; it must hold before any AI is started
+  FCT_PART1_ONLY=1 bash "$0" fix > "$RUNNER_TEMP/fct-part1.txt" 2>&1 || { tail -n 60 "$RUNNER_TEMP/fct-part1.txt"; say "part 1 of mode fix does not hold, no AI is started"; exit 1; }
+  say "part 1 of mode fix (no AI) holds: $(grep -c '^  ok ' "$RUNNER_TEMP/fct-part1.txt") expectations ok, $(grep -c '^  WRONG' "$RUNNER_TEMP/fct-part1.txt") wrong; its summary lines:"
+  grep -F 'check before filing: t' "$RUNNER_TEMP/fct-part1.txt" | tail -n 7 | mask 400
+  mkdir -p "$T/out" "$W"
   C=3a107160f49a2242761c7dd60eb0f4220b85d72e; F=TauCeti/Topology/Algebra/RestrictedProduct/ContinuousRng.lean; co="$T/co/TauCeti"; mkdir -p "$T/co" "$T/pool" "$T/rubrics"
   say "the public change: TauCetiProject/TauCeti pull request 8351, commit $C, new file $F"
   timeout 600 git clone -q --filter=blob:none https://github.com/TauCetiProject/TauCeti "$co" || { say "no clone of TauCeti"; exit 1; }
