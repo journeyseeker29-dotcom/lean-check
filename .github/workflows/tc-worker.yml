@@ -164,7 +164,7 @@ jobs:
           sudo chown "$(id -u):$(id -g)" "$d"; findmnt "$d"; losetup -l "$l"
       - name: Install elan
         run: |
-          curl -sSfL --retry 6 --retry-all-errors https://raw.githubusercontent.com/leanprover/elan/master/elan-init.sh -o "$RUNNER_TEMP/elan-init.sh"
+          curl -sSfL --retry 8 --retry-all-errors --retry-max-time 240 https://raw.githubusercontent.com/leanprover/elan/master/elan-init.sh -o "$RUNNER_TEMP/elan-init.sh"
           bash "$RUNNER_TEMP/elan-init.sh" -y --default-toolchain none
           echo "$HOME/.elan/bin" >> "$GITHUB_PATH"
       - uses: astral-sh/setup-uv@v6
@@ -256,14 +256,14 @@ jobs:
           restore-keys: tc-lake-v1-
       - name: Copy of the project's build files (check)
         continue-on-error: true
-        timeout-minutes: 5
+        timeout-minutes: 9
         env:
           SRC: https://raw.githubusercontent.com/${{ github.repository }}/${{ github.sha }}/worker
         run: |
           c="$HOME/.local/share/tauceti/lake-copy"; s=/usr/local/lib/tc-lake-copy.sh
           # The script and the checked copy belong to root from here on: no later process of this job's user, and so no
           # agent, can change what the lanes run and what they hand to a worker. The mark is the last thing written.
-          if [ -d "$c" ] && curl -sSfL --retry 3 "$SRC/lake-copy.sh" -o "$RUNNER_TEMP/lake-copy.sh" &&
+          if [ -d "$c" ] && curl -sSfL --retry 8 --retry-all-errors --retry-max-time 240 "$SRC/lake-copy.sh" -o "$RUNNER_TEMP/lake-copy.sh" &&
              sudo install -o root -g root -m 0555 "$RUNNER_TEMP/lake-copy.sh" "$s" &&
              timeout 200 bash "$s" check "$c" && sudo chown -R root:root "$c" && sudo touch "$s.ok"; then exit 0; fi
           sudo rm -rf "$c" "$s.ok"
@@ -274,13 +274,13 @@ jobs:
       - name: Kept repairs (program)
         if: ${{ !inputs.dry_run }}
         continue-on-error: true
-        timeout-minutes: 3
+        timeout-minutes: 6
         env:
           SRC: https://raw.githubusercontent.com/${{ github.repository }}/${{ github.sha }}/worker
         run: |
           l=/usr/local/lib; t="$RUNNER_TEMP/keepfix-src"; mkdir -p "$t"
-          if curl -sSfL --retry 3 "$SRC/keepfix.py" -o "$t/py" && curl -sSfL --retry 3 "$SRC/keepfix.sh" -o "$t/sh" &&
-             curl -sSfL --retry 3 "$SRC/keepfix-note.txt" -o "$t/note" && [ -s "$t/note" ] && python3 -I -m py_compile "$t/py" && bash -n "$t/sh" &&
+          if curl -sSfL --retry 8 --retry-all-errors --retry-max-time 240 "$SRC/keepfix.py" -o "$t/py" && curl -sSfL --retry 8 --retry-all-errors --retry-max-time 240 "$SRC/keepfix.sh" -o "$t/sh" &&
+             curl -sSfL --retry 8 --retry-all-errors --retry-max-time 240 "$SRC/keepfix-note.txt" -o "$t/note" && [ -s "$t/note" ] && python3 -I -m py_compile "$t/py" && bash -n "$t/sh" &&
              sudo install -o root -g root -m 0444 "$t/py" $l/tc-keepfix.py && sudo install -o root -g root -m 0555 "$t/sh" $l/tc-keepfix.sh &&
              sudo install -o root -g root -m 0444 "$t/note" $l/tc-keepfix-note.txt && sudo touch $l/tc-keepfix.sh.ok; then
             echo "tc-worker: kept repairs: program installed ($(sha256sum < "$t/py" | cut -c1-12), note $(wc -l < "$t/note") lines)"
@@ -294,20 +294,20 @@ jobs:
           SRC: https://raw.githubusercontent.com/${{ github.repository }}/${{ github.sha }}/worker
         run: |
           mkdir -p "$RUNNER_TEMP/worker" && cd "$RUNNER_TEMP/worker"
-          curl -sSfL --retry 3 "$SRC/proof-note.txt" -o proof-note.txt
+          curl -sSfL --retry 8 --retry-all-errors --retry-max-time 240 "$SRC/proof-note.txt" -o proof-note.txt
       # Trial (input page): the program, its wrapper and the note, fixed at this commit. They belong to root from here on,
       # like the copy of the build files: no later process of this job's user, and so no agent, can change what a later
       # repair of this machine runs or reads as its note. If anything fails the mark is not set and every repair runs as always.
       - name: Repair page (program)
         if: ${{ inputs.page && inputs.kind == 'fix' }}
         continue-on-error: true
-        timeout-minutes: 3
+        timeout-minutes: 6
         env:
           SRC: https://raw.githubusercontent.com/${{ github.repository }}/${{ github.sha }}/worker
         run: |
           l=/usr/local/lib; t="$RUNNER_TEMP/page-src"; mkdir -p "$t"
-          if curl -sSfL --retry 3 "$SRC/repair-page.py" -o "$t/py" && curl -sSfL --retry 3 "$SRC/repair-page.sh" -o "$t/sh" &&
-             curl -sSfL --retry 3 "$SRC/repair-page-note.txt" -o "$t/note" && [ -s "$t/note" ] && python3 -I -m py_compile "$t/py" && bash -n "$t/sh" &&
+          if curl -sSfL --retry 8 --retry-all-errors --retry-max-time 240 "$SRC/repair-page.py" -o "$t/py" && curl -sSfL --retry 8 --retry-all-errors --retry-max-time 240 "$SRC/repair-page.sh" -o "$t/sh" &&
+             curl -sSfL --retry 8 --retry-all-errors --retry-max-time 240 "$SRC/repair-page-note.txt" -o "$t/note" && [ -s "$t/note" ] && python3 -I -m py_compile "$t/py" && bash -n "$t/sh" &&
              sudo install -o root -g root -m 0444 "$t/py" $l/tc-repair-page.py && sudo install -o root -g root -m 0555 "$t/sh" $l/tc-repair-page.sh &&
              sudo install -o root -g root -m 0444 "$t/note" $l/tc-repair-page-note.txt && sudo touch $l/tc-repair-page.ok; then
             echo "tc-worker: repair page program installed ($(sha256sum < "$t/py" | cut -c1-12), note $(wc -l < "$t/note") lines)"
@@ -387,19 +387,24 @@ jobs:
           rm -rf "$HOME/.local/share/tauceti/state/$w" "$t"
           [ $bad = 0 ] && echo "tc-worker: repair page test passed: one page with its note, six fallbacks without" || exit 1
       # Memory guard (worker/memguard.py, fixed at this commit): as root, in its own session, beside the round. 28 Dec 2026:
-      # five machines were lost from outside when the free memory fell from over 11 GB to nothing within seconds during the
-      # official full local verification. Under 4 GB free it notes the ten biggest processes in the private report repository
-      # (killed/<run>.txt on branch live; no file while nothing happens), under 1.5 GB it ends the biggest Lean process: that
-      # check fails and is repeated instead of both lanes being lost. It never touches the official worker or what it checks;
-      # its one state line goes into the 5-minute status report. No guard = the round runs as always, with a warning.
+      # five machines were lost from outside when their memory ran out: `lake build` of one lane compiled several huge files
+      # of the library at the same time (5-7 GB each). The guard lets huge compilations run one after the other on the
+      # machine, across both lanes (a `lean` is paused at its start and continued when the one before it has ended; nothing
+      # of its result changes). Under 4 GB free it notes the ten biggest processes in the private report repository
+      # (killed/<run>.txt on branch live; no file while nothing happens); under 1.5 GB, as the last resort, it ends the
+      # biggest Lean process: that check fails instead of both lanes being lost. 8 GB more swap give paused compilations
+      # room, if the disk has 60 GB or more free. It never touches the official worker or what it checks; its one state
+      # line goes into the 5-minute status report. No guard = the round runs as always, with a warning.
       - name: Memory guard
         continue-on-error: true
-        timeout-minutes: 2
+        timeout-minutes: 6
         env:
           SRC: https://raw.githubusercontent.com/${{ github.repository }}/${{ github.sha }}/worker/memguard.py
         run: |
           t="$RUNNER_TEMP/memguard.py"; l=/usr/local/lib/tc-memguard.py
-          if curl -sSfL --retry 3 "$SRC" -o "$t" && python3 -I "$t" --selftest > /dev/null &&
+          if [ "$(df --output=avail -m / | tail -1 | tr -d ' ')" -ge 60000 ] && sudo -n fallocate -l 8G /tc-swap && sudo -n chmod 600 /tc-swap &&
+             sudo -n mkswap /tc-swap > /dev/null 2>&1 && sudo -n swapon /tc-swap; then :; else sudo -n rm -f /tc-swap || true; fi
+          if curl -sSfL --retry 8 --retry-all-errors --retry-max-time 240 "$SRC" -o "$t" && python3 -I "$t" --selftest > /dev/null &&
              sudo -n install -o root -g root -m 0444 "$t" $l &&
              { gh auth token 2> /dev/null || echo; } | sudo -n env -i python3 -I $l start "$GITHUB_RUN_ID" journeyseeker29-dotcom/tc-run-reports > /dev/null 2>&1 &&
              sleep 2 && grep -q '^guard on ' /run/tc-memguard/state; then
