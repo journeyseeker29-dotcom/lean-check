@@ -2,7 +2,7 @@
 <!-- tauceti-targets:v1 -->
 <!-- fingerprint-rule: 1 -->
 
-Goal: the generalized Riemann hypothesis for Dirichlet L-functions, along the roadmaps LFunctions and ShortGRH. The sections below are open on the main branch, rest only on results that are already there, and do not depend on each other. Parts of some sections are already on the main branch: prove only what is missing there.
+Goal: the generalized Riemann hypothesis for Dirichlet L-functions, along the roadmap ShortGRH. The sections below are open on the main branch, rest only on results that are already there, and do not depend on each other. Parts of some sections are already on the main branch: prove only what is missing there. For §10.6 of IdelicReciprocityCountsAndCyclotomicClassGroups: part (c) is on the main branch; the detecting points of its §2.3 (f) are not, and are to be proved along with parts (a) and (b).
 
 ## ShortGRH
 
@@ -15,7 +15,4 @@ Goal: the generalized Riemann hypothesis for Dirichlet L-functions, along the ro
 - [ ] `AbelianSchemesWithThetaStructuresAndTheirCohomology.6.5` — §6.5 Ideals cut out by points, and flat closures (fp: 683bd4d9a703; needs: none)
 - [ ] `CompositeThetaLiftsAndShortForms.1.6` — §1.6 An invariant average on polynomials in the entries of a matrix (fp: 033fb819c4a7; needs: none)
 - [ ] `IdelicReciprocityCountsAndCyclotomicClassGroups.10.5` — §10.5 Reciprocity at auxiliary primes; annihilation and detection of odd components (fp: 09f1fe5d9ee2; needs: none)
-
-## LFunctions
-
-- [ ] `LFunctions.6.8` — §6.8 The twisted theta series and the Mellin kernel (fp: 480e40f3352a; needs: none)
+- [ ] `IdelicReciprocityCountsAndCyclotomicClassGroups.10.6` — §10.6 Few elements detect the classes unramified outside ℓ (serves: CongruencesOfTwistedThetaLifts; fp: 95adef7c39a0; needs: none)
