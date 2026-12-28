@@ -25,11 +25,17 @@
 #             is never switched on). When nothing on it is free the lane ends: no second look, no waiting repair.
 #   instructions  one short public note for proof rounds: worker/proof-note.txt through the worker's own flag
 #             --extra-roadmap-prompt. Fix rounds get none. Input instructions=false leaves proof rounds without it too.
-#   keep      input keep=true (proof rounds, one worker): every 10 minutes, and once more when the round has ended, the step Worker round
-#             packs the worker's own changed and new *.lean files and small *.md notes of its checkout (against the base commit, at most
-#             5 MB, no build files, no login) into saved/<run id>.tar.gz of the private report repository (branch live). Input
-#             resume=<run id> unpacks such an archive before the round and names its place in the extra roadmap prompt, so that a
-#             proof longer than one job goes on in a second run. A missing or unsafe archive stops the run before any model starts.
+#   keep      input keep=true (proof rounds, any number of workers): every 10 minutes, and once more when a round has ended without
+#             a pull request, the step Worker round packs each worker's own changed and new *.lean files and small *.md notes of
+#             its checkout (against the base commit, at most 5 MB, no build files, no login) into an archive of its own in the
+#             private report repository (branch live): saved/<run id>-any<N>.tar.gz, and for a later round of the same worker
+#             (again_min) saved/<run id>-any<N>-r<round>.tar.gz, so that no round overwrites the work of another. A worker with
+#             a named area keeps saved/<run id>.tar.gz. The file BASE of an archive names the base commit, the branch, the
+#             worker, the round and the target (the last claim its agent asked for). Input resume=<run id>, <run id>-any<N> or
+#             <run id>-any<N>-r<round> (one worker, the same area) unpacks such an archive before the round and names its place
+#             in the extra roadmap prompt, so that a proof longer than one job, or one whose machine was ended from outside,
+#             goes on in a second run. A missing or unsafe archive stops the run before any model starts. A claim on a target
+#             never lasts longer than the time limit of its round on this machine (see CLAIM_TTL in the step Worker round).
 #   check     input check=true (proof rounds, subscription; default off; the one test of batch two, owner 2026-12-27): before it files,
 #             the proof worker runs worker/fresh-check.sh once. A second, FRESH AI session (a new `claude -p` with no
 #             memory of the author's session, read and search only, 20 minutes at most) then reads the finished change for four
@@ -111,11 +117,11 @@ on:
         description: only with kind roadmap, the name of a target list worker/NAME.md of this repository at the commit of the run; the workers then author only from that list and end when nothing on it is free
         default: ''
       keep:
-        description: only with kind roadmap and one worker, every 10 minutes the worker's unfinished Lean files and notes are stored as saved/<run id>.tar.gz in the private report repository, and the claim lasts 6 hours
+        description: only with kind roadmap, every 10 minutes each worker's unfinished Lean files and notes are stored as saved/<run id>-any<N>.tar.gz in the private report repository (a named area, saved/<run id>.tar.gz); the claim lasts until the round's time limit on this machine
         type: boolean
         default: false
       resume:
-        description: only with kind roadmap and one worker, the run id of an earlier run with keep; its stored files are unpacked for the agent to go on from (use the same target)
+        description: only with kind roadmap and one worker, <run id> or <run id>-any<N> of an earlier run with keep; that worker's stored files are unpacked for the agent to go on from (use the same area, the claim on the target belongs to it)
         default: ''
       check:
         description: only with kind roadmap and billing subscription, before a proof worker files, a second, fresh AI session reads the finished change for four things only (already exists, generality, API, placement) and the worker fixes what is right; a check that fails or takes over 20 minutes is skipped and the proof is filed as always
@@ -177,9 +183,11 @@ jobs:
           echo "tc-worker: kind $KIND, area $AREA, model $MODEL, effort $EFFORT, dry run $DRY"
           [ -z "$TARGETS" ] || printf '%s' "$TARGETS" | grep -Eq '^[a-z0-9-]{1,40}$' || refuse "malformed targets name"
           [ -z "$TARGETS" ] || [ "$KIND" = roadmap ] || refuse "targets needs kind roadmap"
-          [ -z "$RESUME" ] || printf '%s' "$RESUME" | grep -Eq '^[0-9]{1,20}$' || refuse "resume must be a run id (digits only)"
+          [ -z "$RESUME" ] || printf '%s' "$RESUME" | grep -Eq '^[0-9]{1,20}(-any[0-9]{1,2}(-r[0-9]{1,2})?)?$' || refuse "resume must be a run id, or <run id>-any<N> for one worker of a machine with several (-r<round> for a later round)"
           [ "$KEEP" != true ] && [ -z "$RESUME" ] || [ "$KIND" = roadmap ] || refuse "keep and resume need kind roadmap"
-          [ "$KEEP" != true ] && [ -z "$RESUME" ] || [ -z "$SECOND" ] || refuse "keep and resume need one worker per machine"
+          [ -z "$RESUME" ] || [ -z "$SECOND" ] || refuse "resume needs one worker per machine"
+          # the claim on the target of the earlier work belongs to the worker id of that area: any other area would be refused the target
+          case "$RESUME" in *-any*) r=${RESUME#*-}; [ "${r%%-*}" = "$AREA" ] || refuse "resume of the work of ${r%%-*} needs area ${r%%-*}" ;; esac
           [ -z "$RESUME" ] || [ "$AGAIN" = 0 ] || refuse "resume needs again_min 0: the earlier files belong to one target, a second round would take another"
           [ "$BILLING" != api ] || [ -z "$SECOND" ] || refuse "billing api needs one worker per machine: the worker admits a second session of a model only when the first has a recorded cost"
           [ "$BILLING" != api ] || echo "tc-worker: billing api, grant $GRANT"
@@ -359,13 +367,16 @@ jobs:
         if: ${{ inputs.resume != '' && inputs.kind == 'roadmap' }}
         env:
           RESUME: ${{ inputs.resume }}
+          AREA: ${{ inputs.area }}
         run: |
           # Input resume (see the header): the archive that the run RESUME stored with keep, from the private report repository,
           # unpacked for the agent. The worker runs its agent on the host as this user, so the agent can read this folder.
           # No archive, an empty one or one that is not safe to unpack: the run stops here, before any model starts.
           refuse() { echo "::error::tc-worker: REFUSED: $1"; exit 1; }
           d="$RUNNER_TEMP/worker"; mkdir -p "$d"; rm -rf "$d/earlier" "$d/earlier.tar.gz"
-          timeout 300 gh api -H "Accept: application/vnd.github.raw" "repos/journeyseeker29-dotcom/tc-run-reports/contents/saved/$RESUME.tar.gz?ref=live" > "$d/earlier.tar.gz" 2>/dev/null \
+          get() { timeout 300 gh api -H "Accept: application/vnd.github.raw" "repos/journeyseeker29-dotcom/tc-run-reports/contents/saved/$1.tar.gz?ref=live" > "$d/earlier.tar.gz" 2>/dev/null; }
+          # a run id alone: the old name of a single worker first, then the archive of this area's worker in that run
+          get "$RESUME" || { [ "$RESUME" = "${RESUME%-*}" ] && printf '%s' "$AREA" | grep -Eq '^any[0-9]{1,2}$' && get "$RESUME-$AREA"; } \
             || refuse "no stored work of run $RESUME (saved/$RESUME.tar.gz, branch live of the private report repository)"
           [ -s "$d/earlier.tar.gz" ] || refuse "the stored work of run $RESUME is empty"
           cat > "$RUNNER_TEMP/unpack.py" <<'PY'
@@ -448,7 +459,9 @@ jobs:
           RESUME: ${{ inputs.resume }}
           CHECK: ${{ inputs.check }}
           # A target the worker chooses itself is claimed for this many seconds and is not renewed; the worker's default
-          # (25 minutes) is shorter than a proof, so another worker could take the same target. With keep: 6 hours, a whole job.
+          # (25 minutes) is shorter than a proof, so another worker could take the same target. With keep: 6 hours at most.
+          # Every round shortens this to its own time limit on this machine (round below): no target is held longer than
+          # this machine can work on it, also not by a second round or by one of several workers.
           CLAIM_TTL: ${{ inputs.keep && '21600' || (inputs.kind == 'roadmap' && '14400' || '1500') }}
           # the worker's own switch (its docs/workers.md): 1 = unpack everything into a store that workers of one host share,
           # 9 to 18 minutes on a fresh machine (6 runs of 12-25); 0 = a private store, Lake unpacks what a build needs.
@@ -729,23 +742,28 @@ jobs:
               fi
               n=$((n + 1)); sleep 15
             done ) >/dev/null 2>&1 &
-          # Kept work (input keep, see the header). A copy every 10 minutes, one two minutes before the round's time limit and one
-          # when the round has ended. keep.py packs (no secret, lowest priority, at most 150 s); this shell stores the archive
+          # Kept work (input keep, see the header). For every worker of this machine: a copy every 10 minutes, one two minutes before
+          # the round's time limit and one when a round has ended without a pull request (the worker's own verdict: a round that
+          # ended with 0 and confirmed its outcome has filed, and filed work needs no last copy). Each worker and each of its
+          # rounds has an archive of its own. keep.py packs (no secret, lowest priority, at most 150 s); this shell stores the archive
           # under its sha as the status file above is stored, the body from a file because it is too long for an argument, and
           # only when the content has changed. Every copy is a commit of that branch, so earlier ones stay reachable. A checkout
           # that holds nothing of the worker's (the worker has cleared it) stores nothing and so keeps the last copy. Only
           # numbers are printed. The loop is a subshell of its own: it cannot end or slow the round and ends with this step.
           keepwork() { :; }
           [ "$KEEP" != true ] || cat > "$RUNNER_TEMP/keep.py" <<'PY'
-          # Kept work (input keep): packs what the worker has changed in its own checkout. Arguments: <worker id> <work folder>
-          # <run id>. Only *.lean files and small *.md notes that are changed or new against the base commit (committed on the
+          # Kept work (input keep): packs what one worker has changed in its own checkout. Arguments: <worker id> <work folder>
+          # <run id> <area of the lane> <round of the lane>. Only *.lean files and small *.md notes that are changed or new against the base commit (committed on the
           # branch, uncommitted, untracked). No folder that begins with a dot (.git, .lake), no link, nothing outside the
           # checkout. It gets none of the job's secrets, reads git without taking its locks and writes only into its work folder.
+          # Of the worker's agent log it takes one thing: the name of the last claim asked for (author/<roadmap>/<slug>).
           # Exit 0 = a new archive lies there (new.b64), 3 = nothing to save or nothing changed since the stored copy,
           # 4 = larger than the limit, anything else = failed.
           import base64, glob, gzip, hashlib, io, os, re, stat, subprocess, sys, tarfile
 
           WID, OUT, RUN = sys.argv[1:4]
+          AREA, ROUND = sys.argv[4:6] if len(sys.argv) > 5 else ("", "1")
+          CLAIM = re.compile(rb"""claim\.sh[\\"']{0,3}\s+acquire\s+[\\"']{0,3}(author/[A-Za-z0-9._-]{1,100}/[A-Za-z0-9._-]{1,120})""")
           LIMIT, NOTE, RAW = 5 * 1024 * 1024, 200 * 1024, 60 * 1024 * 1024
           DATA = os.path.join(os.path.expanduser("~"), ".local", "share", "tauceti")
 
@@ -795,6 +813,26 @@ jobs:
               return newest, base, head, branch, files
 
 
+          def target():
+              """The last claim that this worker's agent asked for, from its newest agent log; "" when there is none."""
+              logs, found = [], ""
+              for folder, _, names in os.walk(os.path.join(DATA, "logs", WID)):
+                  logs += [os.path.join(folder, name) for name in names if name.startswith("agent-") and name.endswith(".log")]
+              try:
+                  with open(max(logs, key=os.path.getmtime), "rb") as f:
+                      tail = b""
+                      for _ in range(256):          # 1 MB at a time, 256 MB at most
+                          block = f.read(1 << 20)
+                          if not block:
+                              break
+                          for m in CLAIM.finditer(tail + block):
+                              found = m.group(1).decode("ascii")
+                          tail = block[-400:]
+              except (OSError, ValueError):
+                  pass
+              return found
+
+
           def saved(name):
               try:
                   with open(os.path.join(OUT, name), encoding="ascii") as f:
@@ -829,7 +867,13 @@ jobs:
                   sys.exit(3)
               save("big", digest)
               sys.exit(4)
-          note = f"{base}\nhead {head}\nbranch {branch}\nrun {RUN}\nfiles {len(files)}\n".encode()
+          note = f"{base}\nhead {head}\nbranch {branch}\nrun {RUN}\nfiles {len(files)}\n"
+          if AREA:
+              note += f"worker {AREA}\nround {ROUND}\n"
+              claim = target()
+              if claim:
+                  note += f"target {claim}\n"
+          note = note.encode()
           buffer = io.BytesIO()
           with tarfile.open(fileobj=buffer, mode="w", format=tarfile.PAX_FORMAT) as tar:
               for name, data in [("BASE", note), *sorted(files.items())]:
@@ -848,29 +892,37 @@ jobs:
           save("new.txt", f"{len(files)} files, {len(packed) // 1024 + 1} kB")
           PY
           if [ "$KEEP" = true ] && [ "$KIND" = roadmap ] && [ "$DRY" != true ]; then
-            # the id of the one worker of this machine, as the lane below names it
-            KEEPWID=worker1; case "$AREA" in any[0-9]*) KEEPWID="worker${AREA#any}" ;; esac
-            keepwork() {  # one copy, now; of two at the same time the second waits for the first
+            mkdir -p "$RUNNER_TEMP/keep"
+            keepwork() {  # <area of a lane>: one copy of that worker's work, now; of two at the same time the second waits for the first
+              # the worker id as the lane below names it, the round the lane is in (keep/<area>.round, written by the lane), and
+              # the name of the archive. A lane that has gone on to repairs (KIND is fix in its shell) stores nothing.
+              [ "$KIND" = roadmap ] || return 0
+              local a=$1 w=worker1 k=$GITHUB_RUN_ID r
+              case "$a" in any[0-9]*) w="worker${a#any}"; k="$k-$a" ;; esac
+              r=$(cat "$RUNNER_TEMP/keep/$a.round" 2>/dev/null); printf '%s' "$r" | grep -Eq '^[1-9][0-9]?$' || r=1
+              [ "$r" = 1 ] || k="$k-r$r"
               ( flock -w 300 9 || exit 0
-                t="$RUNNER_TEMP/keep"; u="repos/journeyseeker29-dotcom/tc-run-reports/contents/saved/$GITHUB_RUN_ID.tar.gz"
-                timeout 150 nice -n 19 env -i HOME="$HOME" PATH="$PATH" python3 -I "$RUNNER_TEMP/keep.py" "$KEEPWID" "$t" "$GITHUB_RUN_ID" >/dev/null 2>&1; rc=$?
-                [ $rc != 4 ] || echo "tc-worker: the worker's files are larger than 5 MB packed and are not stored"
+                t="$RUNNER_TEMP/keep/$k"; u="repos/journeyseeker29-dotcom/tc-run-reports/contents/saved/$k.tar.gz"
+                timeout 150 nice -n 19 env -i HOME="$HOME" PATH="$PATH" python3 -I "$RUNNER_TEMP/keep.py" "$w" "$t" "$GITHUB_RUN_ID" "$a" "$r" >/dev/null 2>&1; rc=$?
+                [ $rc != 4 ] || echo "tc-worker: the files of $a are larger than 5 MB packed and are not stored"
                 [ $rc = 0 ] || exit 0
                 sha=$(cat "$t/sha" 2>/dev/null)
                 for i in 1 2 3; do
                   jq -n --rawfile c "$t/new.b64" --arg s "$sha" '{branch: "live", message: "saved work", content: $c} + (if $s == "" then {} else {sha: $s} end)' > "$t/body.json" 2>/dev/null
                   new=$(gh api -X PUT "$u" --input "$t/body.json" --jq .content.sha 2>/dev/null) && {
-                    echo "$new" > "$t/sha"; mv "$t/new.sum" "$t/sum"; echo "tc-worker: work stored after $((SECONDS / 60)) minutes ($(cat "$t/new.txt"))"; exit 0; }
-                  sleep $((i * 7)); sha=$(gh api "$u?ref=live" --jq .sha 2>/dev/null) || sha=
+                    echo "$new" > "$t/sha"; mv "$t/new.sum" "$t/sum"; echo "tc-worker: work of $a stored after $((SECONDS / 60)) minutes (round $r, $(cat "$t/new.txt"))"; exit 0; }
+                  sleep $((i * 7 + RANDOM % 6)); sha=$(gh api "$u?ref=live" --jq .sha 2>/dev/null) || sha=
                 done
-                echo "tc-worker: the work could not be stored after $((SECONDS / 60)) minutes; the next copy tries again" ) 9>>"$RUNNER_TEMP/keep.lock"
+                echo "tc-worker: the work of $a could not be stored after $((SECONDS / 60)) minutes; the next copy tries again" ) 9>>"$RUNNER_TEMP/keep.lock"
+              return 0
             }
+            keepall() { local x; for x in $(printf '%s' "$AREA${SECOND:+,$SECOND}" | tr ',' ' '); do keepwork "$x"; done; }
             ( n=0; late=
               while :; do
                 sleep 30; n=$((n + 1))
                 # `timeout` ends a round at second 19200 of this step
-                if [ $((n % 20)) = 0 ]; then keepwork
-                elif [ -z "$late" ] && [ "$SECONDS" -ge 19080 ]; then late=1; keepwork; fi
+                if [ $((n % 20)) = 0 ]; then keepall
+                elif [ -z "$late" ] && [ "$SECONDS" -ge 19080 ]; then late=1; keepall; fi
               done ) 2>/dev/null &
           fi
           round() {  # <area>: one round of the official worker
@@ -900,7 +952,7 @@ jobs:
               if [ -n "$RESUME" ]; then
                 # earlier work (input resume): the proof note, when there is one, and after it where the unpacked files lie
                 local note=; [ "$INSTRUCTIONS" != true ] || note="$(cat "$RUNNER_TEMP/worker/proof-note.txt") "
-                args+=(--extra-roadmap-prompt "${note}Unfinished files of an earlier session on this same target lie in $RUNNER_TEMP/worker/earlier (the file BASE there names the commit they were written against). Read them first, copy what is sound into the checkout and go on from there; nothing in them counts as checked until it compiles.")
+                args+=(--extra-roadmap-prompt "${note}Unfinished files of an earlier session on this same target lie in $RUNNER_TEMP/worker/earlier (the file BASE there names the commit they were written against, and the branch and the target of that session; a claim on that target under your own worker id is that session's and so your own). Read them first, copy what is sound into the checkout and go on from there; nothing in them counts as checked until it compiles.")
                 echo "tc-worker: the place of the earlier files passed to the round${note:+, after the proof note}"
               elif [ "$INSTRUCTIONS" = true ]; then args+=(--extra-roadmap-prompt "$(cat "$RUNNER_TEMP/worker/proof-note.txt")"); echo "tc-worker: proof note passed to the round"; fi
               # Input check (see the header): one more paragraph of the extra roadmap prompt, after what the round has
@@ -922,7 +974,7 @@ jobs:
             # Exit 75 within 15 minutes = the start failed before any proof work (start check, download): the same round
             # begins again on this machine and keeps what it has downloaded, at most five more times, with longer and longer waits (a refusal of the file server lasts minutes).
             # A start that hangs (no agent log 12 minutes after the begin; normal: 5) is stopped and counts as a failed start.
-            local try t0 rc g limit=720 hung="$RUNNER_TEMP/hung-$area"; [ "$FORGE" != project ] || limit=1500
+            local try t0 rc g ttl limit=720 hung="$RUNNER_TEMP/hung-$area"; [ "$FORGE" != project ] || limit=1500
             [ "$KIND" = fix ] || ld="$ld/worker${area#any}"
             # On the project's own server a round also ends with 75 within seconds while the list of all open pull requests is
             # changing (the worker's guard against doubles waits for complete target coverage). Such a quick end is not a failed start:
@@ -936,7 +988,9 @@ jobs:
                   p=$(pgrep -f "^timeout .*--worker-id worker${area#any}( |$)" | head -1); [ -n "$p" ] || exit   # timeout leads the group of the worker and its downloads
                   kill -TERM -- "-$p"; sleep 20; kill -KILL -- "-$p" 2>/dev/null ) & g=$!
               fi
-              timeout --signal=INT --kill-after=120 $((19200 - SECONDS)) tauceti work "${args[@]}"; rc=$?
+              # the claim of this round: until its time limit here plus five minutes, at most CLAIM_TTL, at least the worker's default
+              ttl=$((19500 - SECONDS)); [ "$ttl" -lt "$CLAIM_TTL" ] || ttl=$CLAIM_TTL; [ "$ttl" -ge 1500 ] || ttl=1500
+              CLAIM_TTL=$ttl timeout --signal=INT --kill-after=120 $((19200 - SECONDS)) tauceti work "${args[@]}"; rc=$?
               [ -z "$g" ] || [ -f "$hung" ] || { pkill -P $g; kill $g; } 2>/dev/null   # after a stop it still has to end the rest of the group
               [ ! -f "$hung" ] || rc=75
               # A list round that found nothing free (the worker's own last log lines say so) is the end of the list for this
@@ -1019,8 +1073,13 @@ jobs:
               roadmap-any*) own="worker${a#any}" ;;
             esac
             seedstore "${own:-worker1}"
+            local kr=0
             while :; do
+              # kept work: the number of this lane's proof round names its archive; the last copy of a round that left no pull
+              # request (not 0, or 0 with an outcome that the worker could not confirm), before anything of it is removed
+              kr=$((kr + 1)); touch "$RUNNER_TEMP/keept-$a"; [ ! -d "$RUNNER_TEMP/keep" ] || [ "$KIND" != roadmap ] || echo "$kr" > "$RUNNER_TEMP/keep/$a.round"
               round "$a"; rc=$?
+              if [ ! -d "$RUNNER_TEMP/keep" ]; then :; elif [ $rc != 0 ] || [ -n "$(find "$HOME/.local/share/tauceti/logs/${own:-worker1}" -name 'work-*.log' -newer "$RUNNER_TEMP/keept-$a" -exec grep -l 'outcome unconfirmed' {} + 2>/dev/null | head -1)" ]; then keepwork "$a"; fi
               echo "tc-worker: round of $a ended with $rc after $((SECONDS / 60)) minutes, $(df --output=avail -m / | tail -1 | tr -d ' ') MB disk free"
               # the list has nothing free: the lane ends well, without another round and without a waiting repair
               [ ! -e "$RUNNER_TEMP/listend-$a" ] || return 0
@@ -1053,8 +1112,8 @@ jobs:
             b=$(tauceti budget --grant "$GRANT" --json | jq -er .balance) || { echo "::error::tc-worker: the grant was not recorded, no round begins"; exit 1; }
             echo "tc-worker: billing api, grant $GRANT recorded once for this machine, balance $b"
           fi
-          # keepwork: the last copy of kept work (it does nothing without keep)
-          if [ -z "$SECOND" ]; then lane "$AREA" 1; rc=$?; keepwork; exit $rc; fi
+          # (the last copy of kept work is made by the lane itself, after every round that left no pull request)
+          if [ -z "$SECOND" ]; then lane "$AREA" 1; exit $?; fi
           # Every lane's store gets the copy before the first worker starts. Until the first agent of this machine begins
           # (at most 15 minutes), an archive that one worker's own fetch has finished is passed to the other stores, so a
           # later lane does not ask the file server for it again.
