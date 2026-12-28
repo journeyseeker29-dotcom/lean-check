@@ -82,7 +82,7 @@ on:
 permissions:
   contents: read
 concurrency:
-  group: tc-verify-${{ inputs.mode }}-${{ inputs.repo }}-${{ inputs.pr }}
+  group: tc-verify-memtest-${{ inputs.pr }}
   cancel-in-progress: true
 jobs:
   verify:
@@ -390,6 +390,7 @@ jobs:
           st=""; why=""
           finish() {               # every way out of this step
             rc=$?; trap - EXIT; trap '' TERM INT; set +e
+            sleep 3   # TEST ONLY: the sampler prints its two summaries
             [ -n "$st" ] || { st=incomplete; why="the step ended early (exit $rc) without a verdict"; }
             # Free space at the end, however the step ends: the disk and, where it is one, the compressed build folder.
             df -h / "$RUNNER_TEMP/TauCeti/.lake/build" 2> /dev/null | sed 1d | awk '!seen[$0]++' | sed 's/^/tc-verify: disk at the end | /'
@@ -429,6 +430,8 @@ jobs:
           # Own session, so that a too-big stop ends the verifier together with every lake and lean child.
           setsid tauceti verify --stage all --lazy-build --base "$BASE" --json > "$RUNNER_TEMP/verify.json" 2> "$err" &
           vpid=$!
+          # TEST ONLY (branch killed-rec-test): memory sampler, public numbers only
+          curl -sSfL --retry 3 "https://raw.githubusercontent.com/${{ github.repository }}/${{ github.sha }}/worker/test/memsample.py" -o "$RUNNER_TEMP/memsample.py" && nice -n 5 python3 -I "$RUNNER_TEMP/memsample.py" "$vpid" &
           tail -n +1 -f --pid="$vpid" "$err" | LC_ALL=C sed -u -E 's/^(.{2000}).+$/\1 ... (line cut)/' &
           tpid=$!
           rb=$(python3 -I - "$BASE" "$HEAD" <<'PY' || true
