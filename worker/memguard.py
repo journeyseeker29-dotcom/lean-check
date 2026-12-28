@@ -31,13 +31,16 @@ NOTE_MB, KILL_MB, MIN_VICTIM_MB, KILL_GAP_S, NOTE_GAP_S, MAX_SENDS = 4000, 1500,
 STATE_DIR = "/run/tc-memguard"
 PROTECT = ("Runner.Listener", "Runner.Worker", "provjobd", "hosted-compute-agent")
 LANE = re.compile(r"\b(worker\d+|any\d+|fix\d+)\b")
+CHECKER = re.compile(r"[0-9a-f]{64}")
 SECRET = re.compile(r"gh[opsu]_\w+|github_pat_\w+|sk-ant-[\w-]+|[A-Za-z0-9_\-+=%]{24,}")
 
 
 def family(name, exe, argv0=""):
     "is this a process of the Lean family (pure)? name = file name of the program"
-    return (name in ("lean", "lake", "leanc") or "/.elan/toolchains/" in exe or "/.cache/tauceti/local-" in exe
-            or "/.cache/tauceti/local-" in argv0)
+    # the verifier's native checkers (lint, axioms) are files named by 64 hex digits: ~/.cache/tauceti/local-lint/<key>,
+    # inside the official worker's sandbox /opt/local-lint-cache/<key> and /opt/local-axioms-cache/<key>
+    return (name in ("lean", "lake", "leanc") or "/.elan/toolchains/" in exe or CHECKER.fullmatch(name) is not None
+            or "/.cache/tauceti/local-" in exe or "/.cache/tauceti/local-" in argv0)
 
 
 def clean(text, limit=110):
@@ -220,6 +223,8 @@ def selftest():
     assert pick([p for p in procs if p["pid"] != 11])["pid"] == 15, "the verifier's native checker counts as Lean family"
     assert pick([procs[0], procs[3], procs[4]]) is None, "nothing but small Lean processes: nothing is ended"
     assert pick([dict(procs[1], pid=1)]) is None
+    assert family("ab" * 32, "/opt/local-lint-cache/" + "ab" * 32) and family("cd" * 32, "/opt/local-axioms-cache/" + "cd" * 32), "the checkers inside the worker's sandbox"
+    assert not family("ab" * 31, "/opt/x/" + "ab" * 31) and not family("node", "/opt/local-lint-cache/node")
     assert procs[1]["lane"] == "worker82" and procs[1]["what"] == "TauCeti/Order/Thin.lean" and procs[2]["lane"] == "worker81"
     assert procs[0]["what"] == "" and "ghp_" not in "\n".join(table(procs)), "no arguments of other programs"
     assert "[cut]" in clean("lean --x=" + "Q" * 40) and "QQQQ" not in clean("lean --x=" + "Q" * 40)
