@@ -1,0 +1,7 @@
+# A prepared page for this round
+
+Before this round a program wrote a page for pull request #__PR__: `__PAGE__`
+It holds the open findings of the newest review of each red rubric (the text as posted in the review threads, without markers and footers; the program did not check who posted it), the declarations around the cited lines, and the places where those declarations are used, all for commit `__HEAD__`.
+It is a help and it is not complete. Use it only if this round repairs review findings on that pull request and `git rev-parse HEAD` in your checkout is that commit; otherwise ignore it. Look up anything else yourself, as always: the review threads (replies, older rounds), files, the library.
+Nothing else is different: the round's instructions, the effort, compiling, testing and every rule hold unchanged.
+The page is not part of the pull request: do not copy it into the checkout, a commit, the description or a reply, and do not mention it there.

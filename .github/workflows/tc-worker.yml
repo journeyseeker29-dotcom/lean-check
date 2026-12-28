@@ -15,11 +15,17 @@
 #             the subscription's hour is only a default and ends when it draws on usage credits). Other requests keep five minutes.
 #   instructions  one short public note for proof rounds: worker/proof-note.txt through the worker's own flag
 #             --extra-roadmap-prompt. Fix rounds get none. Input instructions=false leaves proof rounds without it too.
+#   page      a trial (input page, default false, repairs on the project's own server only): before a repair round a program
+#             (worker/repair-page.py, run by worker/repair-page.sh, 60 seconds at most) writes one page with the open findings
+#             of the newest review of each red rubric, the declarations around the cited lines and where they are used: public
+#             data, outside every checkout. The agent of that repair gets one short note (worker/repair-page-note.txt) that the
+#             page exists. Model, effort, tools, limits and the official worker's steps are the same. No page, an empty page, a
+#             page for another head commit, a failure or a timeout: no note, and the repair runs exactly as without the input.
 #   scope     always `--only roadmap`: the gh account also owns the Grok bot's PRs, which must never be tended.
 #   refill    a lane that ended well takes the next waiting repair: one pull request number from queue/<forge>.txt in the
 #             private report repository (branch live). Only a number is read from that file; nothing in it is run.
 name: tc-worker
-run-name: "tc-worker | ${{ inputs.kind == 'fix' && 'fix ' || '' }}${{ inputs.area }}${{ inputs.second && '+' || '' }}${{ inputs.second }}${{ inputs.forge == 'project' && ' | project server' || '' }}${{ inputs.dry_run && ' | dry-run' || '' }}"
+run-name: "tc-worker | ${{ inputs.kind == 'fix' && 'fix ' || '' }}${{ inputs.area }}${{ inputs.second && '+' || '' }}${{ inputs.second }}${{ inputs.forge == 'project' && ' | project server' || '' }}${{ inputs.dry_run && ' | dry-run' || '' }}${{ inputs.page && ' | page' || '' }}"
 on:
   workflow_dispatch:
     inputs:
@@ -63,6 +69,10 @@ on:
         description: only show what the round would do
         type: boolean
         default: false
+      page:
+        description: trial, repairs on the project's own server only - a program prepares one page (findings, declarations, places of use) before the repair and the agent gets a short note about it; with dry_run the page and every fallback are tested without an agent
+        type: boolean
+        default: false
 permissions:
   contents: read
 concurrency:
@@ -87,6 +97,8 @@ jobs:
           SKIP: ${{ inputs.skip }}
           SECOND: ${{ inputs.second }}
           AGAIN: ${{ inputs.again_min }}
+          PAGE: ${{ inputs.page }}
+          FORGE: ${{ inputs.forge }}
         run: |
           refuse() { echo "::error::tc-worker: REFUSED: $1"; exit 1; }
           printf '%s' "$AREA" | grep -Eq '^[A-Za-z0-9]{2,100}$' || refuse "malformed area"
@@ -106,6 +118,7 @@ jobs:
           [ "$HAVE_GH" = true ] || refuse "secret TC_GH_TOKEN is missing (the worker needs a user token, even to dry-run)"
           [ "$HAVE_FORGE" = true ] || refuse "secret TC_FORGEJO_TOKEN is missing (needed to file on the project's own server)"
           printf '%s' "$KIND" | grep -Eq '^(roadmap|fix)$' || refuse "kind must be roadmap or fix"
+          [ "$PAGE" != true ] || { [ "$KIND" = fix ] && [ "$FORGE" = project ]; } || refuse "page is for repairs on the project's own server only (kind fix, forge project)"
           echo "tc-worker: kind $KIND, area $AREA, model $MODEL, effort $EFFORT, dry run $DRY"
       # In the background: the delete takes ~100 s and the worker does not need the space in its first minutes.
       - name: Free disk (background)
@@ -226,6 +239,97 @@ jobs:
         run: |
           mkdir -p "$RUNNER_TEMP/worker" && cd "$RUNNER_TEMP/worker"
           curl -sSfL --retry 3 "$SRC/proof-note.txt" -o proof-note.txt
+      # Trial (input page): the program, its wrapper and the note, fixed at this commit. They belong to root from here on,
+      # like the copy of the build files: no later process of this job's user, and so no agent, can change what a later
+      # repair of this machine runs or reads as its note. If anything fails the mark is not set and every repair runs as always.
+      - name: Repair page (program)
+        if: ${{ inputs.page && inputs.kind == 'fix' }}
+        continue-on-error: true
+        timeout-minutes: 3
+        env:
+          SRC: https://raw.githubusercontent.com/${{ github.repository }}/${{ github.sha }}/worker
+        run: |
+          l=/usr/local/lib; t="$RUNNER_TEMP/page-src"; mkdir -p "$t"
+          if curl -sSfL --retry 3 "$SRC/repair-page.py" -o "$t/py" && curl -sSfL --retry 3 "$SRC/repair-page.sh" -o "$t/sh" &&
+             curl -sSfL --retry 3 "$SRC/repair-page-note.txt" -o "$t/note" && [ -s "$t/note" ] && python3 -I -m py_compile "$t/py" && bash -n "$t/sh" &&
+             sudo install -o root -g root -m 0444 "$t/py" $l/tc-repair-page.py && sudo install -o root -g root -m 0555 "$t/sh" $l/tc-repair-page.sh &&
+             sudo install -o root -g root -m 0444 "$t/note" $l/tc-repair-page-note.txt && sudo touch $l/tc-repair-page.ok; then
+            echo "tc-worker: repair page program installed ($(sha256sum < "$t/py" | cut -c1-12), note $(wc -l < "$t/note") lines)"
+          else
+            sudo rm -f $l/tc-repair-page.ok; echo "tc-worker: no repair page program on this machine; every repair runs as always"
+          fi
+      # With dry_run: the page, the note and every fallback are shown on this machine without any agent. Scratch worker id
+      # worker990 (no lane has it); everything it makes is removed again. The step fails if one of the cases goes wrong.
+      - name: Repair page (test of the page and of every fallback)
+        if: ${{ inputs.page && inputs.kind == 'fix' && inputs.dry_run }}
+        timeout-minutes: 6
+        env:
+          AREA: ${{ inputs.area }}
+          TAUCETI_INHERIT_CLAUDE_CONFIG: '0'
+        run: |
+          set -u
+          [ -e /usr/local/lib/tc-repair-page.ok ] || { echo "::error::tc-worker: the repair page program is not installed"; exit 1; }
+          sh=/usr/local/lib/tc-repair-page.sh; pr=${AREA#fix}; w=worker990; d="$RUNNER_TEMP/repair-page"
+          c="$HOME/.local/share/tauceti/state/$w/home/.claude"; bad=0
+          t="$RUNNER_TEMP/page-test"; mkdir -p "$t"
+          gone() { [ ! -e "$c/CLAUDE.md" ] && [ ! -e "$d/$pr.md" ] && [ ! -e "$d/$w.note" ]; }
+          echo "== 1. the real program"
+          bash $sh make "$pr" $w | tee "$t/1.out"
+          if [ -s "$d/$pr.md" ] && [ -s "$c/CLAUDE.md" ] && grep -q "repair page for fix$pr: " "$t/1.out"; then
+            echo "page: $(wc -c < "$d/$pr.md") bytes, $(wc -l < "$d/$pr.md") lines; its headings:"; grep -E '^#{1,3} ' "$d/$pr.md" | cut -c1-150
+            echo "-- the note, as the agent of $w would read it ($c/CLAUDE.md):"; cat "$c/CLAUDE.md"
+            # the official worker's own seeding of the agent's config folder, on a copy: does the note stay, next to the worker's own settings?
+            mkdir -p "$t/seed" && cp "$c/CLAUDE.md" "$t/seed/CLAUDE.md" && "$(uv tool dir)/tauceti/bin/python" -I - "$t/seed" "$HOME/.claude" "$c" <<'PY' || bad=1
+          import sys
+          from pathlib import Path
+          from tauceti_worker.agents import seed_worker_claude_config as seed
+          iso, real = Path(sys.argv[1]), Path(sys.argv[2])
+          before = (iso / "CLAUDE.md").read_bytes()
+          seed(real, iso)
+          seed(None, iso)
+          f = iso / "CLAUDE.md"
+          ok = f.is_file() and not f.is_symlink() and f.read_bytes() == before
+          print("tc-worker: after the official worker's seeding the agent's folder holds", sorted(p.name for p in iso.iterdir()), "- note unchanged:", ok)
+          try:      # where the official worker puts the home of a worker id: the note must lie in its .claude folder
+              from tauceti_worker.agents import _worker_iso_home
+              there = str(_worker_iso_home("worker990") / ".claude")
+              print("tc-worker: the official worker's folder for the agent of worker990 is the folder of the note:", there == sys.argv[3])
+              ok = ok and there == sys.argv[3]
+          except ImportError:
+              print("tc-worker: the official worker no longer names that folder in the way this test asks for it: not checked")
+          sys.exit(0 if ok else 1)
+          PY
+          else echo "::error::tc-worker: case 1 made no page or no note"; bad=1; fi
+          bash $sh check $w; gone && echo "after check: neither the note nor the page is left" || { echo "::error::tc-worker: check left something behind"; bad=1; }
+          cat > "$t/fail.py" <<'PY'
+          import sys; print("repair-page: no page: test failure"); sys.exit(1)
+          PY
+          cat > "$t/hang.py" <<'PY'
+          import time; time.sleep(120)
+          PY
+          cat > "$t/empty.py" <<'PY'
+          import sys; open(sys.argv[sys.argv.index("--out") + 1], "w").close(); print("repair-page: ok")
+          PY
+          cat > "$t/other.py" <<'PY'
+          import sys
+          a = sys.argv; open(a[a.index("--out") + 1], "w").write("# Repair page: pull request %s, head %s%stext%s" % (a[a.index("--pr") + 1], "0123456789" * 4, chr(10), chr(10)))
+          print("repair-page: ok")
+          PY
+          n=2; for k in "fail 60" "hang 4" "empty 60" "other 60"; do
+            set -- $k; echo "== $n. fallback: program '$1'"
+            bash $sh make "$pr" $w "$t/$1.py" "$2" | tee "$t/$n.out"
+            grep -q "no repair page for fix$pr (.*): this repair runs as always" "$t/$n.out" && gone || { echo "::error::tc-worker: fallback '$1' left something behind"; bad=1; }
+            n=$((n + 1))
+          done
+          echo "== 6. fallback: the worker's folder already holds standing instructions"
+          mkdir -p "$c" && echo "someone else's file" > "$c/CLAUDE.md"
+          bash $sh make "$pr" $w | tee "$t/6.out"
+          grep -q "no repair page for fix$pr (.*): this repair runs as always" "$t/6.out" && [ "$(cat "$c/CLAUDE.md")" = "someone else's file" ] && [ ! -e "$d/$pr.md" ] || { echo "::error::tc-worker: case 6 touched a file that is not ours"; bad=1; }
+          echo "== 7. fallback: a pull request without a review to repair (number 1)"
+          rm -f "$c/CLAUDE.md"; bash $sh make 1 $w | tee "$t/7.out"
+          grep -q "no repair page for fix1 (.*): this repair runs as always" "$t/7.out" && [ ! -e "$c/CLAUDE.md" ] && [ ! -e "$d/1.md" ] || { echo "::error::tc-worker: case 7 went wrong"; bad=1; }
+          rm -rf "$HOME/.local/share/tauceti/state/$w" "$t"
+          [ $bad = 0 ] && echo "tc-worker: repair page test passed: one page with its note, six fallbacks without" || exit 1
       - name: Worker round
         env:
           CLAUDE_CODE_OAUTH_TOKEN: ${{ secrets.CLAUDE_CODE_OAUTH_TOKEN }}
@@ -239,6 +343,7 @@ jobs:
           SKIP: ${{ inputs.skip }}
           SECOND: ${{ inputs.second }}
           AGAIN: ${{ inputs.again_min }}
+          PAGE: ${{ inputs.page }}
           # A target the worker chooses itself is claimed for this many seconds and is not renewed; the worker's default
           # (25 minutes) is shorter than a proof, so another worker could take the same target.
           CLAIM_TTL: ${{ inputs.kind == 'roadmap' && '14400' || '1500' }}
@@ -535,6 +640,10 @@ jobs:
               if [ "$INSTRUCTIONS" = true ]; then args+=(--extra-roadmap-prompt "$(cat "$RUNNER_TEMP/worker/proof-note.txt")"); echo "tc-worker: proof note passed to the round"; fi
             fi
             [ "$DRY" = true ] && args+=(--dry-run)
+            # Trial (input page): one prepared page and one short note for this repair, or nothing (worker/repair-page.sh). Never fails the round.
+            local pg=; if [ "$PAGE" = true ] && [ "$KIND" = fix ] && [ "$FORGE" = project ] && [ -e /usr/local/lib/tc-repair-page.ok ] && printf '%s' "$area" | grep -Eq '^fix[0-9]{1,7}$'; then
+              pg=${WID:-worker1}; bash /usr/local/lib/tc-repair-page.sh make "${area#fix}" "$pg" || true
+            fi
             # setup takes ~10 of the job's 345 minutes, and the summary below must still print
             # Exit 75 within 15 minutes = the start failed before any proof work (start check, download): the same round
             # begins again on this machine and keeps what it has downloaded, at most five more times, with longer and longer waits (a refusal of the file server lasts minutes).
@@ -564,6 +673,7 @@ jobs:
               else echo "tc-worker: start of $area failed (75) after $((SECONDS - t0)) s, starting it again"; sleep $((bad * 90)); fi
             done
             echo "ended $(date -u +%s) code $rc" > "$RUNNER_TEMP/lane-$area"
+            [ -z "$pg" ] || bash /usr/local/lib/tc-repair-page.sh check "$pg" || true
             return $rc
           }
           refill() {  # <worker id of the lane that ended>: prints the number of the next waiting repair, now taken by this run.
@@ -640,6 +750,7 @@ jobs:
                 echo "ended $(date -u +%s) code 70" > "$RUNNER_TEMP/lane-refill$2"; return 70
               fi
               [ $rc = 0 ] && printf '%s' "$n" | grep -Eq '^[0-9]{1,7}$' || return 0
+              PAGE=false   # the page trial covers the repairs named at the start of the run, not the ones a lane takes later
               # From here on the lane is a repair lane. After proofs it gets an id that no proof worker (worker<N>, N under
               # 100) and no repair lane (worker8<k>) can have, and the short claim time of repairs.
               if [ "$KIND" != fix ]; then KIND=fix; WID="worker90$2"; own=$WID; export CLAIM_TTL=1500; fi
