@@ -1,25 +1,40 @@
 # One round of the OFFICIAL Tau Ceti worker (github.com/TauCetiProject/TauCetiWorker, installed unchanged) on a
 # GitHub runner: `tauceti work --only roadmap --roadmap-only <area>`. This file only installs it and starts it.
 #
+# BRANCH codex-trial (2026-12-28): on this branch the author is OpenAI Codex, through the worker's own `--agent codex`, and
+# never Claude. One proof worker per machine. Its worker id is the input area, codex1, codex2, ...: claims, folders, concurrency
+# group and run title are its own, so it shares nothing with the Claude workers worker<N> of the other branches. Proofs only
+# (kind roadmap, one round, no waiting repair). What the script below still holds for billing api, for repairs and for a
+# second worker is not reached here: BILLING is fixed to codex, SECOND to empty, AGAIN to 0.
+#
 # THIS REPOSITORY IS PUBLIC: logs can be read by anyone.
 #   trigger   workflow_dispatch only, by the repository owner. Never add pull_request(_target), push, schedule
-#             or issue events: the job holds a subscription token or an API key, and a GitHub token.
-#   secrets   CLAUDE_CODE_OAUTH_TOKEN goes to the doctor and worker steps only, TC_GH_TOKEN to the GitHub login step only (that login serves the later
-#             steps), TC_FORGEJO_TOKEN (the project's own server) to its login step only. No `set -x`, no env
+#             or issue events: the job holds a Codex access token and a GitHub token.
+#   secrets   CODEX_ACCESS_TOKEN goes to the steps Codex login and Worker round only, TC_GH_TOKEN to the GitHub login step only (that login serves the later
+#             steps), TC_FORGEJO_TOKEN (the project's own server) to its login step only. No Claude, Anthropic or OpenRouter
+#             secret is named in this file. No `set -x`, no env
 #             dump. The worker writes the agent's stream to its own log files; they are not uploaded.
 #   live view the owner's decision (2026-12-26): the step Worker round prints, while it runs, what the AI writes and one short line per
 #             tool call, read from those log files. Text only: no tool result, no raw event, no variable of the environment. Whatever
 #             looks like a key, a token or an e-mail address is replaced by ***, and a tool call that touches logins or the environment
 #             is printed as (hidden). The follower gets none of the job's secrets and cannot change how a round ends.
-#   billing   input billing=api: the worker step gets ANTHROPIC_API_KEY and no step gets CLAUDE_CODE_OAUTH_TOKEN, so nothing can fall back to the
-#             subscription. The worker then runs in its own API mode (--claude-billing api --budget) under one local grant for the machine,
-#             recorded once before the first round. The grant admits new sessions; it never ends one that runs. A round that is not
-#             admitted ends at once with 76 and so does its lane; such a lane takes no waiting repair. One worker per machine: the worker
-#             admits a second session of a model only when the first has a recorded cost. The key is never an argument of a command.
-#             Of the worker's ledger only numbers are printed.
-#   cache     the worker step sets Claude Code's own CLAUDE_CODE_PROMPT_CACHE_TTL=1h for every run, whichever way it is paid: the prompt
-#             cache of the main conversation lasts one hour, set by us and not left to a default (with a key the default is five minutes;
-#             the subscription's hour is only a default and ends when it draws on usage credits). Other requests keep five minutes.
+#             Of Codex it shows the answers, one line per command, changed file or web search, the token counts of each turn and
+#             errors; its reasoning summaries and plans are not shown.
+#   codex     the Codex CLI (npm @openai/codex, version = input codex_version) logs in with `codex login --with-access-token`,
+#             the token read from standard input, and `codex login status` must say that it is logged in. The step Doctor runs BEFORE
+#             that login on purpose: the doctor prints the account of a Codex login it finds. The worker copies the stored login
+#             into its own folder for the worker id; the worker step also carries the token as CODEX_ACCESS_TOKEN, which Codex
+#             reads first. Model and effort go through the worker's own flags --author-model (a fixed model: the worker then
+#             makes no access probe and has no fallback model) and --author-effort. `--quota-cmd "echo codex"`: the worker's own
+#             pacer reads the usage of a ChatGPT browser login and cannot read an access-token login, so it is told to run, as
+#             the Claude branches tell it with "echo claude"; the usage limit is watched below instead.
+#   speed     input fast: Codex's Fast mode (service_tier = "fast" in /etc/codex/config.toml, the lowest configuration layer,
+#             which the worker's own folders do not replace). Only while the whole job (345 minutes) ends before 1 January 2027,
+#             00:00 in the owner's clock (UTC+2); from then on, and with fast=false, the file says service_tier = "default"
+#             (standard speed, whatever the model's own default is).
+#   limit     a round that Codex ended at its usage limit (its own message, in an [error] section of the agent log) is never
+#             started again: the lane ends with 77 and one error line that names the message, after the last copy of the
+#             unfinished work (keep). Go on later with input resume.
 #   targets   input targets=NAME: worker/NAME.md of this repository at the commit of the run, checked by the worker's own offline check and
 #             passed through its own flag --roadmap-targets. The round then authors only from that list (the worker's open-work fallback
 #             is never switched on). When nothing on it is free the lane ends: no second look, no waiting repair.
@@ -31,36 +46,40 @@
 #             resume=<run id> unpacks such an archive before the round and names its place in the extra roadmap prompt, so that a
 #             proof longer than one job goes on in a second run. A missing or unsafe archive stops the run before any model starts.
 #   scope     always `--only roadmap`: the gh account also owns the Grok bot's PRs, which must never be tended.
-#   refill    a lane that ended well takes the next waiting repair: one pull request number from queue/<forge>.txt in the
-#             private report repository (branch live). Only a number is read from that file; nothing in it is run.
+#   refill    not on this branch: a Codex lane takes no waiting repair.
 name: tc-worker
-run-name: "tc-worker | ${{ inputs.kind == 'fix' && 'fix ' || '' }}${{ inputs.area }}${{ inputs.second && '+' || '' }}${{ inputs.second }}${{ inputs.forge == 'project' && ' | project server' || '' }}${{ inputs.billing == 'api' && ' | api' || '' }}${{ inputs.dry_run && ' | dry-run' || '' }}${{ inputs.keep && ' | keep' || '' }}${{ inputs.resume && ' | resume' || '' }}"
+run-name: "tc-worker | ${{ inputs.area }}${{ inputs.forge == 'project' && ' | project server' || '' }} | codex${{ inputs.dry_run && ' | dry-run' || '' }}${{ inputs.keep && ' | keep' || '' }}${{ inputs.resume && ' | resume' || '' }}"
 on:
   workflow_dispatch:
     inputs:
       area:
-        description: roadmap area (a subdirectory of TauCetiProject/TauCetiRoadmap/TauCetiRoadmap), or any1, any2, ... to let the worker choose the area itself
+        description: codex1, codex2, ... = the worker id of this machine's one Codex worker; it chooses its target itself, from the target list
         required: true
-      second:
-        description: more workers on the same machine, for example any2 or any2,any3 (with kind fix fix123,fix456); empty = one worker
-        default: ''
-      again_min:
-        description: a worker that is done starts another round while the job is younger than this many minutes (0 = one round each)
-        default: '0'
       skip:
-        description: areas the worker must not choose, comma separated (only with any1, any2, ...)
+        description: areas the worker must not choose, comma separated
         default: ''
       model:
-        description: author model
-        default: claude-opus-5-6
+        description: author model, a Codex model id (gpt-6.3-astra, gpt-6.2-sol, ...); fixed, the worker has no fallback model for it
+        default: gpt-6.3-astra
       kind:
-        description: roadmap (author new roadmap PRs in AREA) or fix (official fix, fix-ci and rebase rounds on our own PRs; AREA is only a label)
+        description: roadmap (author one new roadmap PR); this branch runs no repairs
         type: choice
-        options: [roadmap, fix]
+        options: [roadmap]
         default: roadmap
       effort:
-        description: author effort (low, medium, high)
+        description: author effort, Codex's model_reasoning_effort (low, medium, high, xhigh); the levels a model offers depend on the model and the plan
         default: high
+      fast:
+        description: Codex Fast mode; applied only while the whole job ends before 1 January 2027 (owner's clock), afterwards standard speed whatever this says
+        type: boolean
+        default: true
+      codex_version:
+        description: version of the Codex CLI (npm @openai/codex), three numbers
+        default: '0.180.0'
+      probe:
+        description: only with dry_run, one small read-only request to the author model (answer OK), to see that the seat may use this model; it uses a little of the usage allowance
+        type: boolean
+        default: false
       instructions:
         description: give a proof worker our one-line note (worker/proof-note.txt); fix rounds get no note since 12-25 14:55Z (measured, no difference)
         type: boolean
@@ -73,33 +92,25 @@ on:
         description: github (as always) or project (the worker looks at open work on both servers and files its new PR on the project's own server; with kind fix the number is a PR on that server)
         type: choice
         options: [github, project]
-        default: github
+        default: project
       dry_run:
-        description: only show what the round would do
+        description: setup, Codex login and the worker's own dry run (it shows what the round would do); no authoring, and no model is called unless probe is set
         type: boolean
         default: false
-      billing:
-        description: subscription (as always) or api (the worker is paid from the repository's API key and never from the subscription)
-        type: choice
-        options: [subscription, api]
-        default: subscription
-      grant:
-        description: only with billing api, the worker's local grant for this machine in whole dollars (1 to 60); new sessions start only while it lasts, a running one is not ended by it
-        default: '10'
       targets:
-        description: only with kind roadmap, the name of a target list worker/NAME.md of this repository at the commit of the run; the workers then author only from that list and end when nothing on it is free
+        description: the name of a target list worker/NAME.md of this repository at the commit of the run; the worker then authors only from that list and ends when nothing on it is free. Required unless dry_run
         default: ''
       keep:
-        description: only with kind roadmap and one worker, every 10 minutes the worker's unfinished Lean files and notes are stored as saved/<run id>.tar.gz in the private report repository, and the claim lasts 6 hours
+        description: every 10 minutes the worker's unfinished Lean files and notes are stored as saved/<run id>.tar.gz in the private report repository, and the claim lasts 6 hours
         type: boolean
-        default: false
+        default: true
       resume:
         description: only with kind roadmap and one worker, the run id of an earlier run with keep; its stored files are unpacked for the agent to go on from (use the same target)
         default: ''
 permissions:
   contents: read
 concurrency:
-  group: tc-worker-${{ inputs.area }}${{ inputs.kind == 'fix' && inputs.forge == 'project' && '-project' || '' }}
+  group: tc-worker-${{ inputs.area }}
   cancel-in-progress: false
 jobs:
   work:
@@ -112,51 +123,37 @@ jobs:
           AREA: ${{ inputs.area }}
           EFFORT: ${{ inputs.effort }}
           MODEL: ${{ inputs.model }}
-          HAVE_CLAUDE: ${{ secrets.CLAUDE_CODE_OAUTH_TOKEN != '' }}
-          HAVE_API: ${{ secrets.ANTHROPIC_API_KEY != '' }}
-          BILLING: ${{ inputs.billing }}
-          GRANT: ${{ inputs.grant }}
+          HAVE_CODEX: ${{ secrets.CODEX_ACCESS_TOKEN != '' }}
+          CODEX_VERSION: ${{ inputs.codex_version }}
+          PROBE: ${{ inputs.probe }}
           TARGETS: ${{ inputs.targets }}
           HAVE_GH: ${{ secrets.TC_GH_TOKEN != '' }}
           HAVE_FORGE: ${{ inputs.forge != 'project' || secrets.TC_FORGEJO_TOKEN != '' }}
           DRY: ${{ inputs.dry_run }}
           KIND: ${{ inputs.kind }}
           SKIP: ${{ inputs.skip }}
-          SECOND: ${{ inputs.second }}
-          AGAIN: ${{ inputs.again_min }}
           KEEP: ${{ inputs.keep }}
           RESUME: ${{ inputs.resume }}
         run: |
           refuse() { echo "::error::tc-worker: REFUSED: $1"; exit 1; }
-          printf '%s' "$AREA" | grep -Eq '^[A-Za-z0-9]{2,100}$' || refuse "malformed area"
+          # first of all, before any machine work: without the Codex token nothing of this branch can run
+          [ "$HAVE_CODEX" = true ] || refuse "the secret CODEX_ACCESS_TOKEN does not exist or is empty in this repository. Nothing was installed and no model was called. Create it (Settings, Secrets and variables, Actions) and start the run again"
+          # the area is the worker id: codex<N> can be no Claude proof worker (worker<N>) and no repair lane (worker8<k>, worker90<k>)
+          printf '%s' "$AREA" | grep -Eq '^codex[0-9]{1,2}$' || refuse "on this branch the area is codex1, codex2, ... (the worker id of the one Codex worker)"
           [ -z "$SKIP" ] || printf '%s' "$SKIP" | grep -Eq '^[A-Za-z0-9,]{1,3000}$' || refuse "malformed skip list"
-          if [ -n "$SECOND" ]; then
-            case "$KIND" in
-              roadmap) printf '%s' "$AREA,$SECOND" | grep -Eq '^any[0-9]{1,2}(,any[0-9]{1,2}){1,7}$' || refuse "second needs numbers any1, any2, ... for kind roadmap" ;;
-              *) printf '%s' "$AREA,$SECOND" | grep -Eq '^fix[0-9]{1,7}(,fix[0-9]{1,7}){1,7}$' || refuse "second needs pull requests fixNNNNN for kind fix" ;;
-            esac
-            [ -z "$(printf '%s' "$AREA,$SECOND" | tr ',' '\n' | sort | uniq -d)" ] || refuse "the same number twice"
-          fi
-          printf '%s' "$AGAIN" | grep -Eq '^[0-9]{1,3}$' || refuse "again_min must be a number"
-          printf '%s' "$BILLING" | grep -Eq '^(subscription|api)$' || refuse "billing must be subscription or api"
-          printf '%s' "$GRANT" | grep -Eq '^([1-9]|[1-5][0-9]|60)$' || refuse "grant must be a whole number from 1 to 60"
-          [ "$(printf '%s' "$AREA$SKIP$SECOND$AGAIN$BILLING$GRANT$TARGETS$RESUME" | wc -l)" = 0 ] || refuse "line break in an input"
-          printf '%s' "$EFFORT" | grep -Eq '^(low|medium|high)$' || refuse "effort must be low, medium or high"
-          printf '%s' "$MODEL" | grep -Eq '^claude-[a-z0-9-]{3,40}$' || refuse "malformed model"
-          if [ "$BILLING" = api ]; then [ "$HAVE_API" = true ] || refuse "secret ANTHROPIC_API_KEY is missing (billing api)"
-          else [ "$HAVE_CLAUDE" = true ] || refuse "secret CLAUDE_CODE_OAUTH_TOKEN is missing"; fi
+          [ "$(printf '%s' "$AREA$SKIP$TARGETS$RESUME$MODEL$EFFORT$CODEX_VERSION" | wc -l)" = 0 ] || refuse "line break in an input"
+          printf '%s' "$EFFORT" | grep -Eq '^(low|medium|high|xhigh)$' || refuse "effort must be low, medium, high or xhigh"
+          printf '%s' "$MODEL" | grep -Eq '^gpt-[a-z0-9][a-z0-9.-]{0,39}$' || refuse "malformed model (a Codex model id such as gpt-6.3-astra)"
+          printf '%s' "$CODEX_VERSION" | grep -Eq '^[0-9]{1,3}\.[0-9]{1,4}\.[0-9]{1,4}$' || refuse "codex_version must be three numbers, for example 0.180.0"
           [ "$HAVE_GH" = true ] || refuse "secret TC_GH_TOKEN is missing (the worker needs a user token, even to dry-run)"
           [ "$HAVE_FORGE" = true ] || refuse "secret TC_FORGEJO_TOKEN is missing (needed to file on the project's own server)"
-          printf '%s' "$KIND" | grep -Eq '^(roadmap|fix)$' || refuse "kind must be roadmap or fix"
-          echo "tc-worker: kind $KIND, area $AREA, model $MODEL, effort $EFFORT, dry run $DRY"
+          [ "$KIND" = roadmap ] || refuse "this branch runs proofs only (kind roadmap)"
+          echo "tc-worker: kind $KIND, area $AREA, author Codex, model $MODEL, effort $EFFORT, Codex CLI $CODEX_VERSION, dry run $DRY"
           [ -z "$TARGETS" ] || printf '%s' "$TARGETS" | grep -Eq '^[a-z0-9-]{1,40}$' || refuse "malformed targets name"
-          [ -z "$TARGETS" ] || [ "$KIND" = roadmap ] || refuse "targets needs kind roadmap"
+          # a proof of this branch comes from a checked list, never from the worker's free choice among all roadmaps
+          [ -n "$TARGETS" ] || [ "$DRY" = true ] || refuse "a Codex proof needs a target list (input targets)"
+          [ "$PROBE" != true ] || [ "$DRY" = true ] || refuse "probe needs dry_run"
           [ -z "$RESUME" ] || printf '%s' "$RESUME" | grep -Eq '^[0-9]{1,20}$' || refuse "resume must be a run id (digits only)"
-          [ "$KEEP" != true ] && [ -z "$RESUME" ] || [ "$KIND" = roadmap ] || refuse "keep and resume need kind roadmap"
-          [ "$KEEP" != true ] && [ -z "$RESUME" ] || [ -z "$SECOND" ] || refuse "keep and resume need one worker per machine"
-          [ -z "$RESUME" ] || [ "$AGAIN" = 0 ] || refuse "resume needs again_min 0: the earlier files belong to one target, a second round would take another"
-          [ "$BILLING" != api ] || [ -z "$SECOND" ] || refuse "billing api needs one worker per machine: the worker admits a second session of a model only when the first has a recorded cost"
-          [ "$BILLING" != api ] || echo "tc-worker: billing api, grant $GRANT"
           [ -z "$TARGETS" ] || echo "tc-worker: target list $TARGETS"
       # In the background: the delete takes ~100 s and the worker does not need the space in its first minutes.
       - name: Free disk (background)
@@ -199,11 +196,14 @@ jobs:
       - uses: astral-sh/setup-uv@v6
         with:
           version: "0.14.0"          # fixed: no "latest" lookup, which can time out (run 51342293873)
-      # Claude Code pinned to the version the WSL worker runs (2.1.354); bump them together.
-      - name: Claude Code CLI and the official Tau Ceti worker
+      # The Codex CLI in a fixed version (input codex_version; 0.180.0 of 2026-12-23 knows GPT-6.3 Astra and Fast mode). No Claude Code here.
+      - name: Codex CLI and the official Tau Ceti worker
+        env:
+          CODEX_VERSION: ${{ inputs.codex_version }}
         run: |
-          npm install -g --no-fund --no-audit --prefix "$HOME/.npm-global" @anthropic-ai/claude-code@2.1.354
+          npm install -g --no-fund --no-audit --prefix "$HOME/.npm-global" "@openai/codex@$CODEX_VERSION"
           echo "$HOME/.npm-global/bin" >> "$GITHUB_PATH"
+          "$HOME/.npm-global/bin/codex" --version
           uv tool install git+https://github.com/TauCetiProject/TauCetiWorker
           echo "$HOME/.local/bin" >> "$GITHUB_PATH"
       - name: GitHub login for the worker
@@ -238,11 +238,56 @@ jobs:
           elif timeout 120 git -C "$C.new" fetch --quiet origin +refs/heads/main:refs/remotes/origin/main; then echo main > "$C.new/tauceti-partial-fetch"; echo "tc-worker: only main of the project's server after $((SECONDS - t)) s"
           else echo "tc-worker: the project's server sent nothing"; rm -rf "$C.new"; exit 0; fi
           mv "$C.new" "$C"; du -sm "$C" | cut -f1
+      # Before the Codex login on purpose (see the header): the doctor needs no model login and gets no token.
       - name: Doctor
-        env:
-          # the doctor reads no login and calls no model; with billing api it gets no token either
-          CLAUDE_CODE_OAUTH_TOKEN: ${{ inputs.billing != 'api' && secrets.CLAUDE_CODE_OAUTH_TOKEN || '' }}
         run: tauceti doctor --host
+      - name: Codex login
+        env:
+          CODEX_ACCESS_TOKEN: ${{ secrets.CODEX_ACCESS_TOKEN }}
+          FAST: ${{ inputs.fast }}
+          PROBE: ${{ inputs.dry_run && inputs.probe }}
+          MODEL: ${{ inputs.model }}
+          EFFORT: ${{ inputs.effort }}
+        run: |
+          # The token comes from standard input and is never an argument. Of what the login answers only fixed words are
+          # printed, and in a failure its last lines with everything that looks like a token or an address replaced.
+          umask 077; o="$RUNNER_TEMP/codex-login.txt"
+          hide() { tr -d '\000-\010\013-\037' | sed -E 's/at-[A-Za-z0-9_-]{12,}/***/g; s/eyJ[A-Za-z0-9_.-]{12,}/***/g; s/[A-Za-z0-9._%+-]+@[A-Za-z0-9-]+(\.[A-Za-z0-9-]+)+/***/g' | cut -c1-300; }
+          if ! printf '%s\n' "$CODEX_ACCESS_TOKEN" | timeout 120 codex login --with-access-token >"$o" 2>&1; then
+            echo "::error::tc-worker: the Codex login failed: the token was refused or has expired, access tokens are not allowed in the workspace, or this Codex CLI is too old for the token"
+            { grep -v '^Reading access token' "$o" | tail -n 5 | hide; } || true
+            exit 1
+          fi
+          # the stored login alone, without the variable: it is what the worker copies for its worker id
+          s=$(env -u CODEX_ACCESS_TOKEN timeout 60 codex login status 2>&1) && rc=0 || rc=$?
+          if [ $rc != 0 ]; then
+            echo "::error::tc-worker: codex login status finds no stored login (exit $rc)"
+            { printf '%s\n' "$s" | tail -n 3 | hide; } || true
+            exit 1
+          fi
+          echo "tc-worker: Codex login: $(printf '%s\n' "$s" | grep -m1 -oE 'Logged in using [A-Za-z ]+' || echo 'stored, status text not recognised')"
+          [ -s "$HOME/.codex/auth.json" ] || echo "::warning::tc-worker: the login is not in ~/.codex/auth.json; the round then has only the variable CODEX_ACCESS_TOKEN"
+          # speed (see the header): Fast only while this whole job ends before 2026-12-31 22:00 UTC = 1 January 2027, 00:00 in the owner's clock
+          tier=default
+          if [ "$FAST" = true ] && [ $(( $(date -u +%s) + 345 * 60 )) -lt "$(date -u -d '2026-12-31 22:00:00' +%s)" ]; then tier=fast; fi
+          sudo install -d -m 755 /etc/codex
+          printf 'service_tier = "%s"\n' "$tier" | sudo tee /etc/codex/config.toml >/dev/null
+          sudo chmod 644 /etc/codex/config.toml
+          echo "tc-worker: Codex speed: $tier (service_tier in /etc/codex/config.toml)"
+          if [ "$PROBE" = true ]; then
+            # One small read-only request in the shape of the worker's own model probe, with the model and effort of the round.
+            # Of the answer only fixed words and token counts are printed.
+            cd "$RUNNER_TEMP"; p="$RUNNER_TEMP/codex-probe.jsonl"
+            timeout 240 codex exec --json --model "$MODEL" -c "model_reasoning_effort=\"$EFFORT\"" --sandbox read-only --skip-git-repo-check --ephemeral \
+              "Reply with the single word OK." </dev/null >"$p" 2>"$p.err" && prc=0 || prc=$?
+            jq -rR 'fromjson? | select(.type == "turn.completed") | "tc-worker: probe: \(.usage.input_tokens // "?") tokens in, \(.usage.output_tokens // "?") out"' "$p" 2>/dev/null || true
+            if [ $prc = 0 ] && grep -q '"turn.completed"' "$p"; then echo "tc-worker: probe: $MODEL answered with effort $EFFORT asked for"
+            else
+              echo "::error::tc-worker: probe: no answer from $MODEL with effort $EFFORT (exit $prc)"
+              { { jq -rR 'fromjson? | select(.type == "turn.failed" or .type == "error") | (.error.message // .message // empty)' "$p" 2>/dev/null; tail -n 3 "$p.err"; } | hide; } || true
+              exit 1
+            fi
+          fi
       - name: Worker instructions
         if: ${{ inputs.instructions && inputs.kind == 'roadmap' }}
         env:
@@ -335,11 +380,10 @@ jobs:
           [ -s "$d/earlier/BASE" ] || refuse "the stored work of run $RESUME was not unpacked"
       - name: Worker round
         env:
-          # exactly one of the two holds a value; the script below removes the empty one
-          CLAUDE_CODE_OAUTH_TOKEN: ${{ inputs.billing != 'api' && secrets.CLAUDE_CODE_OAUTH_TOKEN || '' }}
-          ANTHROPIC_API_KEY: ${{ inputs.billing == 'api' && secrets.ANTHROPIC_API_KEY || '' }}
-          BILLING: ${{ inputs.billing }}
-          GRANT: ${{ inputs.grant }}
+          # the only model credential of this step: Codex reads this variable before the stored login. The worker hands its
+          # environment on to codex and removes OPENAI_API_KEY, which is not set here anyway.
+          CODEX_ACCESS_TOKEN: ${{ secrets.CODEX_ACCESS_TOKEN }}
+          BILLING: codex
           TARGETS: ${{ inputs.targets }}
           AREA: ${{ inputs.area }}
           MODEL: ${{ inputs.model }}
@@ -349,8 +393,8 @@ jobs:
           FORGE: ${{ inputs.forge }}
           INSTRUCTIONS: ${{ inputs.instructions }}
           SKIP: ${{ inputs.skip }}
-          SECOND: ${{ inputs.second }}
-          AGAIN: ${{ inputs.again_min }}
+          SECOND: ''
+          AGAIN: '0'
           KEEP: ${{ inputs.keep }}
           RESUME: ${{ inputs.resume }}
           # A target the worker chooses itself is claimed for this many seconds and is not renewed; the worker's default
@@ -361,12 +405,6 @@ jobs:
           TAUCETI_SHARED_ARTIFACTS: ${{ inputs.lazy && '0' || '1' }}
           TAUCETI_INHERIT_CLAUDE_CONFIG: '0'
         run: |
-          # one way to pay: the variable of the other way is removed, not left empty
-          if [ "$BILLING" = api ]; then unset CLAUDE_CODE_OAUTH_TOKEN; else unset ANTHROPIC_API_KEY; fi
-          # every run, both ways to pay: one-hour prompt cache for the main conversation (`claude -p`), set here and not left to a default.
-          # A Lean build longer than five minutes otherwise makes the whole context be written again. The worker hands its
-          # environment on to claude.
-          export CLAUDE_CODE_PROMPT_CACHE_TTL=1h
           # the background delete above slows the disk; twice (12-25) the worker's 10 s OverlayFS probe timed out because of it
           timeout 300 bash -c 'while pgrep -x rm >/dev/null; do sleep 2; done' || echo "tc-worker: the delete still runs"
           set +e
@@ -385,11 +423,15 @@ jobs:
           HOME = os.path.expanduser("~")
           LOGS = os.path.join(HOME, ".local/share/tauceti/logs")
           USAGE = os.path.join(HOME, ".local/state/tauceti/budget/usage")
-          HEAD = re.compile(r"^\[(subagent \S+ )?(assistant|tool result [^\]]+ \((?:completed|failed)\)|tool [^\]\s]+|session|result|usage|error|retry"
-                            r"|rate limit|compaction|warning|plugin install|claude (?:event [^\]]*|malformed event))\]( .*)?$")
+          # Every header the worker's renderer writes for Codex ends the section before it. A tool result ends it whatever its
+          # status says ("completed, exit 0"), so that no result is ever taken for the input of the call before it.
+          HEAD = re.compile(r"^\[(subagent \S+ )?(assistant|tool result [^\]]*|tool (?:mcp|collab) [^\]]+|tool [^\]\s]+|files \([^\]]*\)|session|result|usage|error|retry"
+                            r"|rate limit|compaction|warning|plugin install|turn|reasoning|plan|web search"
+                            r"|(?:claude|codex) (?:event [^\]]*|item [^\]]*|malformed event))\]( .*)?$")
           # anything that looks like a key, a token or an e-mail address becomes ***
           SECRET = [
               (re.compile(r"sk-ant-[A-Za-z0-9_\-]+"), "***"),
+              (re.compile(r"\bat-[A-Za-z0-9_\-]{20,}"), "***"),      # a Codex access token
               (re.compile(r"\b(?:gh[pousr]_[A-Za-z0-9]{8,}|github_pat_[A-Za-z0-9_]+)"), "***"),
               (re.compile(r"(?i)\b(bearer|basic)\s+[A-Za-z0-9._~+/=\-]{8,}"), r"\1 ***"),
               (re.compile(r"(?i)(authorization[\"']?\s*[:=]\s*[\"']?(?:(?:token|bearer|basic)\s+)?)[^\s\"']{6,}"), r"\1***"),
@@ -402,7 +444,8 @@ jobs:
           ]
           # a tool call that touches logins or the environment is not shown at all
           HIDE = re.compile(r"(?i:forgejo-token|worker-token|tauceti-forgejo|\bgh\s+auth\b|printenv|/environ\b|export\s+-p|declare\s+-[a-z]*[px]|git-credentials"
-                            r"|\.netrc|hosts\.yml|credential|\.config/gh\b|api_key|oauth_token|gh_token|github_token|tc_\w*token|id_rsa|id_ed25519|\.ssh/)"
+                            r"|\.netrc|hosts\.yml|credential|\.config/gh\b|api_key|oauth_token|gh_token|github_token|tc_\w*token|id_rsa|id_ed25519|\.ssh/"
+                            r"|access_token|auth\.json|\.codex\b|codex_home|codex\s+(?:login|logout))"
                             r"|(?<![\w.\-])env(?![\w.\-])|(?<![\w.\-])set\s*(?:$|[|;>&])", re.M)
           BODIES = {"content", "old_string", "new_string", "new_source", "patch", "edits", "Content", "Target", "Replacement"}
           FIRST = ("command", "file_path", "path", "notebook_path", "pattern", "query", "url", "description", "prompt")
@@ -501,9 +544,14 @@ jobs:
                           self.kind = label
                       elif label.startswith("tool ") and not label.startswith("tool result "):
                           self.kind, self.name, self.waited = "tool", label[5:], False
+                      elif label.startswith("files "):      # Codex: the files one change touched, "- update <path>" each
+                          self.kind, self.name, self.waited = "tool", "files", True
                       elif label == "session":
-                          self.say("session started " + re.sub(r"^claude \S+ ?", "", detail))
-                      elif label in ("result", "usage", "error", "retry", "rate limit", "compaction", "warning", "plugin install"):
+                          self.say("session started " + re.sub(r"^(?:claude|codex) \S+ ?", "", detail))
+                      elif label == "turn":                 # Codex: the token counts when a turn has ended
+                          if detail.startswith("completed"):
+                              self.say(cut(f"turn {detail}", 300))
+                      elif label in ("result", "usage", "error", "retry", "rate limit", "compaction", "warning", "plugin install", "web search"):
                           self.say(self.sub + cut(f"{label}: {detail}" if detail else label, 300))
                   elif self.kind:
                       self.body.append(text)
@@ -748,7 +796,7 @@ jobs:
           PY
           if [ "$KEEP" = true ] && [ "$KIND" = roadmap ] && [ "$DRY" != true ]; then
             # the id of the one worker of this machine, as the lane below names it
-            KEEPWID=worker1; case "$AREA" in any[0-9]*) KEEPWID="worker${AREA#any}" ;; esac
+            KEEPWID=$AREA
             keepwork() {  # one copy, now; of two at the same time the second waits for the first
               ( flock -w 300 9 || exit 0
                 t="$RUNNER_TEMP/keep"; u="repos/journeyseeker29-dotcom/tc-run-reports/contents/saved/$GITHUB_RUN_ID.tar.gz"
@@ -775,9 +823,10 @@ jobs:
           round() {  # <area>: one round of the official worker
             local area=$1 args only wid le ld="$HOME/.local/share/tauceti/logs"
             # how the round is paid. api: the worker's own API mode under the grant of this machine; it refuses --quota-cmd there
-            local pay=(--quota-cmd "echo claude"); [ "$BILLING" != api ] || pay=(--claude-billing api --budget)
+            # Codex (see the header): the worker's own pacer cannot read an access-token login, so it is told to run
+            local pay=(--quota-cmd "echo codex"); [ "$BILLING" != api ] || pay=(--claude-billing api --budget)
             if [ "$KIND" = fix ]; then
-              args=(--only fix,fix-ci,rebase --max-open-prs 200 --self-tested --agent claude --author-model "$MODEL" --author-effort "$EFFORT" "${pay[@]}")
+              args=(--only fix,fix-ci,rebase --max-open-prs 200 --self-tested --agent codex --author-model "$MODEL" --author-effort "$EFFORT" "${pay[@]}")
               # area fixNNNNN pins the round to that pull request (the worker's own --pr flag): parallel fix
               # runs no longer race for the same top item of the global queue.
               if printf '%s' "$area" | grep -Eq '^fix[0-9]{1,7}$'; then args+=(--pr "${area#fix}"); fi
@@ -786,11 +835,11 @@ jobs:
               # several fixes on one machine: an id, and so a log folder and a private store, for each (WID: set by the lane)
               if [ -n "$WID" ]; then args+=(--worker-id "$WID"); ld="$ld/$WID"; fi
             else
-              # any1, any2, ...: the worker's own free choice (an empty --roadmap-only); the number only keeps runs apart
-              only=$area; wid=(); if printf '%s' "$area" | grep -Eq '^any[0-9]{1,2}$'; then only=; wid=(--worker-id "worker${area#any}"); fi
+              # codex1, codex2, ...: the worker's own free choice (an empty --roadmap-only), from the target list; the area is the worker id
+              only=$area; wid=(); if printf '%s' "$area" | grep -Eq '^codex[0-9]{1,2}$'; then only=; wid=(--worker-id "$area"); fi
               # Without an id of its own every run would call itself worker1, and the claims store would take
-              # another run's claim for its own (two runs then prove the same target). Hence one official id per run number.
-              args=(--only roadmap --roadmap-only "$only" --max-open-prs 200 --self-tested --agent claude --author-model "$MODEL" --author-effort "$EFFORT" "${pay[@]}")
+              # another run's claim for its own (two runs then prove the same target). codex<N> is the id of no Claude worker.
+              args=(--only roadmap --roadmap-only "$only" --max-open-prs 200 --self-tested --agent codex --author-model "$MODEL" --author-effort "$EFFORT" "${pay[@]}")
               if [ -z "$only" ] && [ -n "$SKIP" ]; then args+=(--roadmap-skip "$SKIP"); fi
               # a target list: the worker takes one free item of it per round, claims it and authors only that
               [ -z "$TARGETS" ] || args+=(--roadmap-targets "$RUNNER_TEMP/worker/$TARGETS.md")
@@ -808,23 +857,38 @@ jobs:
             # Exit 75 within 15 minutes = the start failed before any proof work (start check, download): the same round
             # begins again on this machine and keeps what it has downloaded, at most five more times, with longer and longer waits (a refusal of the file server lasts minutes).
             # A start that hangs (no agent log 12 minutes after the begin; normal: 5) is stopped and counts as a failed start.
-            local try t0 rc g limit=720 hung="$RUNNER_TEMP/hung-$area"; [ "$FORGE" != project ] || limit=1500
-            [ "$KIND" = fix ] || ld="$ld/worker${area#any}"
+            local try t0 rc g lim limit=720 hung="$RUNNER_TEMP/hung-$area"; [ "$FORGE" != project ] || limit=1500
+            [ "$KIND" = fix ] || ld="$ld/$area"
+            # Codex's own messages when the plan's usage is used up (its source, protocol/src/error.rs at rust-v0.180.0). The
+            # apostrophe in "You've" is a typographic one there, hence the dots.
+            local limre='^(You.{1,3}ve hit your usage limit|Your workspace is out of credits|You hit your spend cap|Quota exceeded\. Check your plan|To use Codex with your ChatGPT plan, upgrade)'
             # On the project's own server a round also ends with 75 within seconds while the list of all open pull requests is
             # changing (the worker's guard against doubles waits for complete target coverage). Such a quick end is not a failed start:
             # it waits 45 s and does not use up one of the six.
             local bad=0 quick
             for try in $(seq 1 30); do
               echo "running $(date -u +%s) try $((bad + 1))" > "$RUNNER_TEMP/lane-$area"; t0=$SECONDS; rm -f "$hung"; touch "$hung.t"; g=
-              if [ "$KIND" = roadmap ] && [ "$DRY" != true ] && [ "$area" != "${area#any}" ]; then
+              if [ "$KIND" = roadmap ] && [ "$DRY" != true ] && [ "$area" != "${area#codex}" ]; then
                 ( sleep $limit; [ -n "$(find "$ld" -name 'agent-*.log' -newer "$hung.t" 2>/dev/null | head -1)" ] && exit
                   touch "$hung"; echo "tc-worker: $area has not begun after $((limit / 60)) minutes, stopping this start"
-                  p=$(pgrep -f "^timeout .*--worker-id worker${area#any}( |$)" | head -1); [ -n "$p" ] || exit   # timeout leads the group of the worker and its downloads
+                  p=$(pgrep -f "^timeout .*--worker-id $area( |$)" | head -1); [ -n "$p" ] || exit   # timeout leads the group of the worker and its downloads
                   kill -TERM -- "-$p"; sleep 20; kill -KILL -- "-$p" 2>/dev/null ) & g=$!
               fi
               timeout --signal=INT --kill-after=120 $((19200 - SECONDS)) tauceti work "${args[@]}"; rc=$?
               [ -z "$g" ] || [ -f "$hung" ] || { pkill -P $g; kill $g; } 2>/dev/null   # after a stop it still has to end the rest of the group
               [ ! -f "$hung" ] || rc=75
+              # The usage limit (see the header): Codex's own message in an [error] section of this round's agent log. Such a
+              # round is never begun again, whatever code the worker ended with: the limit lasts hours. 77 = stopped at the limit.
+              lim=$(find "$ld" -name 'agent-*.log' -newer "$hung.t" -exec grep -h -A2 -x -F '[error]' {} + 2>/dev/null | grep -m1 -E "$limre" \
+                | tr -d '\000-\037' | sed -E 's/[A-Za-z0-9._%+-]+@[A-Za-z0-9-]+(\.[A-Za-z0-9-]+)+/***/g' | cut -c1-240)
+              if [ -n "$lim" ]; then
+                if [ $rc = 0 ]; then echo "::warning::tc-worker: $area reached the Codex usage limit in a round that ended well; look whether its pull request was filed. Codex said: $lim"
+                else
+                  echo "::error::tc-worker: $area stopped at the Codex usage limit after $((SECONDS / 60)) minutes; nothing is started again. Codex said: $lim"
+                  [ "$KEEP" != true ] || echo "tc-worker: the unfinished work is stored once more below; go on after the limit has ended with the same targets and resume=$GITHUB_RUN_ID"
+                  rc=77; break
+                fi
+              fi
               # A list round that found nothing free (the worker's own last log lines say so) is the end of the list for this
               # lane, not a failed start: no second look. Only when the worker names an item for its next round is there one.
               if [ $rc = 75 ] && [ -n "$TARGETS" ]; then
@@ -849,7 +913,8 @@ jobs:
             local own=$1 d="$HOME/.local/share/tauceti" u="repos/journeyseeker29-dotcom/tc-run-reports/contents/queue/$FORGE.txt" j sha body n i e free unsure=
             # a lane paid under a grant takes no waiting repair: the grant is for the work this run was started with, and
             # a repair taken after the grant is used up would only end with 76
-            [ "$BILLING" != api ] || return 1
+            # and no lane of this branch does: a Codex worker authors one proof and ends
+            [ "$BILLING" = subscription ] || return 1
             look() { j=$(gh api "$u?ref=live" 2>/dev/null) && sha=$(printf '%s' "$j" | jq -er .sha) && body=$(printf '%s' "$j" | jq -er .content | base64 -d); }
             waits() { printf '%s\n' "$body" | grep -Ex '[0-9]{1,7}' | head -1; }
             # the job ends at 345 minutes and a repair takes up to about 100: none is begun after minute 210 of this step
@@ -895,7 +960,7 @@ jobs:
             # the worker id that names this lane's folders. A single repair gets none and the worker calls itself worker1.
             case "$KIND-$a" in
               fix-*) own=worker1; [ -z "$SECOND" ] || { WID="worker8$2"; own=$WID; } ;;
-              roadmap-any*) own="worker${a#any}" ;;
+              roadmap-codex*) own="$a" ;;
             esac
             while :; do
               round "$a"; rc=$?
@@ -942,8 +1007,7 @@ jobs:
       - name: Summary (status lines only)
         if: always()
         env:
-          BILLING: ${{ inputs.billing }}
-          GRANT: ${{ inputs.grant }}
+          BILLING: codex
         run: |
           # billing api: the numbers of the worker's ledger and nothing else of it
           if [ "$BILLING" = api ]; then
@@ -975,7 +1039,7 @@ jobs:
               grep -v '^{' "$a" 2>/dev/null | tail -n 30
               echo '```'
             done
-          } 2>/dev/null | sed -E 's/sk-ant-[A-Za-z0-9_-]+/[redacted]/g; s/gh[opsu]_[A-Za-z0-9]+/[redacted]/g; s/github_pat_[A-Za-z0-9_]+/[redacted]/g' > "$r"
+          } 2>/dev/null | sed -E 's/sk-ant-[A-Za-z0-9_-]+/[redacted]/g; s/\bat-[A-Za-z0-9_-]{20,}/[redacted]/g; s/gh[opsu]_[A-Za-z0-9]+/[redacted]/g; s/github_pat_[A-Za-z0-9_]+/[redacted]/g' > "$r"
           cd "$d" && git add -A >/dev/null && git -c user.name=journeyseeker29-dotcom -c user.email=noreply@example.invalid commit -qm "report $AREA $RUN" >/dev/null 2>&1
           for i in 1 2 3 4; do git push -q >/dev/null 2>&1 && { echo "report pushed"; exit 0; }; git pull -q --rebase >/dev/null 2>&1; done
           echo "report push failed"
