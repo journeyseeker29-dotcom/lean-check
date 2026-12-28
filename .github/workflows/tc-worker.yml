@@ -30,11 +30,26 @@
 #             5 MB, no build files, no login) into saved/<run id>.tar.gz of the private report repository (branch live). Input
 #             resume=<run id> unpacks such an archive before the round and names its place in the extra roadmap prompt, so that a
 #             proof longer than one job goes on in a second run. A missing or unsafe archive stops the run before any model starts.
+#   check     input check=true (proof rounds, subscription; default off; the one test of batch two, owner 2026-12-27): before it files,
+#             the proof worker runs worker/fresh-check.sh once. A second, FRESH AI session (a new `claude -p` with no
+#             memory of the author's session, read and search only, 20 minutes at most) then reads the finished change for four
+#             things only: already exists, generality, API, placement. The author fixes what is right and files as always. The
+#             worker is asked to do so by one more paragraph of the extra roadmap prompt (worker/check-note.txt). Whatever goes
+#             wrong (the four files cannot be fetched, no answer, an error, a time-out) the round goes on without the check: it can
+#             neither lose nor block a proof. With check=false, the default, no step and no line of this file does anything new.
+#             The second session is NOT started by the author's session: an AI session's shell has no login (Claude Code keeps
+#             CLAUDE_CODE_OAUTH_TOKEN out of the shells it starts; that is why no check of the first runs gave an answer, proved in
+#             run 52336099161). The step Worker round, which holds the login, runs worker/fresh-check-loop.sh in the background:
+#             fresh-check.sh hands it the text for the second session and the folder of the checkout as two files, the loop starts
+#             the session and writes the answer back. A request is data: nothing in it is run, and it chooses no model, flag or tool.
+#             The login is never put into the author's shell, a file or a command line. Never silent: the loop tests the second
+#             session once at its start and warns in this log when it does not work; every request, answer and failure is one line
+#             of the log (numbers, or the masked reason); the step Summary prints one line per target with the reason of a failure.
 #   scope     always `--only roadmap`: the gh account also owns the Grok bot's PRs, which must never be tended.
 #   refill    a lane that ended well takes the next waiting repair: one pull request number from queue/<forge>.txt in the
 #             private report repository (branch live). Only a number is read from that file; nothing in it is run.
 name: tc-worker
-run-name: "tc-worker | ${{ inputs.kind == 'fix' && 'fix ' || '' }}${{ inputs.area }}${{ inputs.second && '+' || '' }}${{ inputs.second }}${{ inputs.forge == 'project' && ' | project server' || '' }}${{ inputs.billing == 'api' && ' | api' || '' }}${{ inputs.dry_run && ' | dry-run' || '' }}${{ inputs.keep && ' | keep' || '' }}${{ inputs.resume && ' | resume' || '' }}"
+run-name: "tc-worker | ${{ inputs.kind == 'fix' && 'fix ' || '' }}${{ inputs.area }}${{ inputs.second && '+' || '' }}${{ inputs.second }}${{ inputs.forge == 'project' && ' | project server' || '' }}${{ inputs.billing == 'api' && ' | api' || '' }}${{ inputs.dry_run && ' | dry-run' || '' }}${{ inputs.keep && ' | keep' || '' }}${{ inputs.resume && ' | resume' || '' }}${{ inputs.check && ' | check' || '' }}"
 on:
   workflow_dispatch:
     inputs:
@@ -96,6 +111,10 @@ on:
       resume:
         description: only with kind roadmap and one worker, the run id of an earlier run with keep; its stored files are unpacked for the agent to go on from (use the same target)
         default: ''
+      check:
+        description: only with kind roadmap and billing subscription, before a proof worker files, a second, fresh AI session reads the finished change for four things only (already exists, generality, API, placement) and the worker fixes what is right; a check that fails or takes over 20 minutes is skipped and the proof is filed as always
+        type: boolean
+        default: false
 permissions:
   contents: read
 concurrency:
@@ -126,6 +145,7 @@ jobs:
           AGAIN: ${{ inputs.again_min }}
           KEEP: ${{ inputs.keep }}
           RESUME: ${{ inputs.resume }}
+          CHECK: ${{ inputs.check }}
         run: |
           refuse() { echo "::error::tc-worker: REFUSED: $1"; exit 1; }
           printf '%s' "$AREA" | grep -Eq '^[A-Za-z0-9]{2,100}$' || refuse "malformed area"
@@ -158,6 +178,9 @@ jobs:
           [ "$BILLING" != api ] || [ -z "$SECOND" ] || refuse "billing api needs one worker per machine: the worker admits a second session of a model only when the first has a recorded cost"
           [ "$BILLING" != api ] || echo "tc-worker: billing api, grant $GRANT"
           [ -z "$TARGETS" ] || echo "tc-worker: target list $TARGETS"
+          [ "$CHECK" != true ] || [ "$KIND" = roadmap ] || refuse "check needs kind roadmap"
+          [ "$CHECK" != true ] || [ "$BILLING" != api ] || refuse "check needs billing subscription: with billing api the second session would have no login and would be paid outside the grant"
+          [ "$CHECK" != true ] || echo "tc-worker: check before filing asked for"
       # In the background: the delete takes ~100 s and the worker does not need the space in its first minutes.
       - name: Free disk (background)
         run: |
@@ -289,6 +312,32 @@ jobs:
           # the worker's own offline check: a list it would refuse stops the run here, before any round
           j=$(tauceti _targets-inspect --file "$RUNNER_TEMP/worker/$TARGETS.md")
           printf '%s' "$j" | jq -er --arg n "$TARGETS" '"tc-worker: target list \($n): \(.summary.total) items; by the file alone \(.summary.eligible) free, \(.summary.blocked) waiting on others, \(.summary.inflight) in flight, \(.summary.done) done"'
+      - name: Check before filing
+        if: ${{ inputs.check && inputs.kind == 'roadmap' }}
+        env:
+          MODEL: ${{ inputs.model }}
+          EFFORT: ${{ inputs.effort }}
+          SRC: https://raw.githubusercontent.com/${{ github.repository }}/${{ github.sha }}/worker
+        run: |
+          # Input check (see the header): the four files of the check, from this repository at the commit of the run. This
+          # step never fails: when a file is missing or not sound it removes all four, and the rounds of this machine then
+          # run exactly as without the input (the step Worker round adds the paragraph only when all of them are there).
+          set +e
+          d="$RUNNER_TEMP/worker"; mkdir -p "$d"; ok=1
+          for f in fresh-check.sh fresh-check-loop.sh fresh-check-prompt.txt check-note.txt; do
+            curl -sSfL --retry 3 --max-time 60 "$SRC/$f" -o "$d/$f" && [ -s "$d/$f" ] || ok=
+          done
+          [ -z "$ok" ] || bash -n "$d/fresh-check.sh" || ok=
+          [ -z "$ok" ] || bash -n "$d/fresh-check-loop.sh" || ok=
+          [ -z "$ok" ] || grep -q '__CHECK__' "$d/check-note.txt" || ok=
+          if [ -n "$ok" ]; then
+            chmod 755 "$d/fresh-check.sh" "$d/fresh-check-loop.sh"; printf 'MODEL=%s\nEFFORT=%s\n' "$MODEL" "$EFFORT" > "$d/check.conf"
+            echo "tc-worker: check before filing ready (second session: $MODEL, effort $EFFORT)"
+          else
+            rm -f "$d/fresh-check.sh" "$d/fresh-check-loop.sh" "$d/fresh-check-prompt.txt" "$d/check-note.txt" "$d/check.conf"
+            echo "::warning::tc-worker: the files of the check before filing are not available; this machine files without the check"
+          fi
+          exit 0
       - name: Earlier work
         if: ${{ inputs.resume != '' && inputs.kind == 'roadmap' }}
         env:
@@ -380,6 +429,7 @@ jobs:
           AGAIN: ${{ inputs.again_min }}
           KEEP: ${{ inputs.keep }}
           RESUME: ${{ inputs.resume }}
+          CHECK: ${{ inputs.check }}
           # A target the worker chooses itself is claimed for this many seconds and is not renewed; the worker's default
           # (25 minutes) is shorter than a proof, so another worker could take the same target. With keep: 6 hours, a whole job.
           CLAIM_TTL: ${{ inputs.keep && '21600' || (inputs.kind == 'roadmap' && '14400' || '1500') }}
@@ -398,6 +448,13 @@ jobs:
           timeout 300 bash -c 'while pgrep -x rm >/dev/null; do sleep 2; done' || echo "tc-worker: the delete still runs"
           set +e
           export GIT_HTTP_LOW_SPEED_LIMIT=1000 GIT_HTTP_LOW_SPEED_TIME=120   # a download by git that stands still ends with an error
+          # Input check (see the header): the second sessions of the check are started by this step, in the background, because
+          # the author's own shell has no login. The loop takes requests (two data files each) from fresh-check.sh, answers them,
+          # tests the second session once now, and ends within seconds of this shell. It gets the login as this step has it, as
+          # a variable; it changes no checkout and cannot change how a round ends. Only the checkouts of the worker are read.
+          if [ "$CHECK" = true ] && [ "$KIND" = roadmap ] && [ "$BILLING" != api ] && [ -s "$RUNNER_TEMP/worker/fresh-check-loop.sh" ] && [ -s "$RUNNER_TEMP/worker/fresh-check.sh" ]; then
+            bash "$RUNNER_TEMP/worker/fresh-check-loop.sh" "$RUNNER_TEMP/worker" $$ "$HOME/.local/share/tauceti" &
+          fi
           # Live view (see the header): a follower prints into this step's output, about every 12 s, what the AI writes and one short
           # line per tool call, each line with the worker id of the lane and the UTC time. It reads the agent logs only (rendered text or
           # raw events, a new file for every round, any number of lanes), starts with an empty environment, and ends within a second of
@@ -829,6 +886,19 @@ jobs:
                 args+=(--extra-roadmap-prompt "${note}Unfinished files of an earlier session on this same target lie in $RUNNER_TEMP/worker/earlier (the file BASE there names the commit they were written against). Read them first, copy what is sound into the checkout and go on from there; nothing in them counts as checked until it compiles.")
                 echo "tc-worker: the place of the earlier files passed to the round${note:+, after the proof note}"
               elif [ "$INSTRUCTIONS" = true ]; then args+=(--extra-roadmap-prompt "$(cat "$RUNNER_TEMP/worker/proof-note.txt")"); echo "tc-worker: proof note passed to the round"; fi
+              # Input check (see the header): one more paragraph of the extra roadmap prompt, after what the round has
+              # already (proof note, earlier files), or alone. It names the script by its full path. Only when the step
+              # Check before filing left its files; a text that would be longer than the worker allows (4096) is not added.
+              if [ "$CHECK" = true ] && [ -s "$RUNNER_TEMP/worker/check-note.txt" ] && [ -s "$RUNNER_TEMP/worker/fresh-check.sh" ]; then
+                local cn ci ch=; cn=$(cat "$RUNNER_TEMP/worker/check-note.txt"); cn=${cn//__CHECK__/$RUNNER_TEMP/worker/fresh-check.sh}
+                for ci in "${!args[@]}"; do
+                  if [ "${args[$ci]}" = --extra-roadmap-prompt ]; then ch=1
+                    if [ $(( ${#args[$((ci + 1))]} + ${#cn} )) -lt 4000 ]; then args[$((ci + 1))]="${args[$((ci + 1))]} $cn"; ch=2; fi
+                  fi
+                done
+                if [ -z "$ch" ] && [ ${#cn} -lt 4000 ]; then args+=(--extra-roadmap-prompt "$cn"); ch=2; fi
+                if [ "$ch" = 2 ]; then echo "tc-worker: check before filing asked of the round"; else echo "tc-worker: the paragraph of the check does not fit, this round runs without the check"; fi
+              fi
             fi
             [ "$DRY" = true ] && args+=(--dry-run)
             # setup takes ~10 of the job's 345 minutes, and the summary below must still print
@@ -989,7 +1059,14 @@ jobs:
         env:
           BILLING: ${{ inputs.billing }}
           GRANT: ${{ inputs.grant }}
+          CHECK: ${{ inputs.check }}
         run: |
+          # input check: the test of the second session at the start, and one status line per target that asked for the check
+          # (time, seconds, numbers, or the masked reason why there was no answer; no text of the answer)
+          if [ "$CHECK" = true ]; then
+            if [ -s "$RUNNER_TEMP/worker/fresh-check-loop.sh" ]; then bash "$RUNNER_TEMP/worker/fresh-check-loop.sh" --summary "$RUNNER_TEMP/worker" || true
+            else echo "tc-worker: check before filing: its files were not available on this machine, no check ran"; fi
+          fi
           # billing api: the numbers of the worker's ledger and nothing else of it
           if [ "$BILLING" = api ]; then
             tauceti budget --json 2>/dev/null | jq -er --arg g "$GRANT" '"tc-worker: grant \($g), balance \(.balance), recorded spend \(.spent), pending \(.pending), sessions not closed \(.active_sessions | length), unresolved \(.unresolved | length), provisional \(.provisional | length)"' || echo "tc-worker: no reading of the worker's ledger"
