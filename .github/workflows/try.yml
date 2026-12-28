@@ -130,6 +130,6 @@ jobs:
             bash "$S" fetch "$d/state/$B/home/.cache/lake" "$w"; echo "try: worker B: code $?, $((SECONDS - t)) s"
           else echo "try: worker B would download everything as worker A did; not done, to spare the file server"; fi
           echo "== how old may a copy be"
-          bash "$S" delta "$w" 1 3 10 30 90
+          bash "$S" delta "$w" 1 2 3 5 8
           ls "$d/state"; df -h / "$d" | tail -2
           [ -n "$(find "$d/state/$A/home/.cache/lake/revisions" -name '*.jsonl' 2>/dev/null | head -1)" ]

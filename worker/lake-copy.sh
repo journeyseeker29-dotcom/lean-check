@@ -20,7 +20,7 @@
 #                                     the archives another worker's own fetch has finished. 1 = an agent has begun, no more
 #   fetch <store> <work folder>       the official fetch on TauCeti main into <store>; prints what it still downloaded
 #   pack <store> <work folder> <copy> a new copy from a store that `fetch` has just completed
-#   delta <work folder> <n> [<n>..]   how many archives a copy that is n commits old lacks (maps only, for choosing the pace)
+#   delta <work folder> <n> [<n>..]   how many archives a copy that is n landings of main old lacks (maps only)
 #   stat <data folder>                one line per worker: what its own fetches downloaded, and refusals
 set -u
 export LC_ALL=C
@@ -129,7 +129,7 @@ checkout() {  # <work folder>: TauCeti main with the history Lake walks back thr
   mkdir -p "$w" || return 1
   if [ ! -d "$w/TauCeti/.git" ]; then
     rm -rf "$w/TauCeti"
-    timeout 900 git clone --quiet --depth 130 --single-branch --branch main "$SOURCE" "$w/TauCeti" || { say "no checkout of TauCeti main"; return 1; }
+    timeout 900 git clone --quiet --depth 400 --single-branch --branch main "$SOURCE" "$w/TauCeti" || { say "no checkout of TauCeti main"; return 1; }
     # the toolchain and the packages Lake needs to read the workspace, now and not inside the fetch that is timed
     (cd "$w/TauCeti" && timeout 1200 lake env true > "$w/prepare.log" 2>&1) || { say "the workspace does not load yet:"; tail -n 5 "$w/prepare.log" | cut -c1-300; }
   fi
@@ -195,22 +195,27 @@ pack() {  # <store> <work folder> <copy>
 }
 
 delta() {  # <work folder> <n>...: maps only (one request each), into a store of its own
-  local w=$1 l="$1/maps" head r n got; shift
+  # Main moves in landings: many commits with one commit time, and the project publishes a map for the last of them.
+  local w=$1 l="$1/maps" head n got tips; shift
   checkout "$w" || return 1
   mkdir -p "$l"
   lake_get "$w" "$l" "$w/delta.log" --mappings-only --max-revs=100 || { say "no map for main"; tail -n 4 "$w/delta.log" | cut -c1-300; return 1; }
   head=$(revision "$w" "$l") || return 1
   named "$l/revisions/TauCeti/$head.jsonl" > "$w/head.names"
   say "main's newest published commit ${head:0:12} ($(git -C "$w/TauCeti" log -1 --format=%cI "$head")) names $(wc -l < "$w/head.names") archives"
+  # the last commit of each landing, newest first; the first line is the landing of $head itself
+  tips=$(git -C "$w/TauCeti" log --first-parent --format='%H %ct' "$head" | awk '!seen[$2]++ {print $1}')
+  say "the checkout reaches back $(git -C "$w/TauCeti" rev-list --count "$head") commits and $(printf '%s\n' "$tips" | wc -l) landings"
   for n in "$@"; do
-    got=
-    for r in $(git -C "$w/TauCeti" rev-list -n 12 "$head~$n" 2>/dev/null); do   # the nearest published commit at or below
-      if lake_get "$w" "$l" "$w/delta.log" --mappings-only --rev "$r" && [ -f "$l/revisions/TauCeti/$r.jsonl" ]; then got=$r; break; fi
-    done
-    [ -n "$got" ] || { say "no published commit near $n commits back"; continue; }
+    got=$(printf '%s\n' "$tips" | sed -n "$((n + 1))p")
+    [ -n "$got" ] || { say "no landing $n back in this checkout"; continue; }
+    if ! lake_get "$w" "$l" "$w/delta.log" --mappings-only --rev "$got" || [ ! -f "$l/revisions/TauCeti/$got.jsonl" ]; then
+      say "landing $n back (${got:0:12}) has no published map: $(tail -n 1 "$w/delta.log" | cut -c1-200)"; continue
+    fi
     named "$l/revisions/TauCeti/$got.jsonl" > "$w/old.names"
-    say "a copy of ${got:0:12} ($(git -C "$w/TauCeti" rev-list --count "$got..$head") commits, $(( ($(git -C "$w/TauCeti" log -1 --format=%ct "$head") - $(git -C "$w/TauCeti" log -1 --format=%ct "$got")) / 60 )) minutes older)" \
-        "lacks $(comm -23 "$w/head.names" "$w/old.names" | wc -l) of the archives of ${head:0:12}"
+    say "a copy of landing $n back (${got:0:12}, $(git -C "$w/TauCeti" rev-list --count "$got..$head") commits and" \
+        "$(( ($(git -C "$w/TauCeti" log -1 --format=%ct "$head") - $(git -C "$w/TauCeti" log -1 --format=%ct "$got")) / 60 )) minutes older)" \
+        "lacks $(comm -23 "$w/head.names" "$w/old.names" | wc -l) of the $(wc -l < "$w/head.names") archives of ${head:0:12}"
   done
 }
 
