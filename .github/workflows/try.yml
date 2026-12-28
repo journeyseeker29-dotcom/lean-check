@@ -1,35 +1,38 @@
-# Runs one test file of the branch it is started on, klaus-test/<test>. Public or made-up data only.
+# TEST VERSION, branch keep-pairs only (never merge this file into another branch): test of kept work (input keep of
+# tc-worker) for several workers of one machine, worker/test/keep-pairs-test.sh. Made-up files only: no AI, no Lean,
+# no official worker, no claim, no pull request.
 #   trigger   workflow_dispatch only, by the repository owner. Never add pull_request(_target), push, schedule or issue events.
-#   rights    no secret; the job's own token can only read.
+#   rights    in mode pairs TC_GH_TOKEN goes to the GitHub login step only, as in tc-worker; that login serves the test
+#             step, which stores its made-up archives in the private report repository and reads them back, as a real
+#             run does. No login of any AI and no API key in any step. No `set -x`, no dump of the environment. The
+#             job's own token can only read.
 name: try
-run-name: "try | ${{ inputs.test }} @ ${{ github.ref_name }}"
+run-name: "try | keep-pairs ${{ inputs.test }} @ ${{ github.ref_name }}"
 on:
   workflow_dispatch:
     inputs:
       test:
-        description: file name in klaus-test/
+        description: offline (stand-in folders on the machine, no login) or pairs (also two stand-in workers through the workflow's own steps, about 14 minutes)
         required: true
 permissions:
   contents: read
 jobs:
   try:
-    if: ${{ github.event_name == 'workflow_dispatch' && github.actor == github.repository_owner && github.triggering_actor == github.repository_owner }}
+    if: ${{ github.event_name == 'workflow_dispatch' && github.actor == github.repository_owner && github.triggering_actor == github.repository_owner && github.ref_name == 'keep-pairs' && (inputs.test == 'offline' || inputs.test == 'pairs') }}
     runs-on: ubuntu-24.04
-    timeout-minutes: 40
+    timeout-minutes: 30
     steps:
       - uses: actions/checkout@v4
         with:
           persist-credentials: false
-      - name: Git objects of an earlier clone
-        continue-on-error: true
-        uses: actions/cache/restore@v4
-        with:
-          path: ${{ runner.temp }}/TauCeti/.git
-          key: tc-git-v1-none
-          restore-keys: tc-git-v1-
+      - name: GitHub login (mode pairs)
+        if: ${{ inputs.test == 'pairs' }}
+        env:
+          TOK: ${{ secrets.TC_GH_TOKEN }}
+        run: |
+          printf '%s' "$TOK" | env -u GH_TOKEN -u GITHUB_TOKEN gh auth login --with-token
+          gh auth status >/dev/null 2>&1 && echo "logged in"
       - name: Test
         env:
-          TEST: ${{ inputs.test }}
-        run: |
-          [[ $TEST =~ ^test_[a-z_]+\.py$ ]]
-          python3 -I -X utf8 "klaus-test/$TEST"
+          MODE: ${{ inputs.test }}
+        run: bash worker/test/keep-pairs-test.sh
