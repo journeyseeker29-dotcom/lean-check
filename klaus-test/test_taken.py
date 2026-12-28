@@ -22,9 +22,12 @@ bad = []
 for roadmap, terms, want in (("OneStepMethodsForODEs", ["5.4", "not_hasOrder_of_isExplicit"], ["#70382", "#70496"]),
                              ("StirlingLahAndBellNumbers", ["3.5", "twelvefold way relabelling"], ["#70452"]),
                              ("ShortGRH/CrystallineRepresentationsAndKisinModules", ["5.2", "period matrices chart"], ["#74093"]),
+                             ("RegularSturmLiouvilleProblems", ["1.1", "1.2", "Prüfer variables"], ["#23053"]),   # our own account: a HIT too
                              ("NoSuchRoadmapAtAll", ["9.9", "no_such_declaration_name_here"], [])):
     r = run("ask", roadmap, *terms)
     hits = [l for l in r.stdout.splitlines() if l.startswith("HIT")]
+    if "CANNOT SAY which claims" in r.stdout:
+        bad.append("the claim store was not read")
     if complete:
         for w in want:
             if not any(w + " " in l for l in hits):

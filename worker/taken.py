@@ -3,7 +3,10 @@
 
   taken.py refresh [--force]         fetch ALL open pull requests of GitHub and of the project's own server and write the table
   taken.py ask <roadmap> <term>...   is this target taken? Terms: section numbers (5.4), names of target declarations, title
-                                     words. Prints only the hits. Exit 0 = no hit by another author, 1 = hit, 2 = cannot say.
+                                     words. Prints only the hits: HIT = an open pull request on that section or declaration
+                                     (also one of our own account: another machine), CLAIM = a valid claim of a worker on that
+                                     roadmap (claim store, read fresh at every question). Exit 0 = none, 1 = HIT or CLAIM,
+                                     2 = cannot say.
   taken.py status                    one line: how complete and how old the table is
   taken.py pairs <author> [--json]   the open pull requests of <author> against all others (the watch on the lead's PC)
 
@@ -21,6 +24,7 @@ import concurrent.futures as cf, gzip, json, os, re, subprocess, sys, time, urll
 
 GH = "https://api.github.com"
 REPO = "TauCetiProject/TauCeti"
+CLAIMS = "TauCetiProject/tauceti-claims"
 FG = "https://git.taucetiproject.org/api/v1/repos/TauCetiProject/TauCeti"
 MIN_AGE = 600                       # seconds between two fetches of one server on this machine
 HERE = os.path.dirname(os.path.abspath(__file__))
@@ -339,8 +343,54 @@ def ask(roadmap, terms, me=""):
             kind = "weak"; why.append("no common roadmap")
         else:
             continue
-        hits.append((kind if not (me and r["u"] == me) else "own", r, "; ".join(why) or "same roadmap"))
+        if me and r["u"] == me:
+            why.append("ANOTHER MACHINE OF OUR OWN ACCOUNT")
+        hits.append((kind, r, "; ".join(why) or "same roadmap"))
     return hits
+
+
+def claims(roadmap, terms, tok=""):
+    """valid claims of the claim store on this roadmap, read now -> (lines, number of claim refs not read).
+    A claim is refs/tauceti-claims/author/<roadmap>/<id>; its commit message is the lease (owner, host, expires_at).
+    All claims under the roadmap's own name are read; under a container (ShortGRH/<id>) only those whose id shares a
+    section number or a word with the question, the others are counted. Raises RuntimeError when the store cannot be read."""
+    parts = [x.lower() for x in roadmap.strip("`").split("/") if x and x not in ("TauCetiRoadmap", "README.md")]
+    if not parts:
+        return [], 0
+    refs, url = [], f"{GH}/repos/{CLAIMS}/git/matching-refs/tauceti-claims/author/?per_page=100"
+    for _ in range(30):
+        page, h = get(url, tok)
+        refs += page
+        m = re.search(r'<([^>]+)>;\s*rel="next"', h.get("Link") or "")
+        if not m:
+            break
+        url = m.group(1)
+    else:
+        raise RuntimeError("the claim store has more pages than expected")
+    toks = {t.lstrip("§").lower() for t in terms if re.fullmatch(r"§?\d+(\.\d+)+", t)} | set(words(" ".join(terms))) | {k for k in map(namekey, terms) if k}
+    take, skipped = [], 0
+    for r in refs:
+        c = str(r.get("ref", "")).split("/author/", 1)[-1].split("/")
+        rm, cid = [x.lower() for x in c[:-1]], c[-1].lower()
+        if parts[-1] in rm:
+            take.append(("CLAIM", r))
+        elif set(parts[:-1]) & set(rm):
+            if any(t in cid or t.replace("_", "-") in cid for t in toks):
+                take.append(("claim?", r))
+            else:
+                skipped += 1
+
+    def lease(x):
+        kind, r = x
+        j = json.loads(get(f"{GH}/repos/{CLAIMS}/git/commits/{r['object']['sha']}", tok)[0]["message"])
+        return kind, r["ref"].split("/tauceti-claims/", 1)[-1], j
+    out = []
+    with cf.ThreadPoolExecutor(8) as ex:
+        for kind, key, j in ex.map(lease, take):
+            left = (float(j.get("expires_at") or 0) - time.time()) / 60
+            if left > 0:
+                out.append(f"{kind:6} {clean(key, 120)} by {clean(j.get('owner'), 20)} on {clean(j.get('host'), 20)}, valid for {left:.0f} more minutes")
+    return out, skipped
 
 
 def fmt(kind, r, why):
@@ -396,12 +446,21 @@ def main(a):
         if any(time.time() - (st.get(s) or {}).get("at", 0) > MIN_AGE for s in ("github", "forge")):
             st = refresh(quiet=True)
         hits = ask(a[1], a[2:], st.get("me", ""))
-        for kind in ("HIT", "own", "weak"):
+        for kind in ("HIT", "weak"):
             for h in sorted((h for h in hits if h[0] == kind), key=lambda h: h[1]["d"]):
                 print(fmt(*h))
+        cl, skipped, cerr = [], 0, ""
+        try:
+            cl, skipped = claims(a[1], a[2:], token())
+        except Exception as e:
+            cerr = clean(e, 160)
+        for l in cl:
+            print(l)
         bad = problems(st)
         c = lambda k: sum(1 for h in hits if h[0] == k)
-        print(f"taken: {c('HIT')} by others, {c('own')} of your own account, {c('weak')} weak (title words only), for {a[1]} {' '.join(a[2:])}".rstrip())
+        nc = sum(1 for l in cl if l.startswith("CLAIM"))
+        print(f"taken: {c('HIT')} open pull requests (HIT), {nc} valid claims on the roadmap (CLAIM), {c('weak')} weak hints, for {a[1]} {' '.join(a[2:])}".rstrip()
+              + (f"; {skipped} claims under the parent roadmap were not read (their ids share nothing with the question)" if skipped else ""))
         for b in bad:
             print("taken: CANNOT SAY that the target is free: " + b)
         if bad:
@@ -409,7 +468,10 @@ def main(a):
         else:
             s = lambda k: st[k]
             print(f"taken: both lists complete (GitHub {s('github')['got']}, project server {s('forge')['got']} open), {max(time.time() - s('github')['at'], time.time() - s('forge')['at']) / 60:.0f} min old")
-        return 2 if bad else 1 if c("HIT") else 0
+        if cerr:
+            print(f"taken: CANNOT SAY which claims are valid ({cerr}): list them with `git ls-remote https://github.com/{CLAIMS} 'refs/tauceti-claims/author/*'` and read the roadmap's lines")
+            bad.append(cerr)
+        return 2 if bad else 1 if c("HIT") or nc else 0
     if a[0] == "pairs" and len(a) >= 2:
         st = load("status.json", {}) or {}
         ps = pairs(a[1])
