@@ -246,11 +246,11 @@ jobs:
       # One copy of the project's build files for the workers of this machine (worker/lake-copy.sh): the archives and the
       # revision map of a recent main commit, as one official `lake cache get` downloaded them in the workflow tc-lake-copy,
       # before any agent ran. Each worker's own store starts with them (seedstore below), so the worker's own fetch asks the
-      # project's file server only for what is newer: fewer requests, the same requests. No copy, a damaged one, a slow
-      # restore: the folder is removed, the mark below is not set, and every worker downloads everything, as before.
+      # project's file server only for what is newer: fewer requests of the same kind. No copy, a damaged one, a restore or a
+      # check of more than five minutes: the mark below is not set, and every worker downloads everything, as before.
       - name: Copy of the project's build files (restore)
         continue-on-error: true
-        timeout-minutes: 8
+        timeout-minutes: 5
         uses: actions/cache/restore@v4
         with:
           path: ~/.local/share/tauceti/lake-copy
@@ -258,7 +258,7 @@ jobs:
           restore-keys: tc-lake-v1-
       - name: Copy of the project's build files (check)
         continue-on-error: true
-        timeout-minutes: 8
+        timeout-minutes: 5
         env:
           SRC: https://raw.githubusercontent.com/${{ github.repository }}/${{ github.sha }}/worker
         run: |
@@ -267,7 +267,7 @@ jobs:
           # agent, can change what the lanes run and what they hand to a worker. The mark is the last thing written.
           if [ -d "$c" ] && curl -sSfL --retry 3 "$SRC/lake-copy.sh" -o "$RUNNER_TEMP/lake-copy.sh" &&
              sudo install -o root -g root -m 0555 "$RUNNER_TEMP/lake-copy.sh" "$s" &&
-             timeout 360 bash "$s" check "$c" && sudo chown -R root:root "$c" && sudo touch "$s.ok"; then exit 0; fi
+             timeout 200 bash "$s" check "$c" && sudo chown -R root:root "$c" && sudo touch "$s.ok"; then exit 0; fi
           sudo rm -rf "$c" "$s.ok"
           echo "tc-worker: no copy of the project's build files on this machine; the workers download them as before"
       - name: Worker instructions

@@ -73,7 +73,7 @@ jobs:
       - name: Copy of the project's build files (restore)
         if: ${{ inputs.test != 'lake-nocopy' }}
         continue-on-error: true
-        timeout-minutes: 8
+        timeout-minutes: 5
         uses: actions/cache/restore@v4
         with:
           path: ~/.local/share/tauceti/lake-copy
@@ -87,7 +87,7 @@ jobs:
           echo "try: byte 1000 of $f overwritten"
       - name: Copy of the project's build files (check)
         continue-on-error: true
-        timeout-minutes: 8
+        timeout-minutes: 5
         env:
           SRC: https://raw.githubusercontent.com/${{ github.repository }}/${{ github.sha }}/worker
         run: |
@@ -96,7 +96,7 @@ jobs:
           # agent, can change what the lanes run and what they hand to a worker. The mark is the last thing written.
           if [ -d "$c" ] && curl -sSfL --retry 3 "$SRC/lake-copy.sh" -o "$RUNNER_TEMP/lake-copy.sh" &&
              sudo install -o root -g root -m 0555 "$RUNNER_TEMP/lake-copy.sh" "$s" &&
-             timeout 360 bash "$s" check "$c" && sudo chown -R root:root "$c" && sudo touch "$s.ok"; then exit 0; fi
+             timeout 200 bash "$s" check "$c" && sudo chown -R root:root "$c" && sudo touch "$s.ok"; then exit 0; fi
           sudo rm -rf "$c" "$s.ok"
           echo "tc-worker: no copy of the project's build files on this machine; the workers download them as before"
       - name: Two workers start

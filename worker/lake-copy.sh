@@ -59,7 +59,7 @@ check() {  # <copy>
     say "the copy's files are not the files of its list"; rm -rf "$t"; return 1
   fi
   rm -rf "$t"
-  if ! (cd "$c" && timeout 600 sha256sum --quiet --strict -c MANIFEST >/dev/null 2>&1); then
+  if ! (cd "$c" && timeout 180 sha256sum --quiet --strict -c MANIFEST >/dev/null 2>&1); then
     say "the copy's files do not have the sums of its list"; return 1
   fi
   say "copy of commit ${rev:0:12} is complete and unchanged: $n archives, $(du -sm "$c" | cut -f1) MB, made $(cut -d' ' -f1 "$c/INFO" 2>/dev/null)"
@@ -195,7 +195,8 @@ pack() {  # <store> <work folder> <copy>
 }
 
 delta() {  # <work folder> <n>...: maps only (one request each), into a store of its own
-  # Main moves in landings: many commits with one commit time, and the project publishes a map for the last of them.
+  # Main moves in landings: up to a hundred and more commits within seconds, then nothing for 20 minutes to hours. The
+  # project publishes a map for the last commit of a landing.
   local w=$1 l="$1/maps" head n got tips; shift
   checkout "$w" || return 1
   mkdir -p "$l"
@@ -204,7 +205,7 @@ delta() {  # <work folder> <n>...: maps only (one request each), into a store of
   named "$l/revisions/TauCeti/$head.jsonl" > "$w/head.names"
   say "main's newest published commit ${head:0:12} ($(git -C "$w/TauCeti" log -1 --format=%cI "$head")) names $(wc -l < "$w/head.names") archives"
   # the last commit of each landing, newest first; the first line is the landing of $head itself
-  tips=$(git -C "$w/TauCeti" log --first-parent --format='%H %ct' "$head" | awk '!seen[$2]++ {print $1}')
+  tips=$(git -C "$w/TauCeti" log --first-parent --format='%H %ct' "$head" | awk 'NR == 1 || prev - $2 > 120 {print $1} {prev = $2}')
   say "the checkout reaches back $(git -C "$w/TauCeti" rev-list --count "$head") commits and $(printf '%s\n' "$tips" | wc -l) landings"
   for n in "$@"; do
     got=$(printf '%s\n' "$tips" | sed -n "$((n + 1))p")
