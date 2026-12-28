@@ -19,7 +19,7 @@ What it does, as root, in its own session, beside the round (it never touches th
                  itself ended or killed -> a second small process (the keeper) continues all; a new start -> all continued.
   under 4000 MB  notes the ten biggest processes (name, memory, lane, for Lean the file) and sends them at once to
                  killed/<run>.txt on branch live of the private report repository (at most once in 5 minutes).
-  under 1500 MB  and less than 1500 MB of swap left: last resort. It ends (SIGKILL) the biggest process of the Lean family
+  under 1500 MB  and free memory plus free swap under 3000 MB: last resort. It ends (SIGKILL) the biggest process of the Lean family
                  (lean, lake, the toolchain's programs, the verifier's native checkers) that holds at least 500 MB, at
                  most one every 3 seconds, and sends the note again with what it ended. No such process: it ends nothing
                  and says so in the note. While swap is left nothing is ended: two files of the library need 13.9 GB
@@ -275,7 +275,7 @@ def guard(run, sender, ours):
     stamp = lambda t: time.strftime('%H:%M:%S', time.gmtime(t))
     def note():
         head = [f"run {run} | written {time.strftime('%Y-%m-%d %H:%M:%S', time.gmtime())} UTC | lowest free memory {lowest} MB | processes ended by the guard {ended} | paused and continued {pauses}",
-                f"levels: huge compilations in turn (listed files always, every lean of {BIG_MB} MB or more under {PAUSE_MB} MB free), note under {NOTE_MB} MB, end the biggest Lean process under {KILL_MB} MB with less than {SWAP_KEEP_MB} MB of swap left", ""]
+                f"levels: huge compilations in turn (listed files always, every lean of {BIG_MB} MB or more under {PAUSE_MB} MB free), note under {NOTE_MB} MB, end the biggest Lean process under {KILL_MB} MB when memory plus swap left is under {KILL_MB + SWAP_KEEP_MB} MB", ""]
         sender.push("\n".join(head + events[-160:]) + "\n")
     def go(pid, why):
         o = ours.pop(pid, None)
@@ -316,7 +316,7 @@ def guard(run, sender, ours):
                     last_note = now
                     events.append(f"{stamp(now)} free {av} MB (swap free {swapfree} of {swap} MB): the biggest processes")
                     events.extend(table(procs)); note()
-                if av < KILL_MB and (swapfree is None or swapfree < SWAP_KEEP_MB) and now - last_end >= KILL_GAP_S:
+                if av < KILL_MB and (swapfree is None or av + swapfree < KILL_MB + SWAP_KEEP_MB) and now - last_end >= KILL_GAP_S:
                     for p in procs:
                         if p["family"]: adjust(p["pid"], 800)
                     v = pick(procs)
