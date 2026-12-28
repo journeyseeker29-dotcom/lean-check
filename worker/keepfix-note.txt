@@ -1,0 +1,7 @@
+# Unfinished files of an earlier repair round
+
+An earlier repair round on pull request #__PR__ ended before it pushed anything (its machine was stopped, or the round failed). The Lean files and notes it had changed against commit `__HEAD__` were copied __AGE__ minutes before this round began. They lie in `__FILES__` (__COUNT__ files, under the same relative paths as in the repository; the file `BASE` there is only a label).
+They are unchecked: nobody has compiled, tested or reviewed them, and they may be half-written or wrong. Treat them as a draft that may save time, never as finished work. The review findings on the pull request remain the task: read them yourself, as always, decide for each finding what is right, and compile and test everything you keep.
+Use the files only if this round repairs review findings on that pull request and `git rev-parse HEAD` in your checkout is that commit; otherwise ignore them.
+Nothing else is different: the round's instructions, the effort, compiling, testing and every rule hold unchanged.
+The folder is not part of the pull request: take from it only what you have checked yourself, and do not mention it in a commit, the description or a reply.
