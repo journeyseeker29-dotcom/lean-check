@@ -1,0 +1,94 @@
+# One copy of the project's build files (the TauCeti Lake cache) for all worker machines of this repository.
+# worker/lake-copy.sh says what a copy is and why. This job makes it: the official `lake cache get` on TauCeti main, into a
+# store that holds the copy before this one, so that only what main has changed is downloaded; then the archives and the
+# revision map of the newest published commit are stored in this repository's GitHub cache under tc-lake-v1-<commit>.
+# tc-worker restores the newest one. Started on the default branch, the copy can be read by the runs of every branch.
+#
+# THIS REPOSITORY IS PUBLIC: logs can be read by anyone. The job holds no secret and its own token can only read.
+#   trigger   by the owner (workflow_dispatch, or called by a workflow the owner started), and by the clock on the default
+#             branch: a run that finds a copy of main's newest commit ends within a minute. Never add pull_request(_target),
+#             push or issue events: a copy must come from a run of this repository's own branches and from nothing else.
+#   content   only what the official Lake has just downloaded and checked in this job, before anything else touched it.
+name: tc-lake-copy
+run-name: "tc-lake-copy | ${{ github.event_name }} @ ${{ github.ref_name }}"
+on:
+  workflow_dispatch:
+    inputs:
+      full:
+        description: start from nothing, not from the copy before this one (a full download)
+        type: boolean
+        default: false
+  workflow_call:
+    inputs:
+      full:
+        type: boolean
+        default: false
+  schedule:
+    - cron: '9,29,49 * * * *'
+permissions:
+  contents: read
+jobs:
+  copy:
+    if: ${{ github.event_name == 'schedule' || (github.actor == github.repository_owner && github.triggering_actor == github.repository_owner) }}
+    runs-on: ubuntu-24.04
+    timeout-minutes: 60
+    concurrency:
+      group: tc-lake-copy-${{ github.ref }}
+    steps:
+      - name: Main's newest commit
+        id: head
+        run: |
+          h=$(timeout 60 git ls-remote https://github.com/TauCetiProject/TauCeti refs/heads/main | cut -c1-40)
+          [[ $h =~ ^[0-9a-f]{40}$ ]] || { echo "::error::tc-lake-copy: main's newest commit is not readable"; exit 1; }
+          echo "sha=$h" >> "$GITHUB_OUTPUT"; echo "tc-lake-copy: main is at ${h:0:12}"
+      - name: Is there a copy of that commit?
+        id: have
+        if: ${{ !inputs.full }}
+        uses: actions/cache/restore@v4
+        with:
+          path: ~/.local/share/tauceti/lake-copy
+          key: tc-lake-v1-${{ steps.head.outputs.sha }}
+          lookup-only: true
+      - uses: actions/checkout@v4
+        if: ${{ steps.have.outputs.cache-hit != 'true' }}
+        with:
+          persist-credentials: false
+      - name: Install elan
+        if: ${{ steps.have.outputs.cache-hit != 'true' }}
+        run: |
+          curl -sSfL --retry 6 --retry-all-errors https://raw.githubusercontent.com/leanprover/elan/master/elan-init.sh -o "$RUNNER_TEMP/elan-init.sh"
+          bash "$RUNNER_TEMP/elan-init.sh" -y --default-toolchain none
+          echo "$HOME/.elan/bin" >> "$GITHUB_PATH"
+      - name: The copy before this one
+        if: ${{ steps.have.outputs.cache-hit != 'true' && !inputs.full }}
+        continue-on-error: true
+        timeout-minutes: 10
+        uses: actions/cache/restore@v4
+        with:
+          path: ~/.local/share/tauceti/lake-copy
+          key: tc-lake-v1-none
+          restore-keys: tc-lake-v1-
+      - name: Official fetch on main and the new copy
+        id: make
+        if: ${{ steps.have.outputs.cache-hit != 'true' }}
+        run: |
+          c="$HOME/.local/share/tauceti/lake-copy"; l="$RUNNER_TEMP/store"; w="$RUNNER_TEMP/lake-work"; S="$GITHUB_WORKSPACE/worker/lake-copy.sh"
+          df -h / | tail -1
+          old=none
+          # the copy before this one, if it is complete and unchanged, becomes the store's first content
+          if [ -d "$c" ] && bash "$S" check "$c" && bash "$S" adopt "$c" "$l"; then old=$(head -c 40 "$c/REVISION")
+          else rm -rf "$l"; echo "tc-lake-copy: no usable copy before this one: a full download"; fi
+          rm -rf "$c"
+          bash "$S" fetch "$l" "$w" || { echo "::error::tc-lake-copy: the official fetch failed; no new copy, the last one stays"; exit 1; }
+          bash "$S" pack "$l" "$w" "$c" || { echo "::error::tc-lake-copy: no copy could be packed; the last one stays"; exit 1; }
+          new=$(head -c 40 "$c/REVISION")
+          if [ "$new" = "$old" ]; then echo "tc-lake-copy: commit ${new:0:12} is still the newest that main has published; its copy exists, nothing to store"; exit 0; fi
+          bash "$S" check "$c" || { echo "::error::tc-lake-copy: the new copy does not pass its own check; nothing stored"; exit 1; }
+          echo "rev=$new" >> "$GITHUB_OUTPUT"
+          df -h / | tail -1
+      - name: Store the copy
+        if: ${{ steps.make.outputs.rev != '' }}
+        uses: actions/cache/save@v4
+        with:
+          path: ~/.local/share/tauceti/lake-copy
+          key: tc-lake-v1-${{ steps.make.outputs.rev }}

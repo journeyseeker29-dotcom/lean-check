@@ -1,19 +1,25 @@
 # Runs one test file of the branch it is started on, klaus-test/<test>. Public or made-up data only.
 #   trigger   workflow_dispatch only, by the repository owner. Never add pull_request(_target), push, schedule or issue events.
 #   rights    no secret; the job's own token can only read.
+# BRANCH shared-cache ONLY (not for the default branch): the tests of the shared copy of the project's build files.
+#   lake-full     make the copy from nothing (tc-lake-copy, a full download)
+#   lake-make     make the copy as the clock would: nothing if main's newest commit has one, else only what is new
+#   lake-start    a machine with two workers that starts from the copy; the steps are those of tc-worker, word for word
+#   lake-damaged  the same machine with one byte of the restored copy changed: the check must refuse it
+#   lake-nocopy   the same machine without a copy
 name: try
 run-name: "try | ${{ inputs.test }} @ ${{ github.ref_name }}"
 on:
   workflow_dispatch:
     inputs:
       test:
-        description: file name in klaus-test/
+        description: file name in klaus-test/, or one of the lake- tests
         required: true
 permissions:
   contents: read
 jobs:
   try:
-    if: ${{ github.event_name == 'workflow_dispatch' && github.actor == github.repository_owner && github.triggering_actor == github.repository_owner }}
+    if: ${{ github.event_name == 'workflow_dispatch' && github.actor == github.repository_owner && github.triggering_actor == github.repository_owner && !startsWith(inputs.test, 'lake-') }}
     runs-on: ubuntu-24.04
     timeout-minutes: 40
     steps:
@@ -33,3 +39,94 @@ jobs:
         run: |
           [[ $TEST =~ ^test_[a-z_]+\.py$ ]]
           python3 -I -X utf8 "klaus-test/$TEST"
+  make:
+    if: ${{ inputs.test == 'lake-full' || inputs.test == 'lake-make' }}
+    uses: ./.github/workflows/tc-lake-copy.yml
+    with:
+      full: ${{ inputs.test == 'lake-full' }}
+  start:
+    if: ${{ github.event_name == 'workflow_dispatch' && github.actor == github.repository_owner && github.triggering_actor == github.repository_owner && (inputs.test == 'lake-start' || inputs.test == 'lake-damaged' || inputs.test == 'lake-nocopy') }}
+    runs-on: ubuntu-24.04
+    timeout-minutes: 60
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - name: Compressed data folder
+        run: |
+          set +e
+          d="$HOME/.local/share/tauceti"; img=/tc.btrfs
+          [ ! -e "$d" ] || { echo "::warning::tc-worker: the data folder exists already, not compressed"; exit 0; }
+          command -v mkfs.btrfs >/dev/null || sudo apt-get install -y -q btrfs-progs >/dev/null
+          sudo truncate -s 200G $img && sudo mkfs.btrfs -q -m single -d single $img || { echo "::warning::tc-worker: no btrfs"; exit 0; }
+          l=$(sudo losetup -f --show --direct-io=on $img) || l=$(sudo losetup -f --show $img)
+          mkdir -p "$d" && sudo mount -t btrfs -o compress-force=zstd:1,noatime,discard=async "$l" "$d" || { echo "::warning::tc-worker: mount failed"; exit 0; }
+          sudo chown "$(id -u):$(id -g)" "$d"; findmnt "$d"; losetup -l "$l"
+      - name: Install elan
+        run: |
+          curl -sSfL --retry 6 --retry-all-errors https://raw.githubusercontent.com/leanprover/elan/master/elan-init.sh -o "$RUNNER_TEMP/elan-init.sh"
+          bash "$RUNNER_TEMP/elan-init.sh" -y --default-toolchain none
+          echo "$HOME/.elan/bin" >> "$GITHUB_PATH"
+      - name: Copy of the project's build files (restore)
+        if: ${{ inputs.test != 'lake-nocopy' }}
+        continue-on-error: true
+        timeout-minutes: 8
+        uses: actions/cache/restore@v4
+        with:
+          path: ~/.local/share/tauceti/lake-copy
+          key: tc-lake-v1-none
+          restore-keys: tc-lake-v1-
+      - name: One byte of the restored copy changed
+        if: ${{ inputs.test == 'lake-damaged' }}
+        run: |
+          f=$(ls -S "$HOME/.local/share/tauceti/lake-copy/artifacts" | head -1)
+          printf 'X' | dd of="$HOME/.local/share/tauceti/lake-copy/artifacts/$f" bs=1 seek=1000 conv=notrunc status=none
+          echo "try: byte 1000 of $f overwritten"
+      - name: Copy of the project's build files (check)
+        continue-on-error: true
+        timeout-minutes: 8
+        env:
+          SRC: https://raw.githubusercontent.com/${{ github.repository }}/${{ github.sha }}/worker
+        run: |
+          c="$HOME/.local/share/tauceti/lake-copy"; s=/usr/local/lib/tc-lake-copy.sh
+          # The script and the checked copy belong to root from here on: no later process of this job's user, and so no
+          # agent, can change what the lanes run and what they hand to a worker. The mark is the last thing written.
+          if [ -d "$c" ] && curl -sSfL --retry 3 "$SRC/lake-copy.sh" -o "$RUNNER_TEMP/lake-copy.sh" &&
+             sudo install -o root -g root -m 0555 "$RUNNER_TEMP/lake-copy.sh" "$s" &&
+             timeout 360 bash "$s" check "$c" && sudo chown -R root:root "$c" && sudo touch "$s.ok"; then exit 0; fi
+          sudo rm -rf "$c" "$s.ok"
+          echo "tc-worker: no copy of the project's build files on this machine; the workers download them as before"
+      - name: Two workers start
+        run: |
+          set +e
+          d="$HOME/.local/share/tauceti"; S="$GITHUB_WORKSPACE/worker/lake-copy.sh"; w="$RUNNER_TEMP/lake-work"
+          A=worker71; B=worker72
+          seedstore() {  # <worker id>: that worker's own store of build files, if it does not exist yet, starts with the checked
+            # copy of this machine (the two steps "Copy of the project's build files"). Without the mark of the check, or if
+            # anything fails, nothing is done and the worker downloads everything itself.
+            local s=/usr/local/lib/tc-lake-copy.sh d="$HOME/.local/share/tauceti"
+            [ -e "$s.ok" ] && printf '%s' "$1" | grep -Eq '^worker[0-9]{1,3}$' || return 0
+            env -i HOME="$HOME" PATH="$PATH" timeout 400 bash "$s" seed "$d/lake-copy" "$d/state/$1/home/.cache/lake" || true
+          }
+          t=$SECONDS; for x in $A $B; do seedstore $x; done
+          echo "try: both stores after $((SECONDS - t)) s; mark of the check: $([ -e /usr/local/lib/tc-lake-copy.sh.ok ] && echo set || echo not set); $(du -sm "$d" | cut -f1) MB in the data folder, file system $(stat -f -c %T "$d")"
+          if [ -e /usr/local/lib/tc-lake-copy.sh.ok ]; then
+            # an older copy, made up: the same 400 archives are taken out of both stores
+            (cd "$d/state/$A/home/.cache/lake/artifacts" && ls | grep -E '^[0-9a-f]{16}\.ltar$' | sort | awk 'NR % 197 == 3' | head -400) > "$RUNNER_TEMP/gone"
+            for x in $A $B; do (cd "$d/state/$x/home/.cache/lake/artifacts" && xargs -a "$RUNNER_TEMP/gone" rm -f); done
+            echo "try: $(wc -l < "$RUNNER_TEMP/gone") archives taken out of both stores"
+          fi
+          if [ -e /usr/local/lib/tc-lake-copy.sh.ok ]; then
+            ( for i in $(seq 1 180); do sleep 5; env -i HOME="$HOME" PATH="$PATH" timeout 120 bash /usr/local/lib/tc-lake-copy.sh share "$HOME/.local/share/tauceti" || break; done ) &
+          fi
+          echo "== worker A"; t=$SECONDS
+          bash "$S" fetch "$d/state/$A/home/.cache/lake" "$w"; echo "try: worker A: code $?, $((SECONDS - t)) s with the checkout and the toolchain"
+          sleep 15
+          if [ -e /usr/local/lib/tc-lake-copy.sh.ok ]; then
+            echo "== worker B"; t=$SECONDS
+            bash "$S" fetch "$d/state/$B/home/.cache/lake" "$w"; echo "try: worker B: code $?, $((SECONDS - t)) s"
+          else echo "try: worker B would download everything as worker A did; not done, to spare the file server"; fi
+          echo "== how old may a copy be"
+          bash "$S" delta "$w" 1 3 10 30 90
+          ls "$d/state"; df -h / "$d" | tail -2
+          [ -n "$(find "$d/state/$A/home/.cache/lake/revisions" -name '*.jsonl' 2>/dev/null | head -1)" ]

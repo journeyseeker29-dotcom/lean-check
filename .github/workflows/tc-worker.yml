@@ -243,6 +243,33 @@ jobs:
           # the doctor reads no login and calls no model; with billing api it gets no token either
           CLAUDE_CODE_OAUTH_TOKEN: ${{ inputs.billing != 'api' && secrets.CLAUDE_CODE_OAUTH_TOKEN || '' }}
         run: tauceti doctor --host
+      # One copy of the project's build files for the workers of this machine (worker/lake-copy.sh): the archives and the
+      # revision map of a recent main commit, as one official `lake cache get` downloaded them in the workflow tc-lake-copy,
+      # before any agent ran. Each worker's own store starts with them (seedstore below), so the worker's own fetch asks the
+      # project's file server only for what is newer: fewer requests, the same requests. No copy, a damaged one, a slow
+      # restore: the folder is removed, the mark below is not set, and every worker downloads everything, as before.
+      - name: Copy of the project's build files (restore)
+        continue-on-error: true
+        timeout-minutes: 8
+        uses: actions/cache/restore@v4
+        with:
+          path: ~/.local/share/tauceti/lake-copy
+          key: tc-lake-v1-none
+          restore-keys: tc-lake-v1-
+      - name: Copy of the project's build files (check)
+        continue-on-error: true
+        timeout-minutes: 8
+        env:
+          SRC: https://raw.githubusercontent.com/${{ github.repository }}/${{ github.sha }}/worker
+        run: |
+          c="$HOME/.local/share/tauceti/lake-copy"; s=/usr/local/lib/tc-lake-copy.sh
+          # The script and the checked copy belong to root from here on: no later process of this job's user, and so no
+          # agent, can change what the lanes run and what they hand to a worker. The mark is the last thing written.
+          if [ -d "$c" ] && curl -sSfL --retry 3 "$SRC/lake-copy.sh" -o "$RUNNER_TEMP/lake-copy.sh" &&
+             sudo install -o root -g root -m 0555 "$RUNNER_TEMP/lake-copy.sh" "$s" &&
+             timeout 360 bash "$s" check "$c" && sudo chown -R root:root "$c" && sudo touch "$s.ok"; then exit 0; fi
+          sudo rm -rf "$c" "$s.ok"
+          echo "tc-worker: no copy of the project's build files on this machine; the workers download them as before"
       - name: Worker instructions
         if: ${{ inputs.instructions && inputs.kind == 'roadmap' }}
         env:
@@ -889,6 +916,13 @@ jobs:
             [ -z "$unsure" ] || return 2
             echo "tc-worker: no refill, the list of waiting repairs could not be changed" >&2; return 1
           }
+          seedstore() {  # <worker id>: that worker's own store of build files, if it does not exist yet, starts with the checked
+            # copy of this machine (the two steps "Copy of the project's build files"). Without the mark of the check, or if
+            # anything fails, nothing is done and the worker downloads everything itself.
+            local s=/usr/local/lib/tc-lake-copy.sh d="$HOME/.local/share/tauceti"
+            [ -e "$s.ok" ] && printf '%s' "$1" | grep -Eq '^worker[0-9]{1,3}$' || return 0
+            env -i HOME="$HOME" PATH="$PATH" timeout 400 bash "$s" seed "$d/lake-copy" "$d/state/$1/home/.cache/lake" || true
+          }
           lane() {  # <area> <place of the lane on this machine: 1, 2, ...>: rounds one after the other while the job is young; a failed
             # round ends the lane. A lane whose rounds ended well goes on with waiting repairs (refill), one after the other.
             local rc n= a=$1 own= WID= good=
@@ -897,6 +931,7 @@ jobs:
               fix-*) own=worker1; [ -z "$SECOND" ] || { WID="worker8$2"; own=$WID; } ;;
               roadmap-any*) own="worker${a#any}" ;;
             esac
+            seedstore "${own:-worker1}"
             while :; do
               round "$a"; rc=$?
               echo "tc-worker: round of $a ended with $rc after $((SECONDS / 60)) minutes, $(df --output=avail -m / | tail -1 | tr -d ' ') MB disk free"
@@ -922,6 +957,7 @@ jobs:
               # 100) and no repair lane (worker8<k>) can have, and the short claim time of repairs.
               if [ "$KIND" != fix ]; then KIND=fix; WID="worker90$2"; own=$WID; export CLAIM_TTL=1500; fi
               a="fix$n"; echo "tc-worker: lane $2 goes on with $a after $((SECONDS / 60)) minutes"
+              seedstore "$own"   # refill has removed this lane's store, or the lane has a new id: the copy again, not a full download
             done
           }
           if [ "$BILLING" = api ]; then
@@ -932,6 +968,15 @@ jobs:
           fi
           # keepwork: the last copy of kept work (it does nothing without keep)
           if [ -z "$SECOND" ]; then lane "$AREA" 1; rc=$?; keepwork; exit $rc; fi
+          # Every lane's store gets the copy before the first worker starts. Until the first agent of this machine begins
+          # (at most 15 minutes), an archive that one worker's own fetch has finished is passed to the other stores, so a
+          # later lane does not ask the file server for it again.
+          k=0; for x in $(printf '%s' "$AREA,$SECOND" | tr ',' ' '); do
+            k=$((k + 1)); if [ "$KIND" = fix ]; then seedstore "worker8$k"; else seedstore "worker${x#any}"; fi
+          done
+          if [ -e /usr/local/lib/tc-lake-copy.sh.ok ]; then
+            ( for i in $(seq 1 180); do sleep 5; env -i HOME="$HOME" PATH="$PATH" timeout 120 bash /usr/local/lib/tc-lake-copy.sh share "$HOME/.local/share/tauceti" || break; done ) &
+          fi
           # one after the other: all fetch the project's build files at their start
           pids=(); for x in $(printf '%s' "$AREA,$SECOND" | tr ',' ' '); do
             [ ${#pids[@]} = 0 ] || sleep 100
@@ -950,6 +995,8 @@ jobs:
             tauceti budget --json 2>/dev/null | jq -er --arg g "$GRANT" '"tc-worker: grant \($g), balance \(.balance), recorded spend \(.spent), pending \(.pending), sessions not closed \(.active_sessions | length), unresolved \(.unresolved | length), provisional \(.provisional | length)"' || echo "tc-worker: no reading of the worker's ledger"
           fi
           cat "$RUNNER_TEMP/load.txt" 2>/dev/null
+          # what each worker's own fetches still downloaded from the project's file server, and refusals
+          [ ! -e /usr/local/lib/tc-lake-copy.sh ] || env -i HOME="$HOME" PATH="$PATH" timeout 120 bash /usr/local/lib/tc-lake-copy.sh stat "$HOME/.local/share/tauceti" || true
           f=$(ls -t "$HOME"/.local/share/tauceti/logs/*/work-*.log 2>/dev/null)
           [ -n "$f" ] || echo "no worker log"
           for x in $f; do echo "== $(basename "$(dirname "$x")")"; tail -n 15 "$x"; done
