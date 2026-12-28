@@ -49,6 +49,7 @@ jobs:
           echo "quiet phase: state $(cat /run/tc-memguard/state); note in the private repository: $(gh api "repos/journeyseeker29-dotcom/tc-run-reports/contents/killed/$GITHUB_RUN_ID.txt?ref=live" --jq .size 2>/dev/null || echo none)"
           # bystanders that must survive: 1 GB in a python3, 600 MB in a small process named lean
           py=$(readlink -f "$(command -v python3)"); mkdir -p "$RUNNER_TEMP/worker81" "$RUNNER_TEMP/worker82"; cp "$py" "$RUNNER_TEMP/lean"
+          k=6391bf6344abc75958950ea6022e38124d8434c4a7acc1dd7ee457bb5d45fee2; sudo mkdir -p /opt/local-lint-cache; sudo cp "$py" /opt/local-lint-cache/$k   # the eater is named like the lint checker in the worker's sandbox
           python3 -I -c 'import time; b=bytearray(1000<<20); time.sleep(90)' & by1=$!
           ( cd "$RUNNER_TEMP/worker82" && exec "$RUNNER_TEMP/lean" -I -c 'import time; b=bytearray(600<<20); time.sleep(90)' ) & by2=$!
           # the eater: named lean, in a lane folder, 500 MB a second; it gives up by itself at 300 MB free
@@ -65,14 +66,14 @@ jobs:
           sed -i 's/^          //' "$RUNNER_TEMP/Eater.lean"
           ( while :; do awk '/MemAvailable/{print int($2/1024)}' /proc/meminfo; sleep 0.2; done > "$RUNNER_TEMP/free.txt" ) & sm=$!
           t0=$(date +%s.%N)
-          ( cd "$RUNNER_TEMP/worker81" && exec "$RUNNER_TEMP/lean" -I "$RUNNER_TEMP/Eater.lean" ); rc=$?
+          ( cd "$RUNNER_TEMP/worker81" && exec /opt/local-lint-cache/$k -I "$RUNNER_TEMP/Eater.lean" ); rc=$?
           t1=$(date +%s.%N); sleep 1; kill $sm
           echo "eater ended with exit code $rc (137 = ended by the guard) after $(echo "$t1 - $t0" | bc) s; lowest free memory seen every 0.2 s: $(sort -n "$RUNNER_TEMP/free.txt" | head -1) MB; now $(awk '/MemAvailable/{print int($2/1024)}' /proc/meminfo) MB"
           echo "bystanders alive: python3 $(kill -0 $by1 2>/dev/null && echo yes || echo NO), small lean $(kill -0 $by2 2>/dev/null && echo yes || echo NO)"
           echo "state after: $(cat /run/tc-memguard/state)"
           sleep 8
           f=$(gh api -H "Accept: application/vnd.github.raw" "repos/journeyseeker29-dotcom/tc-run-reports/contents/killed/$GITHUB_RUN_ID.txt?ref=live" 2>/dev/null)
-          echo "note in the private repository: $(printf '%s\n' "$f" | wc -l) lines, $(printf '%s\n' "$f" | grep -c 'ENDED lean') line(s) ENDED lean, eater's file named: $(printf '%s\n' "$f" | grep -c 'Eater.lean'), lane worker81 named: $(printf '%s\n' "$f" | grep -c 'lane worker81')"
+          echo "note in the private repository: $(printf '%s\n' "$f" | wc -l) lines, $(printf '%s\n' "$f" | grep -c 'ENDED 6391bf') line(s) ENDED the checker, eater's file named: $(printf '%s\n' "$f" | grep -c 'Eater.lean'), lane worker81 named: $(printf '%s\n' "$f" | grep -c 'lane worker81')"
           kill $by1 $by2 2>/dev/null
           echo "guard cpu so far: $(awk '{print ($14+$15)/100}' /proc/$g/stat) s in $(ps -o etimes= -p $g) s, memory $(awk '/VmRSS/{print int($2/1024)}' /proc/$g/status) MB"
       - name: After (the machine is still here)
