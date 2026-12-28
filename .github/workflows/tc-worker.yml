@@ -175,6 +175,10 @@ jobs:
           printf '%s' "$TOK" | env -u GH_TOKEN -u GITHUB_TOKEN gh auth login --with-token
           gh auth setup-git
           git config --global user.name "$(gh api user --jq .login 2>/dev/null || echo github-actions)"
+          # The address in the commits of this machine: GitHub's own no-reply address of the account (public). Without one a
+          # session had to choose an address itself. It is checked by its ending only and never printed.
+          git config --global user.email "360389505+journeyseeker29-dotcom@users.noreply.github.com"
+          git config --global user.email | grep -q 'users\.noreply\.github\.com$' && echo "tc-worker: commit address configured: ends in users.noreply.github.com" || echo "::warning::tc-worker: no no-reply commit address is configured"
           gh auth status 2>&1 | grep -E 'Logged in|scopes' || true
       - name: Login of the worker for the project's own server
         if: ${{ inputs.forge == 'project' }}
@@ -332,6 +336,11 @@ jobs:
           [ $bad = 0 ] && echo "tc-worker: repair page test passed: one page with its note, six fallbacks without" || exit 1
       - name: Worker round
         env:
+          # The same no-reply address for author and committer. Git takes these before any configured address. The official
+          # worker sets its own in claim.sh and credits.py (.invalid), and on the project's own server it REPLACES both for the
+          # agent with the address of the account's profile there (worker_sources.activate): there these two have no effect.
+          GIT_AUTHOR_EMAIL: 360389505+journeyseeker29-dotcom@users.noreply.github.com
+          GIT_COMMITTER_EMAIL: 360389505+journeyseeker29-dotcom@users.noreply.github.com
           CLAUDE_CODE_OAUTH_TOKEN: ${{ secrets.CLAUDE_CODE_OAUTH_TOKEN }}
           AREA: ${{ inputs.area }}
           MODEL: ${{ inputs.model }}
@@ -784,6 +793,18 @@ jobs:
           f=$(ls -t "$HOME"/.local/share/tauceti/logs/*/work-*.log 2>/dev/null)
           [ -n "$f" ] || echo "no worker log"
           for x in $f; do echo "== $(basename "$(dirname "$x")")"; tail -n 15 "$x"; done
+          # Safety net: the commits made on this machine under the account's name, in the worker's checkouts, and how many of
+          # them carry an author or committer address that is not a no-reply address (ending users.noreply.github.com or
+          # .invalid, or @noreply.<host> as the project's own server writes it). Numbers only, never an address.
+          me=$(git config --global user.name 2>/dev/null | tr 'A-Z' 'a-z') || true
+          since=$(date -u -d "@$(( $(date +%s) - $(cut -d. -f1 /proc/uptime) ))" '+%Y-%m-%d %H:%M:%S +0000' 2>/dev/null) || since='6 hours ago'
+          dirs=0; all=0; bad=0
+          for c in $(timeout 60 find "$HOME/.local/share/tauceti/state" -maxdepth 5 -type d -name checkout -prune 2>/dev/null); do
+            k=$(timeout 60 git -C "$c" log --branches --since="$since" --format='%an%x09%cn%x09%ae%x09%ce' 2>/dev/null | awk -F'\t' -v me="$me" 'BEGIN { ok = "(users\\.noreply\\.github\\.com|\\.invalid|@noreply\\.[a-z0-9.-]+)$" } tolower($1) == me || tolower($2) == me { n++; if (tolower($3) !~ ok || tolower($4) !~ ok) b++ } END { print n + 0, b + 0 }') || k="0 0"
+            dirs=$((dirs + 1)); all=$((all + ${k% *})); bad=$((bad + ${k#* }))
+          done
+          if [ "$bad" = 0 ]; then echo "tc-worker: commit addresses: $all commit(s) of this run in $dirs checkout(s), none without a no-reply address"
+          else echo "::warning::tc-worker: commit addresses: $bad of $all commit(s) of this run carry an address that is not a no-reply address"; fi
       - name: Private report (to private repo, nothing printed here)
         if: always()
         env:
