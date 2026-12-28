@@ -1,35 +1,36 @@
-# Runs one test file of the branch it is started on, klaus-test/<test>. Public or made-up data only.
+# TEST VERSION, branch fresh-check-fix only (never merge this file into another branch): tests of the check before
+# filing, worker/test/fresh-check-test.sh <test>. Public or made-up data only.
 #   trigger   workflow_dispatch only, by the repository owner. Never add pull_request(_target), push, schedule or issue events.
-#   rights    no secret; the job's own token can only read.
+#   rights    the step Test holds the subscription login (CLAUDE_CODE_OAUTH_TOKEN) as its variable, as the worker step of
+#             tc-worker does; it is never printed, written to a file or put on a command line. No `set -x`, no dump of
+#             the environment. The job's own token can only read.
 name: try
-run-name: "try | ${{ inputs.test }} @ ${{ github.ref_name }}"
+run-name: "try | fresh-check ${{ inputs.test }} @ ${{ github.ref_name }}"
 on:
   workflow_dispatch:
     inputs:
       test:
-        description: file name in klaus-test/
+        description: diag, fix or real
         required: true
 permissions:
   contents: read
 jobs:
   try:
-    if: ${{ github.event_name == 'workflow_dispatch' && github.actor == github.repository_owner && github.triggering_actor == github.repository_owner }}
+    if: ${{ github.event_name == 'workflow_dispatch' && github.actor == github.repository_owner && github.triggering_actor == github.repository_owner && github.ref_name == 'fresh-check-fix' }}
     runs-on: ubuntu-24.04
-    timeout-minutes: 40
+    timeout-minutes: 45
     steps:
       - uses: actions/checkout@v4
         with:
           persist-credentials: false
-      - name: Git objects of an earlier clone
-        continue-on-error: true
-        uses: actions/cache/restore@v4
-        with:
-          path: ${{ runner.temp }}/TauCeti/.git
-          key: tc-git-v1-none
-          restore-keys: tc-git-v1-
+      - name: Claude Code CLI (the version the worker runs)
+        run: |
+          npm install -g --no-fund --no-audit --prefix "$HOME/.npm-global" @anthropic-ai/claude-code@2.1.354
+          echo "$HOME/.npm-global/bin" >> "$GITHUB_PATH"
       - name: Test
         env:
+          CLAUDE_CODE_OAUTH_TOKEN: ${{ secrets.CLAUDE_CODE_OAUTH_TOKEN }}
           TEST: ${{ inputs.test }}
         run: |
-          [[ $TEST =~ ^test_[a-z_]+\.py$ ]]
-          python3 -I -X utf8 "klaus-test/$TEST"
+          [[ $TEST =~ ^(diag|fix|real)$ ]]
+          bash worker/test/fresh-check-test.sh "$TEST"
