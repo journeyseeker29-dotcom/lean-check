@@ -332,6 +332,8 @@ jobs:
           for f in fresh-check.sh fresh-check-loop.sh fresh-check-prompt.txt check-note.txt; do
             curl -sSfL --retry 3 --max-time 60 "$SRC/$f" -o "$d/$f" && [ -s "$d/$f" ] || ok=
           done
+          # the part of the check that needs no AI (a program that reads the change); without it the check runs as before
+          curl -sSfL --retry 3 --max-time 60 "$SRC/machine-check.py" -o "$d/machine-check.py" && [ -s "$d/machine-check.py" ] || rm -f "$d/machine-check.py"
           [ -z "$ok" ] || bash -n "$d/fresh-check.sh" || ok=
           [ -z "$ok" ] || bash -n "$d/fresh-check-loop.sh" || ok=
           [ -z "$ok" ] || grep -q '__CHECK__' "$d/check-note.txt" || ok=

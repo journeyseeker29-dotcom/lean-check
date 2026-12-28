@@ -67,7 +67,7 @@ main() {
   mkdir -p "$req" "$run" "$ans" "$own" 2>/dev/null || { say "the starter of the second sessions cannot write its folder"; return 0; }
   [ "$mode" != test ] || rm -f "$own/selftest" "$own/early"
   # model, effort and time limit of the run: written by the workflow step, read once here; a request cannot change them
-  local MODEL=claude-opus-5-6 EFFORT=high LIMIT=1200 MAXP=800000 MAXREQ=24 m
+  local MODEL=claude-opus-5-6 EFFORT=high LIMIT=720 MAXP=800000 MAXREQ=24 m
   if [ -r "$d/check.conf" ]; then
     m=$(sed -n 's/^MODEL=\(claude-[a-z0-9-]\{3,40\}\)$/\1/p' "$d/check.conf" | head -1); [ -z "$m" ] || MODEL=$m
     m=$(sed -n 's/^EFFORT=\(low\|medium\|high\)$/\1/p' "$d/check.conf" | head -1); [ -z "$m" ] || EFFORT=$m
@@ -82,11 +82,14 @@ main() {
   # the tools that run, write or fetch are refused by name as well
   local only=(--tools "Read,Grep,Glob") tools="Read, Grep and Glob only"
   claude --help 2>/dev/null | grep -Eq -- '(^|[ ,])--tools([ ,<=]|$)' || { only=(); tools="all but those that run, write or fetch"; }
+  # a hard limit on turns, far above what a check needs (its text aims at 8): it only stops a session that runs away
+  local turns=(--max-turns 60)
+  claude --help 2>/dev/null | grep -Eq -- '(^|[ ,])--max-turns([ ,<=]|$)' || turns=()
   second() {  # <folder> <seconds> <effort> <prompt file> <answer file> <error file>: one fresh session, read and search only
     ( cd "$1" && env -u CLAUDECODE -u CLAUDE_CODE_ENTRYPOINT -u CLAUDE_CODE_SSE_PORT -u CLAUDE_ENV_FILE \
         timeout --signal=TERM --kill-after=30 "$2" \
         claude -p --model "$MODEL" --effort "$3" --output-format json --dangerously-skip-permissions \
-          "${only[@]}" --disallowedTools "Bash,Edit,Write,NotebookEdit,Agent,Task,WebFetch,WebSearch" \
+          "${only[@]}" "${turns[@]}" --disallowedTools "Bash,Edit,Write,NotebookEdit,Agent,Task,WebFetch,WebSearch" \
         < "$4" > "$5" 2> "$6" )
   }
   judge() {  # <exit code> <answer file> <error file> <out file>: prints "ok <numbers>" or "fail <masked reason>"
