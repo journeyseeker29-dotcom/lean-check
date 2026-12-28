@@ -920,7 +920,7 @@ jobs:
             # copy of this machine (the two steps "Copy of the project's build files"). Without the mark of the check, or if
             # anything fails, nothing is done and the worker downloads everything itself.
             local s=/usr/local/lib/tc-lake-copy.sh d="$HOME/.local/share/tauceti"
-            [ -e "$s.ok" ] && printf '%s' "$1" | grep -Eq '^worker[0-9]{1,3}$' || return 0
+            [ -e "$s.ok" ] && printf '%s' "$1" | grep -Eq '^(worker|codex)[0-9]{1,3}$' || return 0
             env -i HOME="$HOME" PATH="$PATH" timeout 400 bash "$s" seed "$d/lake-copy" "$d/state/$1/home/.cache/lake" || true
           }
           lane() {  # <area> <place of the lane on this machine: 1, 2, ...>: rounds one after the other while the job is young; a failed
