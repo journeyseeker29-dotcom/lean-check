@@ -4,7 +4,8 @@
 # revision map of the newest published commit are stored in this repository's GitHub cache under tc-lake-v1-<commit>.
 # tc-worker restores the newest one. Started on the default branch, the copy can be read by the runs of every branch.
 #
-# THIS REPOSITORY IS PUBLIC: logs can be read by anyone. The job holds no secret and its own token can only read.
+# THIS REPOSITORY IS PUBLIC: logs can be read by anyone. The job holds no secret. Its own token can read, and remove
+# entries of this repository's cache; it is given to one step, which removes older copies.
 #   trigger   by the owner (workflow_dispatch, or called by a workflow the owner started), and by the clock on the default
 #             branch: a run that finds a copy of main's newest commit ends within a minute. Never add pull_request(_target),
 #             push or issue events: a copy must come from a run of this repository's own branches and from nothing else.
@@ -32,6 +33,9 @@ jobs:
     if: ${{ github.event_name == 'schedule' || (github.actor == github.repository_owner && github.triggering_actor == github.repository_owner) }}
     runs-on: ubuntu-24.04
     timeout-minutes: 60
+    permissions:
+      contents: read
+      actions: write   # only to remove older copies from the cache (step Older copies removed)
     concurrency:
       group: tc-lake-copy-${{ github.ref }}
     steps:
@@ -86,6 +90,18 @@ jobs:
           bash "$S" check "$c" || { echo "::error::tc-lake-copy: the new copy does not pass its own check; nothing stored"; exit 1; }
           echo "rev=$new" >> "$GITHUB_OUTPUT"
           df -h / | tail -1
+      # Room: a copy is about 3.5 GB and the repository's cache holds 10 GB. The newest stored copy stays (machines restore
+      # it until the new one is there), every copy before it is removed, so the copies never take more than two places.
+      # The job's token reaches this step alone.
+      - name: Older copies removed
+        if: ${{ steps.make.outputs.rev != '' }}
+        continue-on-error: true
+        env:
+          GH_TOKEN: ${{ github.token }}
+          REF: ${{ github.ref }}
+        run: |
+          gh api "repos/$GITHUB_REPOSITORY/actions/caches?key=tc-lake-v1-&ref=$REF&sort=created_at&direction=desc&per_page=100" -q '.actions_caches[1:][] | .id' |
+            while read -r id; do gh api -X DELETE "repos/$GITHUB_REPOSITORY/actions/caches/$id" >/dev/null && echo "tc-lake-copy: an older copy removed"; done
       - name: Store the copy
         if: ${{ steps.make.outputs.rev != '' }}
         uses: actions/cache/save@v4

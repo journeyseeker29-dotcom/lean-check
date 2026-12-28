@@ -41,6 +41,9 @@ jobs:
           python3 -I -X utf8 "klaus-test/$TEST"
   make:
     if: ${{ inputs.test == 'lake-full' || inputs.test == 'lake-make' }}
+    permissions:
+      contents: read
+      actions: write
     uses: ./.github/workflows/tc-lake-copy.yml
     with:
       full: ${{ inputs.test == 'lake-full' }}
