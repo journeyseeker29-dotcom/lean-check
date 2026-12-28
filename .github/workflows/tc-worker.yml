@@ -242,6 +242,30 @@ jobs:
           npm install -g --no-fund --no-audit --prefix "$HOME/.npm-global" @anthropic-ai/claude-code@2.1.354
           echo "$HOME/.npm-global/bin" >> "$GITHUB_PATH"
           uv tool install git+https://github.com/TauCetiProject/TauCetiWorker
+          # Address protection. On the project's own server the official worker gives the agent, as the address of its commits,
+          # the e-mail address of the account's profile there (worker_sources.activate; its test for a hidden address looks for a
+          # field the server does not send). The one line that reads that address is changed here, so that the worker's own
+          # no-reply form <login>@noreply.<host> applies, as it does for a hidden address. Exactly one match is required and the
+          # changed file must compile; otherwise nothing is changed, the run goes on, and a warning says so. The summary counts
+          # the commits of the run as well.
+          python3 -I - <<'PY' || echo "::warning::tc-worker: address protection not in place (the block failed)"
+          import glob, os, py_compile
+          old, new = 'email = profile.get("email") or ""', 'email = ""'
+          def warn(why): print("::warning::tc-worker: address protection not in place (" + why + "): commits on the project's own server may carry the address of the account's profile")
+          found = glob.glob(os.path.expanduser("~/.local/share/uv/tools/*/lib/python3*/site-packages/tauceti_worker/worker_sources.py"))
+          if len(found) != 1: warn("worker_sources.py found %d times" % len(found))
+          else:
+              path = found[0]; text = open(path, encoding="utf-8").read()
+              if text.count(old) != 1: warn("the line is there %d times" % text.count(old))
+              else:
+                  tmp = path + ".new"; open(tmp, "w", encoding="utf-8").write(text.replace(old, new))
+                  try: py_compile.compile(tmp, cfile=tmp + "c", doraise=True)
+                  except Exception: os.remove(tmp); warn("the changed file does not compile")
+                  else:
+                      os.remove(tmp + "c"); os.chmod(tmp, os.stat(path).st_mode); os.replace(tmp, path)
+                      for c in glob.glob(os.path.join(os.path.dirname(path), "__pycache__", "worker_sources.*.pyc")): os.remove(c)
+                      print("tc-worker: address protection in place: the worker uses the no-reply form of the project's own server")
+          PY
           echo "$HOME/.local/bin" >> "$GITHUB_PATH"
       - name: GitHub login for the worker
         env:
