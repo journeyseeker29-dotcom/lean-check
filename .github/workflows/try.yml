@@ -4,6 +4,7 @@
 # BRANCH shared-cache ONLY (not for the default branch): the tests of the shared copy of the project's build files.
 #   lake-full     make the copy from nothing (tc-lake-copy, a full download)
 #   lake-make     make the copy as the clock would: nothing if main's newest commit has one, else only what is new
+#   lake-again    the same, but look at the file server even if main's newest commit has a copy
 #   lake-start    a machine with two workers that starts from the copy; the steps are those of tc-worker, word for word
 #   lake-damaged  the same machine with one byte of the restored copy changed: the check must refuse it
 #   lake-nocopy   the same machine without a copy
@@ -40,13 +41,14 @@ jobs:
           [[ $TEST =~ ^test_[a-z_]+\.py$ ]]
           python3 -I -X utf8 "klaus-test/$TEST"
   make:
-    if: ${{ inputs.test == 'lake-full' || inputs.test == 'lake-make' }}
+    if: ${{ inputs.test == 'lake-full' || inputs.test == 'lake-make' || inputs.test == 'lake-again' }}
     permissions:
       contents: read
       actions: write
     uses: ./.github/workflows/tc-lake-copy.yml
     with:
       full: ${{ inputs.test == 'lake-full' }}
+      again: ${{ inputs.test == 'lake-again' }}
   start:
     if: ${{ github.event_name == 'workflow_dispatch' && github.actor == github.repository_owner && github.triggering_actor == github.repository_owner && (inputs.test == 'lake-start' || inputs.test == 'lake-damaged' || inputs.test == 'lake-nocopy') }}
     runs-on: ubuntu-24.04

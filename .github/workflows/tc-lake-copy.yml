@@ -19,9 +19,16 @@ on:
         description: start from nothing, not from the copy before this one (a full download)
         type: boolean
         default: false
+      again:
+        description: look at the file server even if a copy of main's newest commit is stored
+        type: boolean
+        default: false
   workflow_call:
     inputs:
       full:
+        type: boolean
+        default: false
+      again:
         type: boolean
         default: false
   schedule:
@@ -47,7 +54,7 @@ jobs:
           echo "sha=$h" >> "$GITHUB_OUTPUT"; echo "tc-lake-copy: main is at ${h:0:12}"
       - name: Is there a copy of that commit?
         id: have
-        if: ${{ !inputs.full }}
+        if: ${{ !inputs.full && !inputs.again }}
         uses: actions/cache/restore@v4
         with:
           path: ~/.local/share/tauceti/lake-copy
@@ -64,6 +71,7 @@ jobs:
           bash "$RUNNER_TEMP/elan-init.sh" -y --default-toolchain none
           echo "$HOME/.elan/bin" >> "$GITHUB_PATH"
       - name: The copy before this one
+        id: prev
         if: ${{ steps.have.outputs.cache-hit != 'true' && !inputs.full }}
         continue-on-error: true
         timeout-minutes: 10
@@ -75,15 +83,23 @@ jobs:
       - name: Official fetch on main and the new copy
         id: make
         if: ${{ steps.have.outputs.cache-hit != 'true' }}
+        env:
+          PREV: ${{ steps.prev.outputs.cache-matched-key }}
         run: |
           c="$HOME/.local/share/tauceti/lake-copy"; l="$RUNNER_TEMP/store"; w="$RUNNER_TEMP/lake-work"; S="$GITHUB_WORKSPACE/worker/lake-copy.sh"
           df -h / | tail -1
           old=none
           # the copy before this one, if it is complete and unchanged, becomes the store's first content
           if [ -d "$c" ] && bash "$S" check "$c" && bash "$S" adopt "$c" "$l"; then old=$(head -c 40 "$c/REVISION")
-          else rm -rf "$l"; echo "tc-lake-copy: no usable copy before this one: a full download"; fi
+          else
+            rm -rf "$l"; echo "tc-lake-copy: no usable copy before this one: a full download"
+            # a stored copy that does not pass its check must not stay: the step Older copies removed takes it out
+            [ -z "$PREV" ] || { echo "::warning::tc-lake-copy: the stored copy $PREV is damaged"; echo "damaged=$PREV" >> "$GITHUB_OUTPUT"; }
+          fi
           rm -rf "$c"
-          bash "$S" fetch "$l" "$w" || { echo "::error::tc-lake-copy: the official fetch failed; no new copy, the last one stays"; exit 1; }
+          bash "$S" fetch "$l" "$w"; rc=$?
+          if [ $rc = 3 ]; then echo "tc-lake-copy: nothing new is published; the stored copy stays"; exit 0; fi
+          [ $rc = 0 ] || { echo "::error::tc-lake-copy: the official fetch failed; no new copy, the last one stays"; exit 1; }
           bash "$S" pack "$l" "$w" "$c" || { echo "::error::tc-lake-copy: no copy could be packed; the last one stays"; exit 1; }
           new=$(head -c 40 "$c/REVISION")
           if [ "$new" = "$old" ]; then echo "tc-lake-copy: commit ${new:0:12} is still the newest that main has published; its copy exists, nothing to store"; exit 0; fi
@@ -99,7 +115,11 @@ jobs:
         env:
           GH_TOKEN: ${{ github.token }}
           REF: ${{ github.ref }}
+          DAMAGED: ${{ steps.make.outputs.damaged }}
         run: |
+          if [[ $DAMAGED =~ ^tc-lake-v1-[0-9a-f]{40}$ ]]; then
+            gh api -X DELETE "repos/$GITHUB_REPOSITORY/actions/caches?key=$DAMAGED&ref=$REF" >/dev/null && echo "tc-lake-copy: the damaged copy removed"
+          fi
           gh api "repos/$GITHUB_REPOSITORY/actions/caches?key=tc-lake-v1-&ref=$REF&sort=created_at&direction=desc&per_page=100" -q '.actions_caches[1:][] | .id' |
             while read -r id; do gh api -X DELETE "repos/$GITHUB_REPOSITORY/actions/caches/$id" >/dev/null && echo "tc-lake-copy: an older copy removed"; done
       - name: Store the copy

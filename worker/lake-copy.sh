@@ -18,7 +18,8 @@
 #   adopt <copy> <store>              the same by moving the files (the maker: one writing less on a plain disk)
 #   share <data folder>               on a machine with several workers, while no agent has begun on it: each store takes
 #                                     the archives another worker's own fetch has finished. 1 = an agent has begun, no more
-#   fetch <store> <work folder>       the official fetch on TauCeti main into <store>; prints what it still downloaded
+#   fetch <store> <work folder>       the official fetch on TauCeti main into <store>; prints what it still downloaded.
+#                                     3 = the project has published nothing for main's last hundred commits yet
 #   pack <store> <work folder> <copy> a new copy from a store that `fetch` has just completed
 #   delta <work folder> <n> [<n>..]   how many archives a copy that is n landings of main old lacks (maps only)
 #   stat <data folder>                one line per worker: what its own fetches downloaded, and refusals
@@ -162,6 +163,10 @@ fetch() {  # <store> <work folder>
     echo "attempt $try" >> "$log"
     lake_get "$w" "$l" "$log" --max-revs=100; rc=$?
     [ $rc != 0 ] || break
+    # nothing published for the last hundred commits (a landing whose files the project is still building): no second look
+    if grep -Eiq 'outputs not found|no outputs' "$log" && ! grep -Eq 'status code: 403|error 403' "$log"; then
+      say "the project has published no build files for main's last hundred commits yet"; tail -n 3 "$log" | cut -c1-300; return 3
+    fi
   done
   after=$(archives "$l/artifacts" | wc -l)
   say "lake cache get ended with $rc after $((SECONDS - s)) s and $try attempt(s): $((after - before)) archives downloaded," \
