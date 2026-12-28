@@ -13,6 +13,15 @@
 #   cache     the worker step sets Claude Code's own CLAUDE_CODE_PROMPT_CACHE_TTL=1h for every run, whichever way it is paid: the prompt
 #             cache of the main conversation lasts one hour, set by us and not left to a default (with a key the default is five minutes;
 #             the subscription's hour is only a default and ends when it draws on usage credits). Other requests keep five minutes.
+#   kept repairs  every repair lane's unfinished work (changed *.lean files and small *.md notes against the head commit of the
+#             pull request that its round began from) goes every 10 minutes, and once more when its round has ended without a
+#             push, as saved/fix-<forge>-<number>.tar.gz into the private report repository (branch live; the file BASE in it
+#             names that head commit, the pull request, the run, the lane and the time). A round that has pushed needs no copy.
+#             A later repair of the same pull request gets these files, outside its checkout, with one short note
+#             (worker/keepfix-note.txt: unchecked help, the review findings stay the task), but only while the pull request
+#             still has exactly that head commit and the copy is younger than 24 hours; after a push the head is another one.
+#             No archive, an odd one, a failure: nothing is handed over and the repair runs exactly as without all this
+#             (worker/keepfix.sh, worker/keepfix.py). Only status lines are printed. Not with dry_run.
 #   instructions  one short public note for proof rounds: worker/proof-note.txt through the worker's own flag
 #             --extra-roadmap-prompt. Fix rounds get none. Input instructions=false leaves proof rounds without it too.
 #   scope     always `--only roadmap`: the gh account also owns the Grok bot's PRs, which must never be tended.
@@ -246,6 +255,25 @@ jobs:
              timeout 200 bash "$s" check "$c" && sudo chown -R root:root "$c" && sudo touch "$s.ok"; then exit 0; fi
           sudo rm -rf "$c" "$s.ok"
           echo "tc-worker: no copy of the project's build files on this machine; the workers download them as before"
+      # Kept repairs (see the header): the program, its wrapper and the note for the agent, fixed at this commit. They belong
+      # to root from here on: no later process of this job's user, and so no agent, can change what a later repair of this
+      # machine runs or reads as its note. If anything fails the mark is not set and every repair runs exactly as without it.
+      - name: Kept repairs (program)
+        if: ${{ !inputs.dry_run }}
+        continue-on-error: true
+        timeout-minutes: 3
+        env:
+          SRC: https://raw.githubusercontent.com/${{ github.repository }}/${{ github.sha }}/worker
+        run: |
+          l=/usr/local/lib; t="$RUNNER_TEMP/keepfix-src"; mkdir -p "$t"
+          if curl -sSfL --retry 3 "$SRC/keepfix.py" -o "$t/py" && curl -sSfL --retry 3 "$SRC/keepfix.sh" -o "$t/sh" &&
+             curl -sSfL --retry 3 "$SRC/keepfix-note.txt" -o "$t/note" && [ -s "$t/note" ] && python3 -I -m py_compile "$t/py" && bash -n "$t/sh" &&
+             sudo install -o root -g root -m 0444 "$t/py" $l/tc-keepfix.py && sudo install -o root -g root -m 0555 "$t/sh" $l/tc-keepfix.sh &&
+             sudo install -o root -g root -m 0444 "$t/note" $l/tc-keepfix-note.txt && sudo touch $l/tc-keepfix.sh.ok; then
+            echo "tc-worker: kept repairs: program installed ($(sha256sum < "$t/py" | cut -c1-12), note $(wc -l < "$t/note") lines)"
+          else
+            sudo rm -f $l/tc-keepfix.sh.ok; echo "tc-worker: no program for kept repairs on this machine; every repair runs as always"
+          fi
       - name: Worker instructions
         if: ${{ inputs.instructions && inputs.kind == 'roadmap' }}
         env:
@@ -545,6 +573,10 @@ jobs:
               fi
               n=$((n + 1)); sleep 15
             done ) >/dev/null 2>&1 &
+          # Kept repairs (see the header): every 10 minutes one copy of the unfinished work of every repair lane of this machine
+          # (worker/keepfix.sh). A subshell of its own: it cannot end or slow a round and ends with this step.
+          kf=/usr/local/lib/tc-keepfix.sh; [ -e "$kf.ok" ] && [ "$DRY" != true ] || kf=
+          [ -z "$kf" ] || ( while sleep 600; do timeout 900 bash "$kf" tick; done ) 2>/dev/null &
           round() {  # <area>: one round of the official worker
             local area=$1 args only wid ld="$HOME/.local/share/tauceti/logs"
             if [ "$KIND" = fix ]; then
@@ -572,6 +604,9 @@ jobs:
             # Exit 75 within 15 minutes = the start failed before any proof work (start check, download): the same round
             # begins again on this machine and keeps what it has downloaded, at most five more times, with longer and longer waits (a refusal of the file server lasts minutes).
             # A start that hangs (no agent log 12 minutes after the begin; normal: 5) is stopped and counts as a failed start.
+            # Kept repairs: what this lane repairs is written down for the copies, and stored work of an earlier repair of the
+            # same pull request and head commit is handed to its agent, or nothing is. Never fails the round.
+            [ -z "$kf" ] || [ "$KIND" != fix ] || timeout 150 bash "$kf" begin "$area" "${WID:-worker1}" "$FORGE" || true
             local try t0 rc g limit=720 hung="$RUNNER_TEMP/hung-$area"; [ "$FORGE" != project ] || limit=1500
             [ "$KIND" = fix ] || ld="$ld/worker${area#any}"
             # On the project's own server a round also ends with 75 within seconds while the list of all open pull requests is
@@ -662,6 +697,7 @@ jobs:
             seedstore "${own:-worker1}"
             while :; do
               round "$a"; rc=$?
+              [ -z "$kf" ] || [ "$KIND" != fix ] || timeout 300 bash "$kf" end "${own:-worker1}" || true      # kept repairs: a last copy unless the round has pushed
               echo "tc-worker: round of $a ended with $rc after $((SECONDS / 60)) minutes, $(df --output=avail -m / | tail -1 | tr -d ' ') MB disk free"
               du -xm --max-depth=5 "$HOME/.local/share/tauceti" "$HOME/.cache" 2>/dev/null | sort -rn | awk '$1>1500' | head -25
               [ $rc = 0 ] && [ "$DRY" != true ] || return $rc
