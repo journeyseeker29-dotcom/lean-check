@@ -343,6 +343,11 @@ jobs:
         run: |
           mkdir -p "$RUNNER_TEMP/worker" && cd "$RUNNER_TEMP/worker"
           curl -sSfL --retry 3 "$SRC/proof-note.txt" -o proof-note.txt
+          # worker/taken.py (no AI): the table of ALL open pull requests of both servers; the note names it by its full path, the
+          # worker asks it before it picks and before it files, and it renews itself when older than ten minutes
+          curl -sSfL --retry 3 "$SRC/taken.py" -o taken.py
+          sed -i "s|__TAKEN__|python3 $RUNNER_TEMP/worker/taken.py|g" proof-note.txt
+          timeout 300 python3 -I -X utf8 taken.py refresh || echo "::warning::tc-worker: the table of open pull requests is not complete; it is renewed when a worker asks"
       - name: Target list
         if: ${{ inputs.targets != '' && inputs.kind == 'roadmap' }}
         env:
