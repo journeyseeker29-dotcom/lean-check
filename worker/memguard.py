@@ -47,10 +47,14 @@ PROTECT = ("Runner.Listener", "Runner.Worker", "provjobd", "hosted-compute-agent
 LANE = re.compile(r"\b(worker\d+|any\d+|fix\d+)\b")
 CHECKER = re.compile(r"[0-9a-f]{64}")
 SECRET = re.compile(r"gh[opsu]_\w+|github_pat_\w+|sk-ant-[\w-]+|[A-Za-z0-9_\-+=%]{24,}")
-# Files known not to fit side by side (each seen with 5-7.5 GB and still growing, note of run 52400666581, 28 Dec 2026).
+# Files known not to fit side by side (note of run 52400666581, 28 Dec 2026). Each compiled alone on main 147373006
+# (runs 52406422662, 52406427255, 52406432337): Conway/Two/Order 13.9 GB 112 s, Fischer/TwentyTwo/Order/Graph 13.9 GB 105 s,
+# Tits/Order 10.6 GB 80 s, Rudvalis/Order 9.9 GB 48 s, Janko/Three/Sylow 8.0 GB 64 s, Fischer/TwentyTwo/Sylow 7.6 GB 55 s,
+# Held/Order 7.2 GB 40 s. Dixon/ClassData/Alternating/Five: 8.8 GiB in the official worker's own measurement (3 Nov 2026).
 # A new one is added here when a note names it; until then the rule for 1000 MB and more under 6500 MB free holds it.
-HEAVY = re.compile(r"/TauCeti/GroupTheory/SpecificGroups/(?:Sporadic/(?:Fischer/TwentyTwo/Order/Graph|Fischer/TwentyTwo/Sylow"
-                   r"|Janko/Three/Sylow|Rudvalis/Order|Held/Order|Conway/Two/Order)|CFSG/BasicProperties/Tits/Order)\.lean$")
+HEAVY = re.compile(r"/TauCeti/(?:GroupTheory/SpecificGroups/(?:Sporadic/(?:Fischer/TwentyTwo/Order/Graph|Fischer/TwentyTwo/Sylow"
+                   r"|Janko/Three/Sylow|Rudvalis/Order|Held/Order|Conway/Two/Order)|CFSG/BasicProperties/Tits/Order)"
+                   r"|RepresentationTheory/CharacterTable/Dixon/ClassData/Alternating/Five)\.lean$")
 
 
 def family(name, exe, argv0=""):
@@ -86,13 +90,15 @@ def admit(procs, pressure, ours, exempt):
     """Whose turn it is (pure). procs: all processes; pressure: little memory free; ours: {pid: ...} paused by this guard;
     exempt: pids never paused (again). Returns (pause, go_on, release): lists of processes.
     Managed are `lean` compilations that are listed in HEAVY, or (under pressure) hold BIG_MB or more, or are paused by us.
-    Of the managed ones exactly one runs: the oldest that is running; if none is running, the oldest paused one goes on.
+    Of the managed ones exactly one runs: the listed one that is running (it is the one that needs the memory; the oldest
+    if there are several), else the oldest that is running; if none is running, the oldest paused one goes on.
     release: paused by us but no longer managed (no pressure any more and not listed): the caller lets them go one by one."""
     lean = sorted((p for p in procs if p["name"] == "lean" and p["file"]), key=lambda p: (p["start"], p["pid"]))
     managed = [p for p in lean if p["pid"] not in exempt and
                (HEAVY.search(p["file"]) or (pressure and (p["rss"] >= BIG_MB or p["pid"] in ours)))]
     running = [p for p in managed if p["pid"] not in ours]
-    pause = running[1:]
+    keep = next((p for p in running if HEAVY.search(p["file"])), running[0] if running else None)
+    pause = [p for p in running if p is not keep]
     waiting = [p for p in managed if p["pid"] in ours]
     go_on = waiting[:1] if not running else []
     ids = {p["pid"] for p in managed}
@@ -371,6 +377,13 @@ def selftest():
     assert ids(admit([small, big1, dict(big2, rss=100)], True, {25: 1}, set())) == [[], [], []], "a paused one stays paused under pressure even when its memory was swapped out"
     assert ids(admit([small, big1, big2], False, {25: 1}, set())) == [[], [], [25]], "pressure gone: the paused one that is not listed is released"
     assert ids(admit([held, conway, big1, big2], True, {}, set())) == [[21, 24, 25], [], []], "pressure and listed together: one runs"
+    assert ids(admit([big1, big2, L(27, 9000, S + "Fischer/TwentyTwo/Order/Graph.lean")], True, {}, set())) == [[24, 25], [], []], \
+        "pressure: the listed file that runs keeps its turn, older files of the other lane wait for it"
+    assert ids(admit([big1, big2, L(27, 9000, S + "Fischer/TwentyTwo/Order/Graph.lean")], True, {27: 1}, set())) == [[25], [], []], \
+        "a listed one that is paused takes nobody's turn"
+    assert HEAVY.search("/x/TauCeti/RepresentationTheory/CharacterTable/Dixon/ClassData/Alternating/Five.lean") and \
+        HEAVY.search("/x/TauCeti/GroupTheory/SpecificGroups/CFSG/BasicProperties/Tits/Order.lean") and \
+        not HEAVY.search("/x/TauCeti/RepresentationTheory/CharacterTable/Dixon/ClassData/Alternating/Six.lean")
     assert ids(admit([held, conway, janko], False, {22: 1}, {21})) == [[], [], []], "one that waited too long is never paused again"
     assert ids(admit([dict(conway, state="T"), dict(janko, state="T")], True, {21: 1, 22: 1}, set())) == [[], [21], []], "never all paused"
     assert ids(admit([lake, P(30, 5000, "ab" * 32, "/opt/local-lint-cache/" + "ab" * 32, ["x", "/tmp/m.lean"])], True, {}, set())) == [[], [], []], "only lean compilations are paused"
