@@ -45,6 +45,12 @@
 #             The login is never put into the author's shell, a file or a command line. Never silent: the loop tests the second
 #             session once at its start and warns in this log when it does not work; every request, answer and failure is one line
 #             of the log (numbers, or the masked reason); the step Summary prints one line per target with the reason of a failure.
+#             One thing does stop the machine (since 2026-12-28): the step "Check before filing works" makes that same tiny test
+#             of the second session, with the login handed over as in the step Worker round, BEFORE any round. When the test
+#             fails twice, or the files of the check are not there, the job fails in that step within minutes, with an error
+#             of the run and the masked reason, and no proof work starts: a machine asked for the check never proves without
+#             it unnoticed (a whole batch once did). A starter that asks for the check on half of the machines sees the failed
+#             step and starts machines without the check for an hour, so that proofs do not stand still.
 #   scope     always `--only roadmap`: the gh account also owns the Grok bot's PRs, which must never be tended.
 #   refill    a lane that ended well takes the next waiting repair: one pull request number from queue/<forge>.txt in the
 #             private report repository (branch live). Only a number is read from that file; nothing in it is run.
@@ -320,8 +326,7 @@ jobs:
           SRC: https://raw.githubusercontent.com/${{ github.repository }}/${{ github.sha }}/worker
         run: |
           # Input check (see the header): the four files of the check, from this repository at the commit of the run. This
-          # step never fails: when a file is missing or not sound it removes all four, and the rounds of this machine then
-          # run exactly as without the input (the step Worker round adds the paragraph only when all of them are there).
+          # step never fails: when a file is missing or not sound it removes all four, and the next step ends the job.
           set +e
           d="$RUNNER_TEMP/worker"; mkdir -p "$d"; ok=1
           for f in fresh-check.sh fresh-check-loop.sh fresh-check-prompt.txt check-note.txt; do
@@ -335,9 +340,21 @@ jobs:
             echo "tc-worker: check before filing ready (second session: $MODEL, effort $EFFORT)"
           else
             rm -f "$d/fresh-check.sh" "$d/fresh-check-loop.sh" "$d/fresh-check-prompt.txt" "$d/check-note.txt" "$d/check.conf"
-            echo "::warning::tc-worker: the files of the check before filing are not available; this machine files without the check"
+            echo "::warning::tc-worker: the files of the check before filing are not available"
           fi
           exit 0
+      - name: Check before filing works
+        if: ${{ inputs.check && inputs.kind == 'roadmap' }}
+        env:
+          # the login as the step Worker round gets it: a variable of this step, never printed, written or put on a command line
+          CLAUDE_CODE_OAUTH_TOKEN: ${{ inputs.billing != 'api' && secrets.CLAUDE_CODE_OAUTH_TOKEN || '' }}
+        run: |
+          # Input check (see the header): one tiny request to the second session, with the model, the flags and the login of
+          # the real one, before any round. No answer after two tries, or no files: the job fails here, with the reason.
+          d="$RUNNER_TEMP/worker"
+          [ -s "$d/fresh-check-loop.sh" ] && [ -s "$d/fresh-check.sh" ] || { echo "::error::tc-worker: THE CHECK BEFORE FILING DOES NOT WORK on this machine; the job ends here, before any proof work: its files are not available"; exit 1; }
+          export CLAUDE_CODE_PROMPT_CACHE_TTL=1h
+          bash "$d/fresh-check-loop.sh" --test "$d"
       - name: Earlier work
         if: ${{ inputs.resume != '' && inputs.kind == 'roadmap' }}
         env:
