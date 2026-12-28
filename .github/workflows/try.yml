@@ -1,35 +1,64 @@
-# Runs one test file of the branch it is started on, klaus-test/<test>. Public or made-up data only.
+# TEST VERSION, branch killed-rec-measure only (never merge this file into another branch): how much memory and time one
+# module of the public library TauCeti needs when it is compiled ALONE on a machine. Public code of the project's main,
+# no login, NO secret, no AI, no official worker, no push, no request to the project's server besides its public cache.
 #   trigger   workflow_dispatch only, by the repository owner. Never add pull_request(_target), push, schedule or issue events.
-#   rights    no secret; the job's own token can only read.
 name: try
-run-name: "try | ${{ inputs.test }} @ ${{ github.ref_name }}"
+run-name: "try | measure ${{ inputs.mod }} | dry-run"
 on:
   workflow_dispatch:
     inputs:
-      test:
-        description: file name in klaus-test/
+      mod:
+        description: one module of TauCeti, dotted
         required: true
 permissions:
   contents: read
 jobs:
   try:
-    if: ${{ github.event_name == 'workflow_dispatch' && github.actor == github.repository_owner && github.triggering_actor == github.repository_owner }}
+    if: ${{ github.event_name == 'workflow_dispatch' && github.actor == github.repository_owner && github.triggering_actor == github.repository_owner && github.ref_name == 'killed-rec-measure' }}
     runs-on: ubuntu-24.04
-    timeout-minutes: 40
+    timeout-minutes: 50
+    env:
+      MOD: ${{ inputs.mod }}
     steps:
-      - uses: actions/checkout@v4
-        with:
-          persist-credentials: false
-      - name: Git objects of an earlier clone
-        continue-on-error: true
-        uses: actions/cache/restore@v4
-        with:
-          path: ${{ runner.temp }}/TauCeti/.git
-          key: tc-git-v1-none
-          restore-keys: tc-git-v1-
-      - name: Test
-        env:
-          TEST: ${{ inputs.test }}
+      - name: Input check
         run: |
-          [[ $TEST =~ ^test_[a-z_]+\.py$ ]]
-          python3 -I -X utf8 "klaus-test/$TEST"
+          printf '%s' "$MOD" | grep -qxE "TauCeti(\.[A-Za-z_][A-Za-z0-9_']*)+" || { echo "bad module name"; exit 1; }
+      - name: Install elan
+        run: |
+          curl -sSfL --retry 8 --retry-all-errors --retry-max-time 240 https://raw.githubusercontent.com/leanprover/elan/master/elan-init.sh -o "$RUNNER_TEMP/elan-init.sh"
+          bash "$RUNNER_TEMP/elan-init.sh" -y --default-toolchain none
+          echo "$HOME/.elan/bin" >> "$GITHUB_PATH"
+      - name: Clone main (public, no login), cache service, Mathlib's oleans
+        run: |
+          git clone -q --depth 1 https://github.com/TauCetiProject/TauCeti "$RUNNER_TEMP/TauCeti"
+          mkdir -p "$HOME/.lake"
+          cat > "$HOME/.lake/config.toml" <<'EOC'
+          [[cache.service]]
+          name = "tauceti-public"
+          kind = "s3"
+          artifactEndpoint = "https://cache.taucetiproject.org/artifacts"
+          revisionEndpoint = "https://cache.taucetiproject.org/revisions"
+          EOC
+          cd "$RUNNER_TEMP/TauCeti"; git log -1 --format='main %h %cI'
+          f="$(printf '%s' "$MOD" | tr . /).lean"; [ -f "$f" ] || { echo "measure | no such file on main: $f"; exit 1; }
+          echo "measure | $f: $(wc -l < "$f") lines, $(wc -c < "$f") bytes"
+          lake exe cache get > "$RUNNER_TEMP/mathlib-cache.log" 2>&1 || { tail -20 "$RUNNER_TEMP/mathlib-cache.log"; exit 1; }
+          tail -1 "$RUNNER_TEMP/mathlib-cache.log"
+          ok=""; for pause in 5 60 0; do
+            if lake cache get --service tauceti-public --repo TauCetiProject/TauCeti --mappings-only --max-revs=100 > "$RUNNER_TEMP/map.log" 2>&1; then ok=1; break; fi; sleep "$pause"; done
+          [ -n "$ok" ] || { tail -n 5 "$RUNNER_TEMP/map.log" | cut -c1-600; echo "measure | the published cache map could not be fetched"; exit 1; }
+      - name: The module's imports (from the published cache), then the module alone
+        run: |
+          cd "$RUNNER_TEMP/TauCeti"; f="$(printf '%s' "$MOD" | tr . /).lean"; log="$RUNNER_TEMP/build.log"
+          curl -sSfL --retry 8 --retry-all-errors --retry-max-time 240 "https://raw.githubusercontent.com/${{ github.repository }}/${{ github.sha }}/worker/test/measure.py" -o "$RUNNER_TEMP/measure.py"
+          SECONDS=0; rc=0; timeout -k 20 900 lake build --iofail "+$MOD" > "$log" 2>&1 || rc=$?
+          echo "measure | imports ready: lake build exit $rc after $SECONDS s; fetched $(grep -a -c '\] Fetched ' "$log" || true), built $(grep -a -c '\] Built ' "$log" || true)"
+          printf '\n-- measured\n' >> "$f"       # the source changes, so Lake compiles this module again, and only this one is asked for
+          free -m | sed 's/^/measure |   /'
+          SECONDS=0; rc=0
+          timeout -k 20 2100 lake build --iofail "+$MOD" > "$log" 2>&1 & b=$!
+          nice -n 5 python3 -I "$RUNNER_TEMP/measure.py" "$b" & s=$!
+          wait "$b" || rc=$?; wait "$s"
+          echo "measure | $MOD: lake build exit $rc after $SECONDS s (124/137 = the 35-minute limit or ended for memory); fetched $(grep -a -c '\] Fetched ' "$log" || true), built $(grep -a -c '\] Built ' "$log" || true)"
+          [ "$rc" = 0 ] || LC_ALL=C grep -a -v -E $'^(\xe2\x9c\x94 |trace: )' "$log" | tail -n 12 | cut -c1-300 | sed 's/^/measure |   /'
+          exit 0
