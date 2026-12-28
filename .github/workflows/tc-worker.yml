@@ -287,9 +287,11 @@ jobs:
       # of the library at the same time (5-7 GB each). The guard lets huge compilations run one after the other on the
       # machine, across both lanes (a `lean` is paused at its start and continued when the one before it has ended; nothing
       # of its result changes). Under 4 GB free it notes the ten biggest processes in the private report repository
-      # (killed/<run>.txt on branch live; no file while nothing happens); under 1.5 GB, as the last resort, it ends the
-      # biggest Lean process: that check fails instead of both lanes being lost. 8 GB more swap give paused compilations
-      # room, if the disk has 60 GB or more free. It never touches the official worker or what it checks; its one state
+      # (killed/<run>.txt on branch live; no file while nothing happens); under 1.5 GB free with less than 3 GB of memory
+      # plus swap left, as the last resort, it ends the biggest Lean process: that check fails instead of both lanes
+      # being lost. 12 GB more swap if the disk has 70 GB or more free, 8 GB from 55 GB on: two files of the library need
+      # 13.9 GB alone and fit beside a second lane only with it (measured: 6.9 GB of swap used beside 6 GB of a second
+      # lane, no slower than alone). It never touches the official worker or what it checks; its one state
       # line goes into the 5-minute status report. No guard = the round runs as always, with a warning.
       - name: Memory guard
         continue-on-error: true
@@ -298,13 +300,14 @@ jobs:
           SRC: https://raw.githubusercontent.com/${{ github.repository }}/${{ github.sha }}/worker/memguard.py
         run: |
           t="$RUNNER_TEMP/memguard.py"; l=/usr/local/lib/tc-memguard.py
-          if [ "$(df --output=avail -m / | tail -1 | tr -d ' ')" -ge 60000 ] && sudo -n fallocate -l 8G /tc-swap && sudo -n chmod 600 /tc-swap &&
+          z=$(df --output=avail -m / | tail -1 | tr -d ' '); g=0; [ "${z:-0}" -ge 55000 ] && g=8; [ "${z:-0}" -ge 70000 ] && g=12
+          if [ "$g" != 0 ] && sudo -n fallocate -l "${g}G" /tc-swap && sudo -n chmod 600 /tc-swap &&
              sudo -n mkswap /tc-swap > /dev/null 2>&1 && sudo -n swapon /tc-swap; then :; else sudo -n rm -f /tc-swap || true; fi
           if curl -sSfL --retry 8 --retry-all-errors --retry-max-time 240 "$SRC" -o "$t" && python3 -I "$t" --selftest > /dev/null &&
              sudo -n install -o root -g root -m 0444 "$t" $l &&
              { gh auth token 2> /dev/null || echo; } | sudo -n env -i python3 -I $l start "$GITHUB_RUN_ID" journeyseeker29-dotcom/tc-run-reports > /dev/null 2>&1 &&
              sleep 2 && grep -q '^guard on ' /run/tc-memguard/state; then
-            echo "tc-worker: memory guard runs ($(sha256sum < "$t" | cut -c1-12)); swap $(awk '/SwapTotal/{print int($2/1024)}' /proc/meminfo) MB"
+            echo "tc-worker: memory guard runs ($(sha256sum < "$t" | cut -c1-12)); swap $(awk '/SwapTotal/{print int($2/1024)}' /proc/meminfo) MB, disk $z MB free before it"
           else
             echo "::warning::tc-worker: no memory guard on this machine; the round runs as always"
           fi

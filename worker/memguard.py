@@ -12,16 +12,18 @@ What it does, as root, in its own session, beside the round (it never touches th
                  that compiles a file of the list HEAVY is paused (SIGSTOP) right at its start while another listed one
                  runs, and continued (SIGCONT) when that one has ended. Under 6500 MB free the same holds for every
                  `lean` compilation of 1000 MB or more, listed or not, until 8500 MB are free again (then one more is
-                 let go every 5 s). The oldest one always runs on; lake is never paused; a paused process loses nothing,
-                 its build only takes longer.
+                 let go every 5 s). One always runs on: the listed one that runs, else the oldest; lake is never paused; a
+                 paused process loses nothing, its build only takes longer.
   never left paused: the one that runs has ended -> the oldest paused one goes on; paused for 45 minutes -> continued and
                  never paused again; its lake has gone -> continued; an error in the guard -> all continued; the guard
                  itself ended or killed -> a second small process (the keeper) continues all; a new start -> all continued.
   under 4000 MB  notes the ten biggest processes (name, memory, lane, for Lean the file) and sends them at once to
                  killed/<run>.txt on branch live of the private report repository (at most once in 5 minutes).
-  under 1500 MB  last resort: ends (SIGKILL) the biggest process of the Lean family (lean, lake, the toolchain's programs,
-                 the verifier's native checkers) that holds at least 500 MB, at most one every 3 seconds, and sends the
-                 note again with what it ended. No such process: it ends nothing and says so in the note.
+  under 1500 MB  and free memory plus free swap under 3000 MB: last resort. It ends (SIGKILL) the biggest process of the
+                 Lean family (lean, lake, the toolchain's programs, the verifier's native checkers) that holds at least
+                 500 MB, at most one every 3 seconds, and sends the note again with what it ended. No such process: it ends nothing
+                 and says so in the note. While swap is left nothing is ended: two files of the library need 13.9 GB
+                 alone (measured 28 Dec 2026, runs 52406422662 and 52406432337) and fit only with the swap.
   always         the runner's own programs are made the last choice of the kernel (oom_score_adj -900), Lean
                  processes seen in a low-memory scan the first (800).
 An ended process is a failed check, never a pass: lake reports the module as failed, and the verifier's stages take
@@ -39,16 +41,20 @@ usage: memguard.py --selftest
 import base64, json, os, re, signal, sys, threading, time
 
 NOTE_MB, KILL_MB, MIN_VICTIM_MB, KILL_GAP_S, NOTE_GAP_S, MAX_SENDS = 4000, 1500, 500, 3, 300, 20
-PAUSE_MB, RESUME_MB, BIG_MB, RELEASE_GAP_S, MAX_PAUSE_S = 6500, 8500, 1000, 5, 2700
+PAUSE_MB, RESUME_MB, BIG_MB, RELEASE_GAP_S, MAX_PAUSE_S, SWAP_KEEP_MB = 6500, 8500, 1000, 5, 2700, 1500
 STATE_DIR = "/run/tc-memguard"
 PROTECT = ("Runner.Listener", "Runner.Worker", "provjobd", "hosted-compute-agent")
 LANE = re.compile(r"\b(worker\d+|any\d+|fix\d+)\b")
 CHECKER = re.compile(r"[0-9a-f]{64}")
 SECRET = re.compile(r"gh[opsu]_\w+|github_pat_\w+|sk-ant-[\w-]+|[A-Za-z0-9_\-+=%]{24,}")
-# Files known not to fit side by side (each seen with 5-7.5 GB and still growing, note of run 52400666581, 28 Dec 2026).
+# Files known not to fit side by side (note of run 52400666581, 28 Dec 2026). Each compiled alone on main 147373006
+# (runs 52406422662, 52406427255, 52406432337): Conway/Two/Order 13.9 GB 112 s, Fischer/TwentyTwo/Order/Graph 13.9 GB 105 s,
+# Tits/Order 10.6 GB 80 s, Rudvalis/Order 9.9 GB 48 s, Janko/Three/Sylow 8.0 GB 64 s, Fischer/TwentyTwo/Sylow 7.6 GB 55 s,
+# Held/Order 7.2 GB 40 s. Dixon/ClassData/Alternating/Five: 8.8 GiB in the official worker's own measurement (3 Nov 2026).
 # A new one is added here when a note names it; until then the rule for 1000 MB and more under 6500 MB free holds it.
-HEAVY = re.compile(r"/TauCeti/GroupTheory/SpecificGroups/(?:Sporadic/(?:Fischer/TwentyTwo/Order/Graph|Fischer/TwentyTwo/Sylow"
-                   r"|Janko/Three/Sylow|Rudvalis/Order|Held/Order|Conway/Two/Order)|CFSG/BasicProperties/Tits/Order)\.lean$")
+HEAVY = re.compile(r"/TauCeti/(?:GroupTheory/SpecificGroups/(?:Sporadic/(?:Fischer/TwentyTwo/Order/Graph|Fischer/TwentyTwo/Sylow"
+                   r"|Janko/Three/Sylow|Rudvalis/Order|Held/Order|Conway/Two/Order)|CFSG/BasicProperties/Tits/Order)"
+                   r"|RepresentationTheory/CharacterTable/Dixon/ClassData/Alternating/Five)\.lean$")
 
 
 def family(name, exe, argv0=""):
@@ -84,13 +90,15 @@ def admit(procs, pressure, ours, exempt):
     """Whose turn it is (pure). procs: all processes; pressure: little memory free; ours: {pid: ...} paused by this guard;
     exempt: pids never paused (again). Returns (pause, go_on, release): lists of processes.
     Managed are `lean` compilations that are listed in HEAVY, or (under pressure) hold BIG_MB or more, or are paused by us.
-    Of the managed ones exactly one runs: the oldest that is running; if none is running, the oldest paused one goes on.
+    Of the managed ones exactly one runs: the listed one that is running (it is the one that needs the memory; the oldest
+    if there are several), else the oldest that is running; if none is running, the oldest paused one goes on.
     release: paused by us but no longer managed (no pressure any more and not listed): the caller lets them go one by one."""
     lean = sorted((p for p in procs if p["name"] == "lean" and p["file"]), key=lambda p: (p["start"], p["pid"]))
     managed = [p for p in lean if p["pid"] not in exempt and
                (HEAVY.search(p["file"]) or (pressure and (p["rss"] >= BIG_MB or p["pid"] in ours)))]
     running = [p for p in managed if p["pid"] not in ours]
-    pause = running[1:]
+    keep = next((p for p in running if HEAVY.search(p["file"])), running[0] if running else None)
+    pause = [p for p in running if p is not keep]
     waiting = [p for p in managed if p["pid"] in ours]
     go_on = waiting[:1] if not running else []
     ids = {p["pid"] for p in managed}
@@ -267,7 +275,7 @@ def guard(run, sender, ours):
     stamp = lambda t: time.strftime('%H:%M:%S', time.gmtime(t))
     def note():
         head = [f"run {run} | written {time.strftime('%Y-%m-%d %H:%M:%S', time.gmtime())} UTC | lowest free memory {lowest} MB | processes ended by the guard {ended} | paused and continued {pauses}",
-                f"levels: huge compilations in turn (listed files always, every lean of {BIG_MB} MB or more under {PAUSE_MB} MB free), note under {NOTE_MB} MB, end the biggest Lean process under {KILL_MB} MB", ""]
+                f"levels: huge compilations in turn (listed files always, every lean of {BIG_MB} MB or more under {PAUSE_MB} MB free), note under {NOTE_MB} MB, end the biggest Lean process under {KILL_MB} MB when memory plus swap left is under {KILL_MB + SWAP_KEEP_MB} MB", ""]
         sender.push("\n".join(head + events[-160:]) + "\n")
     def go(pid, why):
         o = ours.pop(pid, None)
@@ -308,14 +316,14 @@ def guard(run, sender, ours):
                     last_note = now
                     events.append(f"{stamp(now)} free {av} MB (swap free {swapfree} of {swap} MB): the biggest processes")
                     events.extend(table(procs)); note()
-                if av < KILL_MB and now - last_end >= KILL_GAP_S:
+                if av < KILL_MB and (swapfree is None or av + swapfree < KILL_MB + SWAP_KEEP_MB) and now - last_end >= KILL_GAP_S:
                     for p in procs:
                         if p["family"]: adjust(p["pid"], 800)
                     v = pick(procs)
                     if v:
                         try:
                             os.kill(v["pid"], signal.SIGKILL); ended += 1; last_end = now
-                            events.append(f"{stamp(now)} free {av} MB: ENDED {v['name']} pid {v['pid']} with {v['rss']:.0f} MB, lane {v['lane']}{' | ' + v['what'] if v['what'] else ''}"
+                            events.append(f"{stamp(now)} free {av} MB, swap free {swapfree} MB: ENDED {v['name']} pid {v['pid']} with {v['rss']:.0f} MB, lane {v['lane']}{' | ' + v['what'] if v['what'] else ''}"
                                           + (" (it was paused)" if v["pid"] in ours else ""))
                         except OSError as e:
                             events.append(f"{stamp(now)} free {av} MB: could not end {v['name']} pid {v['pid']}: {type(e).__name__}")
@@ -369,6 +377,13 @@ def selftest():
     assert ids(admit([small, big1, dict(big2, rss=100)], True, {25: 1}, set())) == [[], [], []], "a paused one stays paused under pressure even when its memory was swapped out"
     assert ids(admit([small, big1, big2], False, {25: 1}, set())) == [[], [], [25]], "pressure gone: the paused one that is not listed is released"
     assert ids(admit([held, conway, big1, big2], True, {}, set())) == [[21, 24, 25], [], []], "pressure and listed together: one runs"
+    assert ids(admit([big1, big2, L(27, 9000, S + "Fischer/TwentyTwo/Order/Graph.lean")], True, {}, set())) == [[24, 25], [], []], \
+        "pressure: the listed file that runs keeps its turn, older files of the other lane wait for it"
+    assert ids(admit([big1, big2, L(27, 9000, S + "Fischer/TwentyTwo/Order/Graph.lean")], True, {27: 1}, set())) == [[25], [], []], \
+        "a listed one that is paused takes nobody's turn"
+    assert HEAVY.search("/x/TauCeti/RepresentationTheory/CharacterTable/Dixon/ClassData/Alternating/Five.lean") and \
+        HEAVY.search("/x/TauCeti/GroupTheory/SpecificGroups/CFSG/BasicProperties/Tits/Order.lean") and \
+        not HEAVY.search("/x/TauCeti/RepresentationTheory/CharacterTable/Dixon/ClassData/Alternating/Six.lean")
     assert ids(admit([held, conway, janko], False, {22: 1}, {21})) == [[], [], []], "one that waited too long is never paused again"
     assert ids(admit([dict(conway, state="T"), dict(janko, state="T")], True, {21: 1, 22: 1}, set())) == [[], [21], []], "never all paused"
     assert ids(admit([lake, P(30, 5000, "ab" * 32, "/opt/local-lint-cache/" + "ab" * 32, ["x", "/tmp/m.lean"])], True, {}, set())) == [[], [], []], "only lean compilations are paused"
