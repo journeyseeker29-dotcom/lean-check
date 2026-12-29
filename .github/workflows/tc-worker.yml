@@ -22,6 +22,18 @@
 #             still has exactly that head commit and the copy is younger than 24 hours; after a push the head is another one.
 #             No archive, an odd one, a failure: nothing is handed over and the repair runs exactly as without all this
 #             (worker/keepfix.sh, worker/keepfix.py). Only status lines are printed. Not with dry_run.
+#   kept build outputs  a repair that changes a low file of the library has the official verifier compile thousands of
+#             modules (hours of the machine); a lane that ran out of time had lost them all, and the next machine compiled
+#             them again. When a repair round has ended without a push, the modules that Lake itself compiled in that lane's
+#             own store of build files are packed (200 or more, else nothing) and kept for one day as the artifact
+#             warm-<forge>-<number> of the run: compiled files of the public project, no log, no agent text, no secret; anyone
+#             who is logged in to GitHub can fetch them. A later repair of the same pull request puts them into its lane's
+#             store before its round, but only while the pull request still has exactly that head commit, the pack is
+#             younger than 24 hours and comes from a run of this workflow in this repository. Lake uses a kept module only
+#             where its inputs are the same to the byte (sources, imports, toolchain, options); every other module is compiled
+#             as always. The official verifier is unchanged, runs in full, and its verdict stays the only one; the agent is
+#             told nothing. No pack, an odd one, a failure: the repair builds exactly as without all this (worker/warm.sh,
+#             worker/warm.py). Only status lines are printed. Not with dry_run.
 #   instructions  one short public note for proof rounds: worker/proof-note.txt through the worker's own flag
 #             --extra-roadmap-prompt. Fix rounds get none. Input instructions=false leaves proof rounds without it too.
 #   page      a trial (input page, default false, repairs on the project's own server only): before a repair round a program
@@ -286,6 +298,23 @@ jobs:
             echo "tc-worker: kept repairs: program installed ($(sha256sum < "$t/py" | cut -c1-12), note $(wc -l < "$t/note") lines)"
           else
             sudo rm -f $l/tc-keepfix.sh.ok; echo "tc-worker: no program for kept repairs on this machine; every repair runs as always"
+          fi
+      # Kept build outputs (see the header): the program and its wrapper, fixed at this commit and owned by root like the
+      # ones above. If anything fails the mark is not set and every repair builds exactly as without it.
+      - name: Kept build outputs (program)
+        if: ${{ !inputs.dry_run }}
+        continue-on-error: true
+        timeout-minutes: 6
+        env:
+          SRC: https://raw.githubusercontent.com/${{ github.repository }}/${{ github.sha }}/worker
+        run: |
+          l=/usr/local/lib; t="$RUNNER_TEMP/warm-src"; mkdir -p "$t"
+          if curl -sSfL --retry 8 --retry-all-errors --retry-max-time 240 "$SRC/warm.py" -o "$t/py" && curl -sSfL --retry 8 --retry-all-errors --retry-max-time 240 "$SRC/warm.sh" -o "$t/sh" &&
+             python3 -I -m py_compile "$t/py" && bash -n "$t/sh" && command -v zstd >/dev/null && command -v unzip >/dev/null && command -v jq >/dev/null &&
+             sudo install -o root -g root -m 0444 "$t/py" $l/tc-warm.py && sudo install -o root -g root -m 0555 "$t/sh" $l/tc-warm.sh && sudo touch $l/tc-warm.sh.ok; then
+            echo "tc-worker: kept build outputs: program installed ($(sha256sum < "$t/py" | cut -c1-12))"
+          else
+            sudo rm -f $l/tc-warm.sh.ok; echo "tc-worker: no program for kept build outputs on this machine; every repair builds as always"
           fi
       - name: Worker instructions
         if: ${{ inputs.instructions && inputs.kind == 'roadmap' }}
@@ -711,6 +740,8 @@ jobs:
           # (worker/keepfix.sh). A subshell of its own: it cannot end or slow a round and ends with this step.
           kf=/usr/local/lib/tc-keepfix.sh; [ -e "$kf.ok" ] && [ "$DRY" != true ] || kf=
           [ -z "$kf" ] || ( while sleep 600; do timeout 900 bash "$kf" tick; done ) 2>/dev/null &
+          # Kept build outputs (see the header, worker/warm.sh): only together with kept repairs, which write down what a lane repairs.
+          wm=/usr/local/lib/tc-warm.sh; [ -e "$wm.ok" ] && [ -n "$kf" ] || wm=
           round() {  # <area>: one round of the official worker
             local area=$1 args only wid ld="$HOME/.local/share/tauceti/logs"
             if [ "$KIND" = fix ]; then
@@ -745,6 +776,9 @@ jobs:
             # Kept repairs: what this lane repairs is written down for the copies, and stored work of an earlier repair of the
             # same pull request and head commit is handed to its agent, or nothing is. Never fails the round.
             [ -z "$kf" ] || [ "$KIND" != fix ] || timeout 150 bash "$kf" begin "$area" "${WID:-worker1}" "$FORGE" || true
+            # Kept build outputs: modules that an earlier repair of the same pull request and head commit compiled go into
+            # this lane's store, or nothing does. Never fails the round.
+            [ -z "$wm" ] || [ "$KIND" != fix ] || timeout 1200 bash "$wm" begin "${WID:-worker1}" || true
             local try t0 rc g limit=720 hung="$RUNNER_TEMP/hung-$area"; [ "$FORGE" != project ] || limit=1500
             [ "$KIND" = fix ] || ld="$ld/worker${area#any}"
             # On the project's own server a round also ends with 75 within seconds while the list of all open pull requests is
@@ -837,6 +871,7 @@ jobs:
             while :; do
               round "$a"; rc=$?
               [ -z "$kf" ] || [ "$KIND" != fix ] || timeout 300 bash "$kf" end "${own:-worker1}" || true      # kept repairs: a last copy unless the round has pushed
+              [ -z "$wm" ] || [ "$KIND" != fix ] || timeout 600 bash "$wm" end "${own:-worker1}" || true      # kept build outputs: one pack unless the round has pushed
               echo "tc-worker: round of $a ended with $rc after $((SECONDS / 60)) minutes, $(df --output=avail -m / | tail -1 | tr -d ' ') MB disk free"
               du -xm --max-depth=5 "$HOME/.local/share/tauceti" "$HOME/.cache" 2>/dev/null | sort -rn | awk '$1>1500' | head -25
               [ $rc = 0 ] && [ "$DRY" != true ] || return $rc
@@ -920,3 +955,34 @@ jobs:
           cd "$d" && git add -A >/dev/null && git -c user.name=journeyseeker29-dotcom -c user.email=noreply@example.invalid commit -qm "report $AREA $RUN" >/dev/null 2>&1
           for i in 1 2 3 4; do git push -q >/dev/null 2>&1 && { echo "report pushed"; exit 0; }; git pull -q --rebase >/dev/null 2>&1; done
           echo "report push failed"
+      # Kept build outputs (see the header): the packs that lanes of this machine made go up as artifacts of this run, kept
+      # for one day. They hold compiled modules only. Last steps of the job: whatever happens here changes nothing above.
+      - name: Kept build outputs (names)
+        id: warm
+        if: ${{ always() && !inputs.dry_run }}
+        continue-on-error: true
+        timeout-minutes: 2
+        run: |
+          [ ! -e /usr/local/lib/tc-warm.sh.ok ] || bash /usr/local/lib/tc-warm.sh names
+      - name: Kept build outputs (first pack)
+        if: ${{ always() && steps.warm.outputs.n1 != '' }}
+        continue-on-error: true
+        timeout-minutes: 8
+        uses: actions/upload-artifact@v4
+        with:
+          name: ${{ steps.warm.outputs.n1 }}
+          path: ${{ steps.warm.outputs.p1 }}
+          retention-days: 1
+          compression-level: 0
+          if-no-files-found: ignore
+      - name: Kept build outputs (second pack)
+        if: ${{ always() && steps.warm.outputs.n2 != '' }}
+        continue-on-error: true
+        timeout-minutes: 8
+        uses: actions/upload-artifact@v4
+        with:
+          name: ${{ steps.warm.outputs.n2 }}
+          path: ${{ steps.warm.outputs.p2 }}
+          retention-days: 1
+          compression-level: 0
+          if-no-files-found: ignore
