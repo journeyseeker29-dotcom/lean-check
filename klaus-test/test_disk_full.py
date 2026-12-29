@@ -118,13 +118,19 @@ check("no packed folder: one line, no limit, exit 0", rc == 0 and "has no limit 
 # a stand-in for the swap file and for a smaller disk: the disk of the machine has 66 GB free
 z = free(); sh(f"sudo fallocate -l {z - 66000}M /standin.bin && df -m / | tail -1")
 s0 = size(); rc, out = sh(LIMIT)
-check("too little room for two lanes (48 GB after the reserve of 18 GB): one line, no limit, the folder as it was", rc == 0 and "has no limit of its own" in out and size() == s0, f"size {size()} MB")
-# the worker's shared Mathlib build and a toolchain are there: the reserve is 5 GB
-sh(f"mkdir -p {HOME}/.cache/tauceti/mathlib-builds {HOME}/.elan/toolchains/standin/bin && : > {HOME}/.elan/toolchains/standin/bin/lean", show=False)
+check("too little room for two lanes (45 GB after the reserve of 21 GB): one line, no limit, the folder as it was", rc == 0 and "has no limit of its own" in out and size() == s0, f"size {size()} MB")
+# as on the first real machine (run 52497177017): the folder of the shared Mathlib build exists and is still empty, no toolchain yet
+sh(f"mkdir -p {HOME}/.cache/tauceti/mathlib-builds/v4/entries {HOME}/.elan/toolchains; sudo rm -f /standin.bin; z=$(df --output=avail -m / | tail -1); sudo fallocate -l $((z - 82000))M /standin.bin", show=False)
+z = free(); i = image(); rc, out = sh(LIMIT); c1 = size()
+m = re.search(r"may grow to (\d+) MB \(it holds (\d+) MB now\); (\d+) MB of the disk stay free", out)
+check("empty folders of the Mathlib build and the toolchain count as not there: the reserve is 21000 MB", rc == 0 and bool(m) and m.group(3) == "21000" and out.count("\n") == 0, out[-60:])
+check("the limit is what the disk has free plus what the folder holds, less 21000 MB", bool(m) and abs(int(m.group(1)) - (z + i - 21000)) <= 3 and abs(c1 - int(m.group(1))) <= 2, f"free {z}, holds {i}, size {c1}")
+# later: the shared Mathlib build (7940 MB) and the toolchain (3543 MB) lie there, as on every machine since 25 Dec
+sh(f"sudo fallocate -l 7940M {HOME}/.cache/tauceti/mathlib-builds/v4/entries/standin && sudo fallocate -l 3543M {HOME}/.elan/toolchains/standin; du -sm {HOME}/.cache/tauceti/mathlib-builds {HOME}/.elan/toolchains | tr '\n\t' '  '")
 z = free(); i = image(); rc, out = sh(LIMIT); c = size()
 m = re.search(r"may grow to (\d+) MB \(it holds (\d+) MB now\); (\d+) MB of the disk stay free", out)
 check("a limit is set: one line with the numbers", rc == 0 and bool(m) and out.count("\n") == 0)
-check("the limit is what the disk has free plus what the folder holds, less 5000 MB", bool(m) and abs(int(m.group(1)) - (z + i - 5000)) <= 3 and m.group(3) == "5000", f"free {z}, holds {i}")
+check("with both in place the reserve is about 9517 MB (8000 + 1060 + 457), and the limit is the same as before they came", bool(m) and 9505 <= int(m.group(3)) <= 9517 and abs(int(m.group(1)) - (z + i - int(m.group(3)))) <= 3 and abs(c - c1) <= 40, f"free {z}, holds {i}, reserve {m.group(3) if m else '?'}, limit {c} (before {c1})")
 check("the packed folder has exactly that size now", bool(m) and abs(c - int(m.group(1))) <= 2, f"size {c} MB")
 
 # ---------------------------------------------------------------------------------------------------------------- 3
@@ -170,7 +176,7 @@ full = dict(used=used(), size=size(), room=room(), image=image(), free=free())
 print(f"  the second copy of lane 2 took {used() - u0} MB in {time.time() - t:.0f} s; now {full}", flush=True)
 check("the second copy stops with 'No space left on device' inside the packed folder", "stopped at file" in out and "No space left on device" in out, out[-120:])
 check("the image never became larger than the limit", full["image"] <= c + 5, f"image {full['image']}, limit {c}")
-check("the disk of the machine kept its reserve (4.5 GB or more free)", full["free"] >= 4500, f"{full['free']} MB")
+check("the disk of the machine kept its reserve (9 GB or more free)", full["free"] >= 9000, f"{full['free']} MB")
 rc, out = sh(f"head -c 200M /dev/urandom > {D}/host/big; echo rc=$?", show=False)
 check("a further large write into the packed folder fails as a plain error", "No space left" in out and "rc=1" in out, out.replace("\n", " | ")[-120:])
 # what the machine itself must still be able to do: the status file, word for word, and a copy of kept repairs with the real program
