@@ -1070,6 +1070,16 @@ jobs:
                 le=$(find "$ld" -name 'work-*.log' -newer "$hung.t" -exec tail -qn 15 {} + 2>/dev/null | grep -E 'roadmap: (the target list offers nothing to author|none of the [0-9]+ eligible target)' | tail -1)
                 case "$le" in *'the next round starts at'*|'') ;; *) echo "tc-worker: nothing on the list is free for $area"; touch "$RUNNER_TEMP/listend-$area"; rc=0; break ;; esac
               fi
+              # The official worker authors nothing while 200 or more pull requests of our account are open (--max-open-prs): the
+              # last line of its log in this try is then "roadmap: 207 open PRs in selected scope (>= 200) [a dash] backpressure,
+              # not authoring" and it ends with 75 within a minute. 29 Dec 2026 (runs 52448096636, 52448251319, 52448412313):
+              # taken for a changing list, 30 looks, each lane idle for half an hour and then failed. No second look: the lane
+              # ends (lane), well after a round that ended well (good: set by the lane), with 69 in its first round, so that the
+              # machine's status file and the run show it. Its line "open PR count incomplete" passes: the looks go on as before.
+              if [ $rc = 75 ] && [ "$KIND" = roadmap ] && [ "$DRY" != true ] && [ -z "$TARGETS" ]; then
+                le=$(find "$ld" -name 'work-*.log' -newer "$hung.t" -exec tail -qn 1 {} + 2>/dev/null | grep -E 'roadmap: (at least )?[0-9]+ open PRs in selected scope \(>= [0-9]+\).*backpressure, not authoring' | tail -1)
+                if [ -n "$le" ]; then echo "tc-worker: 200 or more of our pull requests are open; $area begins no new proof"; touch "$RUNNER_TEMP/openlimit-$area"; rc=69; [ -z "$good" ] || rc=0; break; fi
+              fi
               [ $rc = 75 ] && [ "$DRY" != true ] && [ $((SECONDS - t0)) -lt $((limit + 240)) ] && [ $bad -lt 5 ] && [ $try -lt 30 ] || break
               quick=; [ "$FORGE" = project ] && [ $((SECONDS - t0)) -lt 100 ] && quick=1 || bad=$((bad + 1))
               # a fix round begins again only if its agent was never started (a refused download)
@@ -1180,6 +1190,8 @@ jobs:
               echo "tc-worker: round of $a ended with $rc after $((SECONDS / 60)) minutes, $(df --output=avail -m / | tail -1 | tr -d ' ') MB disk free"
               # the list has nothing free: the lane ends well, without another round and without a waiting repair
               [ ! -e "$RUNNER_TEMP/listend-$a" ] || return 0
+              # 200 or more of our pull requests are open (round): the same end, as failed (69) if it was the lane's first round
+              [ ! -e "$RUNNER_TEMP/openlimit-$a" ] || return $rc
               # 76 = the worker's "not admitted under the grant". In a single round it does not wait for it, and neither does
               # this lane: it ends, well if it has finished a round before, as failed if it never began one.
               if [ "$BILLING" = api ] && [ $rc = 76 ]; then
