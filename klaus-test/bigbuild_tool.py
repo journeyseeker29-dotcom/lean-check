@@ -77,6 +77,21 @@ def pick(root):
     print(f"{best[2]} {best[1]} {best[0]}")
 
 
+def targets(root, mod, n):
+    """the first n modules to compile again after a change of `mod`: `mod`, then its importers level by level"""
+    every = collections.defaultdict(set)
+    out = subprocess.run(["git", "-C", root, "grep", "-E", r"^(public )?(meta )?import (all )?TauCeti", "HEAD", "--", "TauCeti"],
+                         capture_output=True, text=True, check=True).stdout
+    for l in out.splitlines():
+        _, f, x = l.split(":", 2)
+        every[re.sub(r"\s*--.*", "", x).split()[-1]].add(f[:-5].replace("/", "."))
+    seen, level = [mod], [mod]
+    while level and len(seen) < int(n):
+        level = sorted({y for x in level for y in every[x]} - set(seen))
+        seen += level
+    print("\n".join(seen[:int(n)]))
+
+
 def common(a, b):
     x = set(open(a).read().split())
     y = set(open(b).read().split())
@@ -86,4 +101,4 @@ def common(a, b):
 
 
 if __name__ == "__main__":
-    dict(stamp=stamp, summary=summary, pick=pick, common=common)[sys.argv[1]](*sys.argv[2:])
+    dict(stamp=stamp, summary=summary, pick=pick, common=common, targets=targets)[sys.argv[1]](*sys.argv[2:])
