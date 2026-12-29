@@ -1,7 +1,8 @@
 # The OFFICIAL Tau Ceti verification (`tauceti verify --stage all --lazy-build`, from the unchanged
 # github.com/TauCetiProject/TauCetiWorker) on one exact pull-request head, on a GitHub runner.
 # Read-only: it clones the public repository, checks the head and prints the verdict. It pushes nothing,
-# comments nowhere and holds NO secret.
+# comments nowhere and holds NO secret. (A full check that has not passed stores the modules it compiled as an
+# artifact of its own run: see "resume".)
 #
 # THIS REPOSITORY IS PUBLIC: logs can be read by anyone.
 #   trigger   workflow_dispatch only, by the repository owner. Never add pull_request(_target), push, schedule
@@ -41,8 +42,27 @@
 #             a compressed btrfs file system in a file (if that cannot be set up: on the plain disk, as before), and too
 #             little room for the library is `tc-verify: status incomplete | disk too small ...` at once. The verify step
 #             prints the free space at its end, however it ends. Nothing of this touches what the verifier checks.
+#   resume    a check that compiles thousands of modules (a change of a low file of the library) can need more than one
+#             machine's 6 hours, and a run that ended at its deadline had lost everything it compiled (run 52425485786:
+#             7,719 of 8,119 modules in 310 minutes). Full mode only. AT THE END of a run whose verifier has not passed, the
+#             modules that Lake itself compiled on this machine (20 or more, else nothing) are packed and kept for two days as
+#             the artifact tc-verify-kept of the run: compiled files of the public project, no source, no log, no secret; anyone
+#             who is logged in to GitHub can fetch them. AT THE START, with the input `resume_from` = the id of that earlier
+#             run, the pack is fetched before any code of the pull request runs and put into Lake's cache before the verifier
+#             starts, but only if that run is one of this repository (never a fork), of this workflow file, started by
+#             workflow_dispatch, ended, and named as a full check of exactly this pull request and head commit, and only if
+#             the label inside the pack says the same. The whole pack is checked before a file is written (regular files with
+#             the two kinds of names of Lake's cache, nothing else); no file of Lake's cache is replaced. Anything odd: one
+#             warning, and the run builds everything itself. Lake uses a kept module only where its inputs are the same to the
+#             byte (source, imports, toolchain, options) and compiles every other module as always. The verifier runs
+#             unchanged and in full on every machine (build, lint, every phase) and its verdict is the only one; a part that
+#             took a pack keeps what it took and what it compiled, so a third part continues the second. The job's own login
+#             (read-only, `actions: read`) is given to the fetch step alone (worker/vkeep.sh, worker/vkeep.py).
+#             Time: the pack gets what the job limit leaves, at most 15 min, after 9 min kept back for the upload. In lane
+#             long that is 355 min less about 7 min before the verifier (up to 40 when the cache server refuses the bulk
+#             transfer) less `deadline_s`: 18600 leaves 38 min, of which packing and upload need under 10.
 #   limits    `deadline_s` is the verifier's own deadline (the caller passes 1.5 x its size estimate); `lane` sets the
-#             job limit (normal 90 min, long 330 min; a hosted job ends at 6 h). Fail fast: the moment the verifier
+#             job limit (normal 90 min, long 355 min; a hosted job ends at 6 h). Fail fast: the moment the verifier
 #             prints its `build:` line, a whole-library build (unless its cause is the argument limit or a moved file and the
 #             modules to compile again fit), or more modules than fit the time left (`spm_ms` each), stops
 #             the job with `tc-verify: status too-big | N importers`. That is never a pass either.
@@ -67,7 +87,7 @@ on:
         description: seconds the verifier may run (300-4200 in lane normal, 300-18600 in lane long)
         default: "4200"
       lane:
-        description: normal (job limit 90 min) or long (job limit 330 min)
+        description: normal (job limit 90 min) or long (job limit 355 min)
         type: choice
         options: [normal, long]
         default: normal
@@ -79,8 +99,12 @@ on:
       spm_ms:
         description: milliseconds per module (importers + changed) in the size rule, 500-2250
         default: "2250"
+      resume_from:
+        description: full mode only, optional. The id of an earlier run of this workflow for the same pull request and head; the modules it compiled are taken over
+        default: ""
 permissions:
   contents: read
+  actions: read       # resume: the fetch step reads the earlier run and its artifact (this repository is public)
 concurrency:
   group: tc-verify-${{ inputs.mode }}-${{ inputs.repo }}-${{ inputs.pr }}
   cancel-in-progress: true
@@ -88,8 +112,9 @@ jobs:
   verify:
     if: ${{ github.event_name == 'workflow_dispatch' && github.actor == github.repository_owner }}
     runs-on: ubuntu-24.04
-    timeout-minutes: ${{ inputs.lane == 'long' && 330 || 90 }}
+    timeout-minutes: ${{ inputs.lane == 'long' && 355 || 90 }}
     env:
+      JOB_LIMIT_S: ${{ inputs.lane == 'long' && 21300 || 5400 }}     # the line above, in seconds (resume: time left for the pack)
       PR: ${{ inputs.pr }}
       HEAD: ${{ inputs.head }}
       DEADLINE_S: ${{ inputs.deadline_s }}
@@ -101,7 +126,9 @@ jobs:
         env:
           PR_REPO: ${{ inputs.repo }}
           OWNER: ${{ github.repository_owner }}
+          FROM: ${{ inputs.resume_from }}
         run: |
+          echo "JOB_T0=$(date +%s)" >> "$GITHUB_ENV"      # resume: the pack step counts the job limit from here
           refuse() { echo "::error::tc-verify: REFUSED: $1"; exit 1; }
           case "$PR_REPO" in       # quoted patterns: the whole value, literally
             "TauCetiProject/TauCeti") ;;
@@ -117,9 +144,40 @@ jobs:
           printf '%s' "$DEADLINE_S" | grep -Eq '^[1-9][0-9]{2,4}$' || refuse "deadline_s must be a whole number of seconds"
           max=4200; if [ "$LANE" = long ]; then max=18600; fi
           if [ "$DEADLINE_S" -lt 300 ] || [ "$DEADLINE_S" -gt "$max" ]; then refuse "deadline_s must be 300-$max in lane $LANE"; fi
+          printf '%s' "$FROM" | grep -Eq '^([1-9][0-9]{0,19})?$' || refuse "resume_from must be the id of an earlier run of this workflow, or empty"
+          if [ -n "$FROM" ] && [ "$MODE" != full ]; then refuse "resume_from needs mode full"; fi
           live=$(git ls-remote "https://github.com/$PR_REPO" "refs/pull/$PR/head" | cut -f1)
           [ "$live" = "$HEAD" ] || refuse "live head of #$PR is ${live:-unknown}, not the head given"
           echo "tc-verify: #$PR at $HEAD (live head matches); mode $MODE, lane $LANE, deadline $DEADLINE_S s"
+      # Resume (see the header): the two programs, fixed at this commit and owned by root. If anything fails the mark is
+      # not set: nothing is taken, nothing is kept, and the check runs exactly as without all this.
+      - name: Kept build outputs (program)
+        if: ${{ inputs.mode != 'fast' }}
+        continue-on-error: true
+        timeout-minutes: 6
+        env:
+          SRC: https://raw.githubusercontent.com/${{ github.repository }}/${{ github.sha }}/worker
+        run: |
+          l=/usr/local/lib; t="$RUNNER_TEMP/vkeep-src"; mkdir -p "$t"; sudo rm -f $l/tc-vkeep.ok
+          if curl -sSfL --retry 8 --retry-all-errors --retry-max-time 240 "$SRC/vkeep.py" -o "$t/py" && curl -sSfL --retry 8 --retry-all-errors --retry-max-time 240 "$SRC/vkeep.sh" -o "$t/sh" &&
+             python3 -I -m py_compile "$t/py" && bash -n "$t/sh" && command -v zstd >/dev/null && command -v unzip >/dev/null && command -v jq >/dev/null &&
+             sudo install -o root -g root -m 0444 "$t/py" $l/tc-vkeep.py && sudo install -o root -g root -m 0555 "$t/sh" $l/tc-vkeep.sh && sudo touch $l/tc-vkeep.ok; then
+            echo "tc-verify: kept build outputs: program installed ($(sha256sum < "$t/py" | cut -c1-12), $(sha256sum < "$t/sh" | cut -c1-12))"
+          else
+            echo "tc-verify: NOTE no program for kept build outputs on this machine: nothing is taken and nothing is kept"
+          fi
+      # Before the clone and before any code of the pull request: the only step that holds the job's login.
+      - name: Build outputs kept by an earlier part (fetch)
+        if: ${{ inputs.mode != 'fast' && inputs.resume_from != '' }}
+        continue-on-error: true
+        timeout-minutes: 30
+        env:
+          GH_TOKEN: ${{ github.token }}
+          PR_REPO: ${{ inputs.repo }}
+          FROM: ${{ inputs.resume_from }}
+        run: |
+          if [ -e /usr/local/lib/tc-vkeep.ok ]; then bash /usr/local/lib/tc-vkeep.sh fetch
+          else echo "::warning::tc-verify: the build outputs kept by run $FROM are NOT used (no program on this machine): this run builds everything itself"; fi
       # The clean-up took 61-113 s of a run (12-23); a hosted runner has about 90 GB free without it, and Mathlib plus a
       # normal-lane build use about 15 GB. The long lane, less than 40 GB or an unreadable number: cleaned as before.
       # A whole-library build needs far more and is known only later: it makes its own room in the bulk step.
@@ -350,6 +408,16 @@ jobs:
             *) echo "tc-verify: NOTE the room for the library could not be measured (modules '$mods', free MB '$room'); the build goes on" ;;
           esac
           df -h / "$B" | sed 1d | awk '!seen[$0]++'
+      # Resume (see the header): after the published outputs, so that none of them is ever replaced; no login here.
+      - name: Build outputs kept by an earlier part (into Lake's cache)
+        if: ${{ inputs.mode != 'fast' && inputs.resume_from != '' }}
+        continue-on-error: true
+        timeout-minutes: 30
+        env:
+          PR_REPO: ${{ inputs.repo }}
+          FROM: ${{ inputs.resume_from }}
+        run: |
+          [ ! -e /usr/local/lib/tc-vkeep.ok ] || bash /usr/local/lib/tc-vkeep.sh take
       - name: Fast build (the changed modules only, not a full check)
         if: ${{ inputs.mode == 'fast' }}
         run: |
@@ -402,6 +470,7 @@ jobs:
           else why="lake build ended with exit $brc without an error in a TauCeti module"; exit 1
           fi
       - name: tauceti verify (all stages, lazy build)
+        id: verify
         if: ${{ inputs.mode != 'fast' }}
         env:
           TAUCETI_VERIFY_DEADLINE_S: ${{ inputs.deadline_s }}
@@ -541,3 +610,26 @@ jobs:
           echo "tc-verify: #$PR $HEAD verifier exit $rc"
           if [ -s "$verdict" ]; then { read -r st; read -r why; } < "$verdict"; fi
           exit "$rc"
+      # Resume (see the header): last steps of the job, only when the verifier ran and did not pass. Whatever happens
+      # here changes nothing above: the verdict is the one line of the verify step, and the job has already failed.
+      - name: Kept build outputs (pack what Lake compiled here)
+        id: keep
+        if: ${{ always() && inputs.mode != 'fast' && steps.verify.outcome != 'success' && steps.verify.outcome != 'skipped' }}
+        continue-on-error: true
+        timeout-minutes: 20
+        env:
+          PR_REPO: ${{ inputs.repo }}
+        run: |
+          if [ -e /usr/local/lib/tc-vkeep.ok ]; then bash /usr/local/lib/tc-vkeep.sh pack
+          else echo "tc-verify: the build outputs of this run are not kept (no program on this machine)"; fi
+      - name: Kept build outputs (artifact of this run, two days)
+        if: ${{ always() && steps.keep.outputs.path != '' }}
+        continue-on-error: true
+        timeout-minutes: 8
+        uses: actions/upload-artifact@v4
+        with:
+          name: tc-verify-kept
+          path: ${{ steps.keep.outputs.path }}
+          retention-days: 2
+          compression-level: 0
+          if-no-files-found: ignore
