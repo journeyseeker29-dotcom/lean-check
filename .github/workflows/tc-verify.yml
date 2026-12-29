@@ -144,7 +144,7 @@ jobs:
           printf '%s' "$DEADLINE_S" | grep -Eq '^[1-9][0-9]{2,4}$' || refuse "deadline_s must be a whole number of seconds"
           max=4200; if [ "$LANE" = long ]; then max=18600; fi
           if [ "$DEADLINE_S" -lt 300 ] || [ "$DEADLINE_S" -gt "$max" ]; then refuse "deadline_s must be 300-$max in lane $LANE"; fi
-          printf '%s' "$FROM" | grep -Eq '^([1-9][0-9]{0,19})?$' || refuse "resume_from must be the id of an earlier run of this workflow, or empty"
+          [ -z "$FROM" ] || printf '%s' "$FROM" | grep -Eq '^[1-9][0-9]{0,19}$' || refuse "resume_from must be the id of an earlier run of this workflow, or empty"
           if [ -n "$FROM" ] && [ "$MODE" != full ]; then refuse "resume_from needs mode full"; fi
           live=$(git ls-remote "https://github.com/$PR_REPO" "refs/pull/$PR/head" | cut -f1)
           [ "$live" = "$HEAD" ] || refuse "live head of #$PR is ${live:-unknown}, not the head given"
