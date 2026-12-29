@@ -377,13 +377,16 @@ jobs:
           timeout 300 bash -c 'while pgrep -x rm >/dev/null; do sleep 2; done' || echo "tc-worker: the delete still runs"
           set +e
           # Room (see the header, "disk", (2)): the packed data folder is a file on this disk and grows with what the lanes unpack.
-          # Its file system gets the size that the disk can hold now, less a reserve: 5 GB, and the room of what the worker
-          # still puts beside it (its shared Mathlib build, 9 GB, and the Lean toolchain, 4 GB, unless they are there). When
+          # Its file system gets the size that the disk can hold now, less a reserve: 8 GB (the lanes' /tmp has taken up to
+          # 4.5 GB of them), and the room of what the worker still puts beside it: its shared Mathlib build (9 GB) and the
+          # Lean toolchain (4 GB), less what of them lies there already (by size: their folders exist early and empty). When
           # the lanes need more, their build gets "no space left" inside that folder, and the disk of the machine is not
           # full: the runner lives, the status reports and the copies of kept repairs are written. Without the limit a full
           # disk ended the job from outside within a minute, with no log. Any failure here: no limit, as before, one line.
           ( d="$HOME/.local/share/tauceti"; z=$(df --output=avail -m / | tail -1 | tr -d ' '); i=$(sudo -n du -m /tc.btrfs 2>/dev/null | cut -f1)
-            r=5000; [ -d "$HOME/.cache/tauceti/mathlib-builds" ] || r=$((r + 9000)); ls "$HOME"/.elan/toolchains/*/bin/lean >/dev/null 2>&1 || r=$((r + 4000))
+            m=$(timeout 60 du -sm "$HOME/.cache/tauceti/mathlib-builds" 2>/dev/null | cut -f1); e=$(timeout 60 du -sm "$HOME/.elan/toolchains" 2>/dev/null | cut -f1)
+            printf '%s' "$m" | grep -Eq '^[0-9]{1,7}$' || m=0; printf '%s' "$e" | grep -Eq '^[0-9]{1,7}$' || e=0      # not there, not readable: nothing of it counts
+            [ "$m" -le 9000 ] || m=9000; [ "$e" -le 4000 ] || e=4000; r=$((8000 + 9000 - m + 4000 - e))
             if mountpoint -q "$d" && printf '%s' "$z $i" | grep -Eq '^[0-9]{1,7} [0-9]{1,7}$' && c=$((z + i - r)) && [ "$c" -ge 60000 ] && [ "$c" -lt 200000 ] &&
                sudo -n timeout 120 btrfs filesystem resize "${c}M" "$d" >/dev/null 2>&1; then
               echo "tc-worker: the packed data folder may grow to $c MB (it holds $i MB now); $r MB of the disk stay free for the machine itself"
