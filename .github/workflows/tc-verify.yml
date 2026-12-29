@@ -222,7 +222,27 @@ jobs:
           revisionEndpoint = "https://cache.taucetiproject.org/revisions"
           EOF
           cd "$RUNNER_TEMP/TauCeti"
-          lake --version; echo "tc-verify: toolchain installed after $SECONDS s"
+          # The first `lake` has elan download the Lean toolchain, and elan tries once: run 52467555550 got a 502, then
+          # "Requested range was not delivered by the server", and was over after two minutes. Up to 5 tries of at most
+          # 5 min each, with pauses of 15, 30, 60 and 120 s. Before a new try the partial download in ~/.elan/tmp is removed
+          # (elan would try to continue it), and after a try that was stopped at its time limit the half-unpacked toolchain too.
+          got=""; n=0
+          for pause in 15 30 60 120 0; do
+            n=$((n + 1)); rc=0
+            timeout -k 20 300 lake --version || rc=$?
+            if [ "$rc" = 0 ]; then got=1; break; fi
+            echo "tc-verify: NOTE the Lean toolchain is not installed after try $n of 5 (exit $rc, $SECONDS s into this step)"
+            find "$HOME/.elan/tmp" -mindepth 1 -delete 2> /dev/null || true
+            if [ "$rc" = 124 ] || [ "$rc" = 137 ]; then find "$HOME/.elan/toolchains" -mindepth 1 -maxdepth 1 -exec rm -rf {} + 2> /dev/null || true; fi
+            if [ "$pause" = 0 ]; then break; fi
+            sleep "$pause"
+          done
+          if [ -z "$got" ]; then
+            echo "tc-verify: status incomplete | the Lean toolchain could not be installed in $n tries"
+            echo "::error::tc-verify: incomplete, not a pass: elan could not download or install the Lean toolchain in $n tries (its messages are above). Nothing was built."
+            exit 1
+          fi
+          echo "tc-verify: toolchain installed after $SECONDS s"
           lake exe cache get > "$RUNNER_TEMP/mathlib-cache.log" 2>&1 || { tail -20 "$RUNNER_TEMP/mathlib-cache.log"; exit 1; }
           tail -2 "$RUNNER_TEMP/mathlib-cache.log"
           df -h / | tail -1
