@@ -51,19 +51,24 @@
 #   resume    a check that compiles thousands of modules (a change of a low file of the library) can need more than one
 #             machine's 6 hours, and a run that ended at its deadline had lost everything it compiled (run 52425485786:
 #             7,719 of 8,119 modules in 310 minutes). Full mode only. AT THE END of a run whose verifier has not passed, the
-#             modules that Lake itself compiled on this machine (20 or more, else nothing) are packed and kept for two days as
-#             the artifact tc-verify-kept of the run: compiled files of the public project, no source, no log, no secret; anyone
-#             who is logged in to GitHub can fetch them. AT THE START, with the input `resume_from` = the id of that earlier
-#             run, the pack is fetched before any code of the pull request runs and put into Lake's cache before the verifier
-#             starts, but only if that run is one of this repository (never a fork), of this workflow file, started by
-#             workflow_dispatch, ended, and named as a full check of exactly this pull request and head commit, and only if
-#             the label inside the pack says the same. The whole pack is checked before a file is written (regular files with
-#             the two kinds of names of Lake's cache, nothing else); no file of Lake's cache is replaced. Anything odd: one
-#             warning, and the run builds everything itself. Lake uses a kept module only where its inputs are the same to the
-#             byte (source, imports, toolchain, options) and compiles every other module as always. The verifier runs
-#             unchanged and in full on every machine (build, lint, every phase) and its verdict is the only one; a part that
-#             took a pack keeps what it took and what it compiled, so a third part continues the second. The job's own login
-#             (read-only, `actions: read`) is given to the fetch step alone (worker/vkeep.sh, worker/vkeep.py).
+#             modules that Lake itself compiled in the build folder of this machine (20 or more, else nothing; told from
+#             the published ones by Lake's own mappings) are packed with their trace files and kept for two days as the
+#             artifact tc-verify-kept of the run: compiled files of the public project and Lake's traces of them (input
+#             hashes and the compiler's messages), no source, no secret; anyone who is logged in to GitHub can fetch them.
+#             AT THE START, with the input `resume_from` = the id of that earlier run, the pack is fetched before any code of
+#             the pull request runs and put into the build folder before the verifier starts, but only if that run is one of
+#             this repository (never a fork), of this workflow file, started by workflow_dispatch, ended, and named as a full
+#             check of exactly this pull request and head commit, and only if the label inside the pack says the same. The
+#             whole pack is checked before a file is written (regular files with the names of a module's build files and
+#             traces, nothing else); no file of the build folder is replaced. Anything odd: one warning, and the run builds
+#             everything itself. This is the rerun that the verifier itself names at its deadline ("Outputs already built are
+#             kept: rerun the verify to continue"), on a second machine: Lake takes a kept module as built only where the
+#             input hash in its trace is the hash of the module's inputs now (source, outputs of the imports, toolchain,
+#             options), hashes the files again itself, and compiles every other module as always. The verifier runs
+#             unchanged, in the same environment and in full on every machine (build, lint, every phase) and its verdict is
+#             the only one; a part that took a pack keeps what it took and what it compiled, so a third part continues the
+#             second. The job's own login (read-only, `actions: read`) is given to the fetch step alone (worker/vkeep.sh,
+#             worker/vkeep.py).
 #             Time: the pack gets what the job limit leaves, at most 15 min, after 9 min kept back for the upload. In lane
 #             long that is 355 min less about 7 min before the verifier (up to 40 when the cache server refuses the bulk
 #             transfer) less `deadline_s`: 18600 leaves 38 min, of which packing and upload need under 10.
@@ -414,8 +419,9 @@ jobs:
             *) echo "tc-verify: NOTE the room for the library could not be measured (modules '$mods', free MB '$room'); the build goes on" ;;
           esac
           df -h / "$B" | sed 1d | awk '!seen[$0]++'
-      # Resume (see the header): after the published outputs, so that none of them is ever replaced; no login here.
-      - name: Build outputs kept by an earlier part (into Lake's cache)
+      # Resume (see the header): after the build folder is set up (the step above), so that the files land on its file
+      # system; no login here.
+      - name: Build outputs kept by an earlier part (into the build folder)
         if: ${{ inputs.mode != 'fast' && inputs.resume_from != '' }}
         continue-on-error: true
         timeout-minutes: 30
