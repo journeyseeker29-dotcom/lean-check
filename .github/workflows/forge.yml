@@ -1,0 +1,38 @@
+name: forge
+run-name: forge ${{ inputs.act }} ${{ inputs.job }}
+# Submits finished work of our cloud workers to the project's server. Only by hand or by our own account; no other trigger may be added.
+on:
+  workflow_dispatch:
+    inputs:
+      act:
+        description: what to do
+        type: choice
+        options: [check, submit, file, claim, release]
+        required: true
+      job:
+        description: number of the pull request, or pNN
+        type: string
+        required: true
+permissions:
+  contents: read
+concurrency:
+  group: forge-${{ inputs.job }}
+  cancel-in-progress: false
+jobs:
+  forge:
+    if: ${{ github.event_name == 'workflow_dispatch' && github.actor == github.repository_owner }}
+    runs-on: ubuntu-24.04
+    timeout-minutes: 40
+    steps:
+      - name: run
+        env:
+          GH_TOKEN: ${{ secrets.TC_GH_TOKEN }}
+          FORGE_KEY: ${{ secrets.TC_FORGEJO_TOKEN }}
+          ACT: ${{ inputs.act }}
+          JOB: ${{ inputs.job }}
+        run: |
+          set -euo pipefail
+          sudo mkdir -p /workspace && sudo chown "$USER" /workspace
+          gh auth setup-git
+          git clone -q --depth 1 -b codex-kit "https://github.com/$GITHUB_REPOSITORY_OWNER/bot-comms.git" /workspace/kit
+          bash /workspace/kit/cloud/forge.sh
