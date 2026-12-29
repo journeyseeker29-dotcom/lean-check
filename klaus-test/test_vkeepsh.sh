@@ -1,6 +1,6 @@
 #!/usr/bin/env bash
 # Tests of worker/vkeep.sh (fetch, take, pack) with stand-ins for gh, lake, lean, zstd, pgrep and python3: no network,
-# no Lake, no login. Made-up caches and packs in a temporary folder that is removed at the end.
+# no Lake, no login. Made-up build folders (klaus-test/fix.py) and packs in a temporary folder that is removed at the end.
 # Run: bash klaus-test/test_vkeepsh.sh <full path of a Python 3 interpreter>
 # (the interpreter is named by its full path: a bare `python3` may be an installer on a Windows PC)
 set -u
@@ -27,7 +27,7 @@ spec = importlib.util.spec_from_file_location("vkeep", sys.argv[1])
 vkeep = importlib.util.module_from_spec(spec)
 spec.loader.exec_module(vkeep)
 vkeep.PACKER = [sys.executable, "-I", "-c", "import sys,shutil; shutil.copyfileobj(sys.stdin.buffer, sys.stdout.buffer)"]
-vkeep.UNPACKER = [sys.executable, "-I", "-c", "import sys,shutil; shutil.copyfileobj(open(sys.argv[1],'rb'), sys.stdout.buffer)"]
+vkeep.UNPACKER = [sys.executable, "-I", "-c", "import os,sys,shutil\ntry:\n shutil.copyfileobj(open(sys.argv[1],'rb'), sys.stdout.buffer)\n sys.stdout.buffer.flush()\nexcept OSError:\n os._exit(0)"]
 sys.exit(vkeep.main(sys.argv[1:]))
 EOF
 cat > "$B/gh" <<EOF
@@ -57,27 +57,13 @@ exit 1
 EOF
 printf '#!/bin/sh\necho 0\nexit 1\n' > "$B/pgrep"
 chmod +x "$B"/*
-cat > "$W/mk.py" <<'EOF'
-import json, os, sys, zipfile
-def hexname(i): return f"{i:016x}"
-def store(root, compiled, restored=4):
-    os.makedirs(os.path.join(root, "outputs", "TauCeti")); os.makedirs(os.path.join(root, "artifacts"))
-    def art(name, data): open(os.path.join(root, "artifacts", name), "wb").write(data)
-    def mapping(i, obj): json.dump(obj, open(os.path.join(root, "outputs", "TauCeti", hexname(i) + ".json"), "w"))
-    for i in range(int(compiled)):
-        a, b = hexname(1000 + i) + ".olean", hexname(2000 + i) + ".ilean"
-        art(a, b"olean %d" % i * 50); art(b, b"ilean %d" % i); mapping(i, {"data": {"o": a, "i": b}})
-    for i in range(int(restored)):
-        a = hexname(3000 + i) + ".olean"
-        art(a, b"restored"); art(hexname(4000 + i) + ".ltar", b"archive"); mapping(100 + i, {"data": {"l": hexname(4000 + i) + ".ltar", "o": a}})
-def zipit(out, member, src):
-    with zipfile.ZipFile(out, "w", zipfile.ZIP_STORED) as z: z.write(src, member)
-def tree(root):
-    print(sum(len(fs) for _, _, fs in os.walk(root)))
-dict(store=store, zip=zipit, tree=tree)[sys.argv[1]](*sys.argv[2:])
-EOF
-mk() { "$PYX" -I "$W/mk.py" "$@"; }
+BD="$RT/TauCeti/.lake/build"
+mk() { "$PYX" -I "$here/fix.py" "$@"; }
 count() { mk tree "$1"; }
+first() {  # <compiled modules>: the build folder of a part that has built, and Lake's cache beside it
+  rm -rf "$RT/TauCeti/.lake" "$W/fx"; mk build "$W/fx" "$1"; mkdir -p "$RT/TauCeti/.lake" "$RT/TauCeti/.git"; mv "$W/fx/build" "$BD"; printf '%s\n' "$W/fx/store" > "$G/lake-says"
+}
+empty() { rm -rf "$RT/TauCeti/.lake"; mkdir -p "$RT/TauCeti/.git"; }   # the checkout of a later part before its build
 
 fail() { echo "FAIL $1"; echo "--- output of the last call:"; cat "$W/out" 2>/dev/null; exit 1; }
 check() { if eval "$2"; then ok=$((ok + 1)); else fail "$1"; fi; }
@@ -106,13 +92,12 @@ good() {  # the earlier part as it should be: run 800, artifact 555 with a pack 
   cp "$W/good.zip" "$G/zip-555"
 }
 
-# ---- a first part: 25 compiled modules, 4 restored ones; packed by run 800 with the program itself
-mk store "$W/first" 25
-printf '%s\n' "$W/first" > "$G/lake-says"
+# ---- a first part: 25 compiled modules, 4 published ones and some that must stay out; packed by run 800 with the program itself
+first 25
 call pack GITHUB_RUN_ID=800
-check "pack: 25 compiled modules are packed" 'said "are packed for a later part: 25 compiled modules, 50 files" && said "resume_from=800" && [ "$rc" = 0 ]'
+check "pack: 25 compiled modules are packed" 'said "are packed for a later part: 25 compiled modules of the 32 in the build folder, 205 files" && said "resume_from=800" && [ "$rc" = 0 ]'
 check "pack: the path is handed to the upload step" '[ "$(cat "$W/output")" = "path=$RT/kept-out/kept.tar.zst" ] && [ -s "$RT/kept-out/kept.tar.zst" ] && [ ! -e "$RT/kept-out/kept.tar.zst.part" ]'
-cp "$RT/kept-out/kept.tar.zst" "$W/good.pack"; mk zip "$W/good.zip" kept.tar.zst "$W/good.pack"
+cp "$RT/kept-out/kept.tar.zst" "$W/good.pack"; mk zip "$W/good.pack" "$W/good.zip"
 call pack GITHUB_RUN_ID=800 JOB_T0=
 check "pack: an unknown start of the job still leaves time" 'said "are packed for a later part: 25 compiled modules" && said " of 240 s"'
 rm -f "$W/output"
@@ -122,21 +107,23 @@ call pack JOB_LIMIT_S=21300 JOB_T0="$(( $(date +%s) - 19000 ))"
 check "pack: lane long counts 355 minutes" 'said "are packed for a later part" && said " of 900 s"'
 call pack PR=5x
 check "pack: odd input" 'said "are not kept (odd input)" && [ "$rc" = 0 ]'
-mk store "$W/few" 10; printf '%s\n' "$W/few" > "$G/lake-says"; rm -f "$W/output"
+first 10; rm -f "$W/output"
 call pack
-check "pack: fewer than 20 compiled modules are not kept" 'said "are not kept (Lake compiled fewer than 20 modules on this machine)" && [ ! -e "$W/output" ] && [ ! -e "$RT/kept-out/kept.tar.zst" ]'
-printf '%s\n' "$W/nowhere" > "$G/lake-says"
+check "pack: fewer than 20 compiled modules are not kept" 'said "are not kept (Lake compiled fewer than 20 modules on this machine: 10 of the 17 modules in the build folder)" && [ ! -e "$W/output" ] && [ ! -e "$RT/kept-out/kept.tar.zst" ]'
+first 25; printf '%s\n' "$W/nowhere" > "$G/lake-says"
 call pack
-check "pack: no cache, no pack" 'said "are not kept (Lake'"'"'s cache holds no module of the library)" && [ "$rc" = 0 ]'
-rm -f "$G/lake-says"; printf '%s\n' "$W/prefix" > "$G/lean-says"; mk store "$W/prefix/lake/cache" 21
+check "pack: no mappings of the published modules, no pack" 'said "are not kept (Lake'"'"'s cache with the mappings of the published modules is not known" && [ "$rc" = 0 ] && [ ! -e "$W/output" ]'
+rm -f "$G/lake-says"; printf '%s\n' "$W/prefix" > "$G/lean-says"; mkdir -p "$W/prefix/lake/cache/outputs"; cp -r "$W/fx/store/outputs/TauCeti" "$W/prefix/lake/cache/outputs/"
 call pack
-check "pack: the cache folder of the toolchain when Lake names none" 'said "are packed for a later part: 21 compiled modules"'
-rm -f "$G/lean-says"
+check "pack: the cache folder of the toolchain when Lake names none" 'said "are packed for a later part: 25 compiled modules of the 32"'
+rm -f "$G/lean-says" "$W/output"
 call pack
-check "pack: an unknown cache folder" 'said "are not kept (Lake'"'"'s cache holds no module of the library)"'
+check "pack: an unknown cache folder" 'said "are not kept (Lake'"'"'s cache with the mappings of the published modules is not known" && [ ! -e "$W/output" ]'
+empty; printf '%s\n' "$W/fx/store" > "$G/lake-says"
+call pack
+check "pack: no build folder, no pack" 'said "are not kept (there is no build folder)" && [ "$rc" = 0 ] && [ ! -e "$W/output" ]'
 
 # ---- fetch: the good case, then one thing wrong at a time
-mkdir -p "$W/second"; printf '%s\n' "$W/second" > "$G/lake-says"
 good; call fetch
 check "fetch: the pack of the run that was named is fetched" '[ "$rc" = 0 ] && said "build outputs kept by run 800 are fetched" && ! said "::warning::" && cmp -s "$RT/kept-in/pack" "$W/good.pack" && [ ! -e "$RT/kept-in/a.zip" ]'
 good; runjson 800 .github/workflows/tc-verify.yml workflow_dispatch me/lean-check 1 completed "tc-verify | #5 @ $H"; call fetch PR_REPO=TauCetiProject/TauCeti
@@ -187,50 +174,49 @@ good; artjson 800 555 0 false 800; call fetch
 check "fetch: refused, an empty artifact" 'warned "that run kept no build outputs, or they have expired"'
 good; rm "$G/zip-555"; call fetch
 check "fetch: refused, the artifact cannot be fetched" 'warned "they could not be fetched"'
-good; mk zip "$G/zip-555" other.tar.zst "$W/good.pack"; call fetch
+good; mk zip "$W/good.pack" "$G/zip-555" other.tar.zst; call fetch
 check "fetch: refused, an artifact without the pack" 'warned "the artifact holds no pack"'
 good; echo "no zip at all" > "$G/zip-555"; call fetch
 check "fetch: refused, an artifact that is no zip" 'warned "the artifact holds no pack"'
 
 # ---- take
-good; rm -rf "$W/second"; mkdir -p "$W/second/artifacts"; echo mine > "$W/second/artifacts/00000000000003e8.olean"; call fetch; call take
-check "take: the modules are in Lake's cache" '[ "$rc" = 0 ] && said "build outputs kept by run 800 are in Lake'"'"'s cache: 25 compiled modules, 49 files" && ! said "::warning::" && [ ! -e "$RT/kept-in" ]'
-check "take: a file that was there is not replaced" '[ "$(cat "$W/second/artifacts/00000000000003e8.olean")" = mine ] && [ "$(count "$W/second")" = 75 ]'
+good; empty; call fetch; call take
+check "take: the modules are in the build folder" '[ "$rc" = 0 ] && said "build outputs kept by run 800 are in the build folder: 25 compiled modules, 175 files" && said " 0 modules passed over" && ! said "::warning::" && [ ! -e "$RT/kept-in" ] && [ "$(count "$BD")" = 205 ]'
 call take
 check "take: nothing to take, not a word" '[ "$rc" = 0 ] && [ ! -s "$W/out" ]'
-good; rm -rf "$W/second"; mkdir -p "$W/second"; call fetch; call take GITHUB_RUN_ID=901 FROM=801
-check "take: refused, another run is named than the one that was fetched" 'warned "odd state after the fetch" && [ "$(count "$W/second")" = 0 ]'
+good; empty; mkdir -p "$BD/lib/lean/TauCeti/A"; echo mine > "$BD/lib/lean/TauCeti/A/M3.olean"; call fetch; call take
+check "take: a file that was there is not replaced, its module is passed over" 'said "24 compiled modules" && said " 1 modules passed over" && [ "$(cat "$BD/lib/lean/TauCeti/A/M3.olean")" = mine ] && [ "$(count "$BD")" = 198 ] && [ ! -e "$BD/lib/lean/TauCeti/A/M3.trace" ]'
+good; empty; call fetch; call take GITHUB_RUN_ID=901 FROM=801
+check "take: refused, another run is named than the one that was fetched" 'warned "odd state after the fetch" && [ ! -e "$BD" ]'
 good; call fetch; rm "$RT/kept-in/pack"; call take
 check "take: refused, the pack is gone" 'warned "odd state after the fetch"'
 # a pack whose label names another head, another pull request, another run: the run's name on GitHub is right, the label is not
 for odd in "HEAD=$H2" "PR=6" "GITHUB_RUN_ID=799"; do
-  printf '%s\n' "$W/first" > "$G/lake-says"; call pack GITHUB_RUN_ID=800 "$odd"
+  first 25; call pack GITHUB_RUN_ID=800 "$odd"
   check "take: a pack with another label is made ($odd)" 'said "are packed for a later part"'
-  mk zip "$W/odd.zip" kept.tar.zst "$RT/kept-out/kept.tar.zst"
+  mk zip "$RT/kept-out/kept.tar.zst" "$W/odd.zip"
   good; cp "$W/odd.zip" "$G/zip-555"; artjson 800 555 "$(wc -c < "$W/odd.zip")" false 800
-  rm -rf "$W/second"; mkdir -p "$W/second"; printf '%s\n' "$W/second" > "$G/lake-says"
-  call fetch; check "take: such a pack is fetched ($odd)" 'said "are fetched"'
+  empty; call fetch; check "take: such a pack is fetched ($odd)" 'said "are fetched"'
   call take
-  check "take: refused, the label inside the pack names something else ($odd)" 'warned "not packed by that run for this pull request and head commit, too old, or not sound" && [ "$(count "$W/second")" = 0 ]'
+  check "take: refused, the label inside the pack names something else ($odd)" 'warned "not packed by that run for this pull request and head commit, too old, or not sound" && [ "$(count "$BD")" = 0 ]'
 done
-good; call fetch; echo "broken" > "$RT/kept-in/pack"; call take
-check "take: refused, a broken pack" 'warned "not packed by that run for this pull request and head commit, too old, or not sound" && [ "$(count "$W/second")" = 0 ]'
-good; call fetch; rm -f "$G/lake-says" "$G/lean-says"; call take
-check "take: refused, Lake's cache folder is not known" 'warned "Lake'"'"'s cache folder is not known"'
-good; rm -rf "$W/prefix"; printf '%s\n' "$W/prefix" > "$G/lean-says"; call fetch; call take
-check "take: the cache folder of the toolchain when Lake names none" 'said "are in Lake'"'"'s cache: 25 compiled modules, 50 files" && [ "$(count "$W/prefix/lake/cache")" = 75 ]'
+good; empty; call fetch; echo "broken" > "$RT/kept-in/pack"; call take
+check "take: refused, a broken pack" 'warned "not packed by that run for this pull request and head commit, too old, or not sound" && [ "$(count "$BD")" = 0 ]'
+good; empty; rm -rf "$RT/TauCeti/.git"; call fetch; call take
+check "take: refused, no checkout" 'warned "the build folder cannot be used" && [ ! -e "$BD" ]'
 # ---- a second part packs what it took, and a third part takes that
-rm -f "$G/lean-says"; printf '%s\n' "$W/second" > "$G/lake-says"; good; rm -rf "$W/second"; mkdir -p "$W/second"; call fetch; call take; rm -f "$W/output"; call pack
-check "a part that took a pack packs it again" 'said "are packed for a later part: 25 compiled modules" && said "resume_from=900"'
-mk zip "$W/third.zip" kept.tar.zst "$RT/kept-out/kept.tar.zst"
+good; empty; call fetch; call take; mkdir -p "$W/st2/outputs/TauCeti"; printf '%s\n' "$W/st2" > "$G/lake-says"; rm -f "$W/output"; call pack
+check "a part that took a pack packs it again" 'said "are packed for a later part: 25 compiled modules of the 25 in the build folder" && said "resume_from=900"'
+mk zip "$RT/kept-out/kept.tar.zst" "$W/third.zip"
 good; runjson 900 .github/workflows/tc-verify.yml workflow_dispatch me/lean-check 1 completed "tc-verify | fork PR 5 @ $H"
 cp "$W/third.zip" "$G/zip-556"; artjson 900 556 "$(wc -c < "$W/third.zip")" false 900
-mkdir -p "$W/third"; printf '%s\n' "$W/third" > "$G/lake-says"
-call fetch GITHUB_RUN_ID=901 FROM=900; call take GITHUB_RUN_ID=901 FROM=900
-check "a third part takes the pack of the second" 'said "build outputs kept by run 900 are in Lake'"'"'s cache: 25 compiled modules, 50 files"'
+empty; call fetch GITHUB_RUN_ID=901 FROM=900; : > "$G/calls.log"; call take GITHUB_RUN_ID=901 FROM=900
+check "a third part takes the pack of the second" 'said "build outputs kept by run 900 are in the build folder: 25 compiled modules, 175 files" && [ "$(count "$BD")" = 205 ]'
+check "take asks neither Lake nor GitHub" '[ ! -s "$G/calls.log" ]'
 # ---- never: a build, the login in an output or a pack, a failing exit
-check "Lake is only asked for its cache folder" '! grep -v "^lake env printenv LAKE_CACHE_DIR$" "$G/calls.log" | grep -q "^lake "'
-check "the login is in no pack" '! grep -rqF secret-token-xyz "$W/good.pack" "$W/third.zip" "$W/second" "$W/third"'
+first 25; : > "$G/calls.log"; call pack
+check "Lake is only asked for its cache folder" 'grep -q "^lake env printenv LAKE_CACHE_DIR$" "$G/calls.log" && ! grep -v "^lake env printenv LAKE_CACHE_DIR$" "$G/calls.log" | grep -q "^lake "'
+check "the login is in no pack" '! grep -rqF secret-token-xyz "$W/good.pack" "$W/third.zip" "$RT/kept-out" "$BD"'
 call nothing
 check "an unknown action does nothing" '[ "$rc" = 0 ] && [ ! -s "$W/out" ]'
 echo "test_vkeepsh: $ok checks passed"
