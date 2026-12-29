@@ -131,12 +131,12 @@ jobs:
           printf '%s' "$KIND" | grep -Eq '^(roadmap|fix)$' || refuse "kind must be roadmap or fix"
           echo "tc-worker: kind $KIND, area $AREA, model $MODEL, effort $EFFORT, dry run $DRY"
       # In the background: the delete takes ~100 s and the worker does not need the space in its first minutes.
-      # The second and third line (29 Dec 2026, see the header, "disk"): other software of the machine image that no step
-      # here uses, 19 GB, 17 s more on a fresh machine. Never /opt/runner-cache or /opt/actionarchivecache: the runner's own.
+      # The second delete (29 Dec 2026, see the header, "disk"): other software of the machine image that no step here uses,
+      # 19 GB, beside the first. Never /opt/runner-cache or /opt/actionarchivecache: the runner's own.
       - name: Free disk (background)
         run: |
-          nohup sudo rm -rf /usr/share/dotnet /usr/local/lib/android /opt/ghc /opt/hostedtoolcache/CodeQL /usr/local/share/boost \
-            /usr/local/.ghcup /usr/share/swift /usr/lib/jvm /usr/share/miniconda /usr/local/share/powershell /usr/local/julia* /opt/microsoft /usr/lib/google-cloud-sdk /opt/hostedtoolcache/go \
+          nohup sudo rm -rf /usr/share/dotnet /usr/local/lib/android /opt/ghc /opt/hostedtoolcache/CodeQL /usr/local/share/boost >/dev/null 2>&1 &
+          nohup sudo rm -rf /usr/local/.ghcup /usr/share/swift /usr/lib/jvm /usr/share/miniconda /usr/local/share/powershell /usr/local/julia* /opt/microsoft /usr/lib/google-cloud-sdk /opt/hostedtoolcache/go \
             /opt/hostedtoolcache/PyPy /opt/hostedtoolcache/Ruby /opt/az /usr/share/az_* /usr/local/share/chromium /opt/google /usr/lib/firefox /usr/local/aws-cli /usr/local/aws-sam-cli /usr/local/share/vcpkg /home/linuxbrew >/dev/null 2>&1 &
           df -h / | tail -1
           # Write to the disk early and evenly. Otherwise gigabytes of a download wait in memory, and the end of the worker's
