@@ -7,7 +7,7 @@
 #
 # A repair that changes a low file of the library has the official verifier compile thousands of modules; a lane that
 # runs out of time has lost all of them, and the next machine compiles them again. end packs what Lake itself compiled
-# in that lane's own store (worker/warm.py pack), unless the round has pushed, and the workflow stores the pack for one
+# in that lane's own store (worker/warm.py pack; 200 modules or more), unless the round has pushed, and the workflow stores the pack for one
 # day as the artifact warm-<forge>-<N> of its run. begin looks for the newest such artifact of an earlier run of this
 # workflow in this repository (started by hand or by our tools, never from a pull request) and puts it into the lane's
 # store (worker/warm.py take), but only if it was packed against exactly the head commit the pull request has now, is
@@ -53,10 +53,10 @@ case "$act" in
     [ "$(timeout 40 gh api "$repo/actions/runs/$from" --jq '"\(.path) \(.event) \(.repository.id == .head_repository.id)"' 2>/dev/null)" = "$wf workflow_dispatch true" ] || no "its run is not one of this workflow"
     [ -d "$s/artifacts" ] && [ ! -L "$s" ] && [ ! -L "$s/artifacts" ] || no "this lane's store has not been set up from the copy"
     [ "$(free "$s")" -ge 45000 ] 2>/dev/null || no "too little room"
-    mkdir -p "$t" && timeout 420 gh api "$repo/actions/artifacts/$id/zip" > "$t/a.zip" 2>/dev/null && [ -s "$t/a.zip" ] || no "it could not be fetched"
-    timeout 300 unzip -p "$t/a.zip" "warm-$forge-$pr.tar.zst" > "$t/pack" 2>/dev/null && [ -s "$t/pack" ] || no "it holds no pack"
+    mkdir -p "$t" && timeout 300 gh api "$repo/actions/artifacts/$id/zip" > "$t/a.zip" 2>/dev/null && [ -s "$t/a.zip" ] || no "it could not be fetched"
+    timeout 120 unzip -p "$t/a.zip" "warm-$forge-$pr.tar.zst" > "$t/pack" 2>/dev/null && [ -s "$t/pack" ] || no "it holds no pack"
     rm -f "$t/a.zip"
-    got=$(py 900 take "$t/pack" "$s" "$pr" "$forge" "$head" "$run" 2>/dev/null) || no "not for this head commit, too old, or not sound"
+    got=$(py 600 take "$t/pack" "$s" "$pr" "$forge" "$head" "$run" 2>/dev/null) || no "not for this head commit, too old, or not sound"
     printf '%s' "$got" | grep -Eq '^[0-9]{1,7} [0-9]{1,8} [0-9]{1,6} [0-9]{1,5} [0-9]{1,7}$' || no "not sound"
     rm -rf "$t"; printf '%s %s %s\n' "$pr" "$forge" "$head" > "$w/$own.took"
     set -- $got
@@ -66,8 +66,6 @@ case "$act" in
     own=${2:-}; isid "$own" || exit 0
     lane "$w/$own.for" || { rm -f "$w/$own.for"; exit 0; }
     rm -f "$w/$own.for"
-    # a round that has pushed has moved the head of the pull request: its work is there and nothing needs to be kept
-    now=$(headnow "$pr" "$forge"); [ -z "$now" ] || [ "$now" = "$head" ] || exit 0
     s=$(store "$own"); [ -d "$s/outputs/TauCeti" ] && mkdir -p "$o" 2>/dev/null || exit 0
     f="$o/warm-$forge-$pr.tar.zst"
     # two packs a machine (the two upload steps), and room for one
@@ -75,7 +73,10 @@ case "$act" in
     [ "$(free "$o")" -ge 6000 ] 2>/dev/null || { say "the build outputs of fix$pr are not kept (too little room)"; exit 0; }
     rm -f "$f"; got=$(py 420 pack "$s" "$f" "$pr" "$forge" "$head" "$run" 2>/dev/null); rc=$?
     rm -f "$f.part"
-    [ $rc != 3 ] || exit 0                           # few compiled modules: an ordinary repair, nothing to keep
+    [ $rc != 3 ] || exit 0                           # few compiled modules: an ordinary repair, nothing to keep, nobody is asked anything
+    # a round that has pushed has moved the head of the pull request: its work is there and nothing needs to be kept
+    # (asked only here, for the few lanes with a pack, so that an ordinary repair adds no request to the project's server)
+    if [ $rc = 0 ]; then now=$(headnow "$pr" "$forge"); [ -z "$now" ] || [ "$now" = "$head" ] || { rm -f "$f"; exit 0; }; fi
     if [ $rc = 0 ] && [ -s "$f" ] && printf '%s' "$got" | grep -Eq '^[0-9]{1,7} [0-9]{1,8} [0-9]{1,6} [0-9]{1,5} [0-9]{1,7}$'; then
       set -- $got; say "build outputs of fix$pr packed for a later repair: $1 compiled modules, $2 files, $3 MB, $4 MB packed, $5 modules left out"
     else
