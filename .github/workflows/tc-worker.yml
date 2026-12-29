@@ -31,6 +31,16 @@
 #   scope     always `--only roadmap`: the gh account also owns the Grok bot's PRs, which must never be tended.
 #   refill    a lane that ended well takes the next waiting repair: one pull request number from queue/<forge>.txt in the
 #             private report repository (branch live). Only a number is read from that file; nothing in it is run.
+#   disk      29 Dec 2026 (run 52470781101): a machine was lost with a full disk. Two lanes had unpacked the library (32 GB
+#             packed each), one had ended and its files still lay there, and the other merged a newer main and unpacked the
+#             library a second time. Three things, each of which leaves the machine as before if it fails:
+#             (1) more of the machine image's own software is deleted at the start (19 GB more than before);
+#             (2) the packed data folder may only grow to what the disk can hold, less a reserve for the machine itself
+#             (the runner, the status reports, the copies of kept repairs): a build that needs more gets "no space" as its
+#             own error, the machine and its other lane go on;
+#             (3) when a lane has ended for good and another lane of the machine still works, the ended lane's build files
+#             go at once (its private store and the folder .lake of its checkouts; laneover, lanefree). Its checkout with
+#             the sources and everything unpushed in it, its logs and its notes stay, and nothing of another lane is touched.
 name: tc-worker
 run-name: "tc-worker | ${{ inputs.kind == 'fix' && 'fix ' || '' }}${{ inputs.area }}${{ inputs.second && '+' || '' }}${{ inputs.second }}${{ inputs.forge == 'project' && ' | project server' || '' }}${{ inputs.dry_run && ' | dry-run' || '' }}"
 on:
@@ -121,9 +131,13 @@ jobs:
           printf '%s' "$KIND" | grep -Eq '^(roadmap|fix)$' || refuse "kind must be roadmap or fix"
           echo "tc-worker: kind $KIND, area $AREA, model $MODEL, effort $EFFORT, dry run $DRY"
       # In the background: the delete takes ~100 s and the worker does not need the space in its first minutes.
+      # The second delete (29 Dec 2026, see the header, "disk"): other software of the machine image that no step here uses,
+      # 19 GB, beside the first. Never /opt/runner-cache or /opt/actionarchivecache: the runner's own.
       - name: Free disk (background)
         run: |
           nohup sudo rm -rf /usr/share/dotnet /usr/local/lib/android /opt/ghc /opt/hostedtoolcache/CodeQL /usr/local/share/boost >/dev/null 2>&1 &
+          nohup sudo rm -rf /usr/local/.ghcup /usr/share/swift /usr/lib/jvm /usr/share/miniconda /usr/local/share/powershell /usr/local/julia* /opt/microsoft /usr/lib/google-cloud-sdk /opt/hostedtoolcache/go \
+            /opt/hostedtoolcache/PyPy /opt/hostedtoolcache/Ruby /opt/az /usr/share/az_* /usr/local/share/chromium /opt/google /usr/lib/firefox /usr/local/aws-cli /usr/local/aws-sam-cli /usr/local/share/vcpkg /home/linuxbrew >/dev/null 2>&1 &
           df -h / | tail -1
           # Write to the disk early and evenly. Otherwise gigabytes of a download wait in memory, and the end of the worker's
           # OverlayFS start check (10 s) has to wait for all of them.
@@ -362,6 +376,20 @@ jobs:
           # the background delete above slows the disk; twice (12-25) the worker's 10 s OverlayFS probe timed out because of it
           timeout 300 bash -c 'while pgrep -x rm >/dev/null; do sleep 2; done' || echo "tc-worker: the delete still runs"
           set +e
+          # Room (see the header, "disk", (2)): the packed data folder is a file on this disk and grows with what the lanes unpack.
+          # Its file system gets the size that the disk can hold now, less a reserve: 5 GB, and the room of what the worker
+          # still puts beside it (its shared Mathlib build, 9 GB, and the Lean toolchain, 4 GB, unless they are there). When
+          # the lanes need more, their build gets "no space left" inside that folder, and the disk of the machine is not
+          # full: the runner lives, the status reports and the copies of kept repairs are written. Without the limit a full
+          # disk ended the job from outside within a minute, with no log. Any failure here: no limit, as before, one line.
+          ( d="$HOME/.local/share/tauceti"; z=$(df --output=avail -m / | tail -1 | tr -d ' '); i=$(sudo -n du -m /tc.btrfs 2>/dev/null | cut -f1)
+            r=5000; [ -d "$HOME/.cache/tauceti/mathlib-builds" ] || r=$((r + 9000)); ls "$HOME"/.elan/toolchains/*/bin/lean >/dev/null 2>&1 || r=$((r + 4000))
+            if mountpoint -q "$d" && printf '%s' "$z $i" | grep -Eq '^[0-9]{1,7} [0-9]{1,7}$' && c=$((z + i - r)) && [ "$c" -ge 60000 ] && [ "$c" -lt 200000 ] &&
+               sudo -n timeout 120 btrfs filesystem resize "${c}M" "$d" >/dev/null 2>&1; then
+              echo "tc-worker: the packed data folder may grow to $c MB (it holds $i MB now); $r MB of the disk stay free for the machine itself"
+            else
+              echo "tc-worker: the packed data folder has no limit of its own on this machine ($z MB of the disk free); as before"
+            fi ) || true
           export GIT_HTTP_LOW_SPEED_LIMIT=1000 GIT_HTTP_LOW_SPEED_TIME=120   # a download by git that stands still ends with an error
           # Live view (see the header): a follower prints into this step's output, about every 12 s, what the AI writes and one short
           # line per tool call, each line with the worker id of the lane and the UTC time. It reads the agent logs only (rendered text or
@@ -599,7 +627,9 @@ jobs:
               y=$(cut -d. -f1 /proc/loadavg); [ "$y" -gt "$l" ] && l=$y
               z=$(df --output=avail -m / | tail -1 | tr -d ' '); [ "$z" -lt "$d" ] && d=$z
               echo "lowest free memory $m MB, highest load $l, lowest free disk $d MB" > "$RUNNER_TEMP/load.txt"
-              if [ $((n % 20)) = 0 ]; then
+              # under 2 GB of free memory the report goes every minute instead of every five, at most 15 times a machine
+              # (29 Dec 2026: two machines went silent between two reports; the line "press" below is for the next one)
+              if [ $((n % 20)) = 0 ] || { [ "$x" -lt 2000 ] && [ $((n % 4)) = 0 ] && [ "${fast:=0}" -lt 15 ] && fast=$((fast + 1)); }; then
                 { echo "time $(date -u +%s)"; echo "minutes $((SECONDS / 60))"; echo "memory $x $m"; echo "disk $z $d"; echo "load $y $l"; cat /run/tc-memguard/state 2>/dev/null || echo "guard off"
                   for k in "$RUNNER_TEMP"/lane-*; do [ -f "$k" ] && echo "lane ${k##*/lane-} $(cat "$k")"; done
                   for k in "$HOME"/.local/share/tauceti/logs/*/; do
@@ -610,7 +640,12 @@ jobs:
                   if [ "$w" -gt "${big:-0}" ]; then big=$w
                     timeout 200 nice -n 19 ionice -c3 du -xm --max-depth=6 "$HOME" /tmp 2>/dev/null | sort -rn | awk '$1>1500' | head -45 | sed "s|$HOME|~|; s|^|du |" > "$RUNNER_TEMP/du-$w.txt"; fi
                   if mountpoint -q "$HOME/.local/share/tauceti"; then
-                    echo "packed $(df --output=used -m "$HOME/.local/share/tauceti" | tail -1 | tr -d ' ') image $(sudo du -m /tc.btrfs | cut -f1)"; fi
+                    echo "packed $(df --output=used -m "$HOME/.local/share/tauceti" | tail -1 | tr -d ' ') image $(sudo du -m /tc.btrfs | cut -f1)"
+                    # what the packed folder can still take, and its size (the limit set at the start of this step)
+                    echo "room $(df --output=avail,size -m "$HOME/.local/share/tauceti" | tail -1 | xargs)"; fi
+                  # pressure, averages of the last 10 s in percent (memory: some, full; disk: full), swap in use, and the memory
+                  # and the swapped-out part of the runner's own two programs, in MB
+                  echo "press $(awk -F'[ =]' '{printf "%s ", $3}' /proc/pressure/memory)$(awk -F'[ =]' '/^full/{print $3}' /proc/pressure/io) swap $(awk '/^SwapTotal/{t=$2} /^SwapFree/{f=$2} END{print int((t - f) / 1024)}' /proc/meminfo) runner $(cat $(pgrep -x 'Runner\.(Listener|Worker)' | sed 's|.*|/proc/&/status|') /dev/null | awk '/^VmRSS/{r+=$2} /^VmSwap/{s+=$2} END{print int(r / 1024), int(s / 1024)}')"
                   cat "$RUNNER_TEMP"/du-?.txt 2>/dev/null
                 } > "$f"
                 for i in 1 2 3; do
@@ -729,7 +764,8 @@ jobs:
             rm -rf "$d/state/$own/home/.cache/lake" "$d/checkouts/$own" 2>/dev/null || sudo rm -rf "$d/state/$own/home/.cache/lake" "$d/checkouts/$own"
             # the packed folder gives the space back to the disk only after a trim
             if mountpoint -q "$d"; then sudo btrfs filesystem sync "$d"; sudo fstrim "$d"; fi >/dev/null 2>&1
-            for i in $(seq 1 12); do free=$(df --output=avail -m / | tail -1 | tr -d ' '); [ "$free" -lt 35000 ] || break; sleep 10; done
+            # (the smaller of two: what the disk has free, and what the packed folder can still take, see the header, "disk")
+            for i in $(seq 1 12); do free=$(df --output=avail -m / "$d" | tail -n +2 | sort -n | head -1 | tr -d ' '); [ "$free" -lt 35000 ] || break; sleep 10; done
             [ "$free" -ge 35000 ] || { echo "tc-worker: no refill, $free MB disk free after the folders of $own were removed" >&2; return 1; }
             # not two starts at once: each fetches the project's build files
             i=$(( $(cat "$RUNNER_TEMP/refill.t" 2>/dev/null || echo 0) + 100 - $(date +%s) )); [ "$i" -le 0 ] || sleep "$i"
@@ -817,6 +853,33 @@ jobs:
               seedstore "$own"   # refill has removed this lane's store, or the lane has a new id: the copy again, not a full download
             done
           }
+          lanefree() {  # <worker id>: removes the build files of that worker (see the header, "disk", (3)): its private store and the
+            # folder .lake of each of its checkouts, and nothing else. Prints the MB that the packed folder holds less.
+            # Exit 1 = nothing done: no such files, a link in one of the paths, or something mounted below them.
+            local d w=$1 p=() c b
+            d=$(realpath -e "$HOME/.local/share/tauceti") && printf '%s' "$w" | grep -Eq '^worker[0-9]{1,3}$' || return 1
+            for c in "$d/state/$w/home/.cache/lake" "$d/checkouts/$w"/*/.lake "$d/state/$w/sources"/*/checkout/.lake; do
+              # a real folder at exactly this place: no link in the path leads to the files of another lane
+              [ -d "$c" ] && [ "$(realpath -e "$c" 2>/dev/null)" = "$c" ] && p+=("$c")
+            done
+            [ ${#p[@]} -gt 0 ] || return 1
+            # nothing may be mounted in this worker's folders: rm would go through it into files that lie elsewhere
+            c=$(findmnt -rn -o TARGET) && ! printf '%s\n' "$c" | grep -qE "^($d/state/$w|$d/checkouts/$w)(/|\$)" || return 1
+            b=$(df --output=used -m "$d" | tail -1 | tr -d ' ')
+            timeout 300 nice rm -rf --one-file-system -- "${p[@]}" 2>/dev/null || sudo -n timeout 300 nice rm -rf --one-file-system -- "${p[@]}" 2>/dev/null
+            # the packed folder gives the space back to the disk only after a trim
+            if mountpoint -q "$d"; then sudo -n timeout 120 btrfs filesystem sync "$d"; sudo -n timeout 120 fstrim "$d"; fi >/dev/null 2>&1
+            echo $((b - $(df --output=used -m "$d" | tail -1 | tr -d ' ')))
+          }
+          laneover() {  # <place of the lane> <its exit code> <its worker ids>: after the end of a lane; returns that exit code, whatever
+            # happens here. While another lane of this machine still works, the ended lane's build files go (lanefree).
+            ( : > "$RUNNER_TEMP/over-$1"
+              [ "$(ls "$RUNNER_TEMP"/over-* 2>/dev/null | wc -l)" -lt "$(printf '%s' "$AREA,$SECOND" | tr ',' '\n' | grep -c .)" ] || exit 0
+              n=; for w in $3; do m=$(lanefree "$w" 2>/dev/null) && n=$((${n:-0} + m)); done
+              if [ -n "$n" ]; then echo "tc-worker: lane $1 has ended and another lane works on: its build files are removed, $n MB less in the packed folder, $(df --output=avail -m / | tail -1 | tr -d ' ') MB disk free"
+              else echo "tc-worker: lane $1 has ended and another lane works on: no build files of it were removed (none found, or not safely its own); as before"; fi ) || true
+            return "$2"
+          }
           if [ -z "$SECOND" ]; then lane "$AREA" 1; exit $?; fi
           # Every lane's store gets the copy before the first worker starts. Until the first agent of this machine begins
           # (at most 15 minutes), an archive that one worker's own fetch has finished is passed to the other stores, so a
@@ -830,7 +893,9 @@ jobs:
           # one after the other: all fetch the project's build files at their start
           pids=(); for x in $(printf '%s' "$AREA,$SECOND" | tr ',' ' '); do
             [ ${#pids[@]} = 0 ] || sleep 100
-            date +%s > "$RUNNER_TEMP/refill.t"; lane "$x" $((${#pids[@]} + 1)) & pids+=($!)
+            # w: the worker ids that only this lane can have (as in lane: its own, and worker90<place> after proofs)
+            k=$((${#pids[@]} + 1)); if [ "$KIND" = fix ]; then w="worker8$k"; else w="worker${x#any} worker90$k"; fi
+            date +%s > "$RUNNER_TEMP/refill.t"; { lane "$x" "$k"; laneover "$k" $? "$w"; } & pids+=($!)
           done
           bad=0; for p in "${pids[@]}"; do wait "$p" || bad=1; done
           exit $bad
