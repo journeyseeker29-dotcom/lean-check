@@ -41,7 +41,16 @@ P
   echo "test_warmsh: no zstd on this machine, the test copy copies instead of packing"
 fi
 chmod +x "$t/bin"/*
-pathdir="$t/bin"; case "$(uname -s)" in MINGW*|MSYS*) pathdir=$(cygpath -u "$t/bin") ;; esac
+pathdir="$t/bin"
+case "$(uname -s)" in MINGW*|MSYS*)
+  pathdir=$(cygpath -u "$t/bin")
+  # Windows only: warm.sh starts python3 with an empty environment, and the python3 of the Windows app folder then
+  # installs a Python of its own into the current folder (and writes to the registry and the Start menu). The test
+  # therefore names the interpreter that runs this test, by its full path.
+  real=$(python -I -c "import sys; print(sys.executable)" | tr -d '\r' | cygpath -u -f -)
+  [ -x "$real" ] || { echo "FAIL no Python interpreter for the test"; exit 1; }
+  printf '#!/usr/bin/env bash\nexec "%s" "$@"\n' "$real" > "$t/bin/python3"; chmod +x "$t/bin/python3" ;;
+esac
 export PATH="$pathdir:$PATH" STUB="$t/stub" RUNNER_TEMP="$t/rt" HOME="$t/home" GITHUB_REPOSITORY=o/r GITHUB_RUN_ID=200 GITHUB_OUTPUT="$t/out.txt"
 H1=$(printf 'a%.0s' $(seq 40)); H2=$(printf 'b%.0s' $(seq 40))
 wm() { bash "$t/lib/tc-warm.sh" "$@"; }
