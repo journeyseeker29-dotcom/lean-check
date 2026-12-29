@@ -1,0 +1,6 @@
+# One rule for a rubric that is red again
+
+It applies only if this round repairs review findings on a pull request, and it adds to the round's instructions.
+If a rubric that is red now was already red in an earlier review round of this pull request (the review threads show the older rounds), do not fix only the cited places: go through ALL declarations that this pull request adds or changes with that rubric in hand, fix every instance of what it objects to in this one round, and say in your reply on that rubric's thread that you did so. Reason: the next review reports the remaining instances as new findings, and the rubric is red once more.
+Limits: do not grow the pull request with anything that no finding of that rubric would ask for, and do not change a public statement unless such a finding requires it.
+Nothing else is different: the round's instructions, the effort, compiling, testing and every rule hold unchanged.

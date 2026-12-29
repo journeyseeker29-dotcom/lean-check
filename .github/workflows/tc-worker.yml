@@ -23,7 +23,11 @@
 #             No archive, an odd one, a failure: nothing is handed over and the repair runs exactly as without all this
 #             (worker/keepfix.sh, worker/keepfix.py). Only status lines are printed. Not with dry_run.
 #   instructions  one short public note for proof rounds: worker/proof-note.txt through the worker's own flag
-#             --extra-roadmap-prompt. Fix rounds get none. Input instructions=false leaves proof rounds without it too.
+#             --extra-roadmap-prompt. Input instructions=false leaves proof rounds without it.
+#   repair note  every repair round (also one that a lane takes later) gets one standing note, worker/repeat-note.txt: a rubric
+#             that was red in an earlier review round is repaired in all declarations of the pull request in this one round.
+#             It lies where the notes of kept repairs and of the page trial lie, alone or below them (repeatnote in the step
+#             Worker round). No note file, another file in its place, a failure: one line, and the repair runs as before.
 #   page      a trial (input page, default false, repairs on the project's own server only): before a repair round a program
 #             (worker/repair-page.py, run by worker/repair-page.sh, 60 seconds at most) writes one page with the open findings
 #             of the newest review of each red rubric, the declarations around the cited lines and where they are used: public
@@ -62,7 +66,7 @@ on:
         description: author effort (low, medium, high)
         default: high
       instructions:
-        description: give a proof worker our one-line note (worker/proof-note.txt); fix rounds get no note since 12-25 14:55Z (measured, no difference)
+        description: give a proof worker our one-line note (worker/proof-note.txt); repairs get worker/repeat-note.txt whatever this says
         type: boolean
         default: true
       lazy:
@@ -286,6 +290,20 @@ jobs:
             echo "tc-worker: kept repairs: program installed ($(sha256sum < "$t/py" | cut -c1-12), note $(wc -l < "$t/note") lines)"
           else
             sudo rm -f $l/tc-keepfix.sh.ok; echo "tc-worker: no program for kept repairs on this machine; every repair runs as always"
+          fi
+      # The repair note (see the header), fixed at this commit and root's from here on, like the note of kept repairs.
+      - name: Repair note (a rubric that is red again)
+        if: ${{ !inputs.dry_run }}
+        continue-on-error: true
+        timeout-minutes: 6
+        env:
+          SRC: https://raw.githubusercontent.com/${{ github.repository }}/${{ github.sha }}/worker
+        run: |
+          t="$RUNNER_TEMP/repeat-note.txt"
+          if curl -sSfL --retry 8 --retry-all-errors --retry-max-time 240 "$SRC/repeat-note.txt" -o "$t" && [ -s "$t" ] && sudo install -o root -g root -m 0444 "$t" /usr/local/lib/tc-repeat-note.txt; then
+            echo "tc-worker: note on repeated rubrics installed ($(wc -l < "$t") lines, sha256 $(sha256sum < "$t" | cut -c1-12))"
+          else
+            sudo rm -f /usr/local/lib/tc-repeat-note.txt; echo "tc-worker: no note on repeated rubrics on this machine; every repair runs as before"
           fi
       - name: Worker instructions
         if: ${{ inputs.instructions && inputs.kind == 'roadmap' }}
@@ -711,6 +729,29 @@ jobs:
           # (worker/keepfix.sh). A subshell of its own: it cannot end or slow a round and ends with this step.
           kf=/usr/local/lib/tc-keepfix.sh; [ -e "$kf.ok" ] && [ "$DRY" != true ] || kf=
           [ -z "$kf" ] || ( while sleep 600; do timeout 900 bash "$kf" tick; done ) 2>/dev/null &
+          repeatnote() {  # <worker id> <area>: the repair note (see the header) for the agent of that worker, in the file of its standing
+            # instructions. No file there: the note alone, ours to remove after the round (rn, of round). The note of the page
+            # trial there, with or without that of kept repairs below it: ours below, in the file and in the trial's own copy, so
+            # that its check after the round finds its note as placed and removes all. The note of kept repairs alone: ours below
+            # it, and kept repairs remove the file. Anything else, any failure: nothing is changed and one line says why.
+            local n=/usr/local/lib/tc-repeat-note.txt f="$HOME/.local/share/tauceti/state/$1/home/.claude/CLAUDE.md" t="$RUNNER_TEMP/repeat-note-$1"
+            local p="$RUNNER_TEMP/repair-page/$1.note" k="$RUNNER_TEMP/repair-kept/$1" why= also=
+            rn=
+            if [ ! -s "$n" ]; then why="the note is not on this machine"
+            elif [ ! -e "$f" ] && [ ! -L "$f" ]; then
+              mkdir -p "${f%/*}" 2>/dev/null && cp "$n" "$f" 2>/dev/null && cmp -s "$n" "$f" && rn=$f || { rm -f "$f"; why="the note could not be placed"; }
+            elif [ -L "$f" ] || [ ! -f "$f" ]; then why="that worker's folder already holds standing instructions"
+            elif [ -f "$p" ] && cmp -s "$f" "$p"; then also=$p
+            elif [ "$(cat "$k.placed" 2>/dev/null)" != own ] || ! cmp -s "$f" "$k.note"; then why="that worker's folder already holds standing instructions"; fi
+            if [ -z "$why" ] && [ -z "$rn" ]; then
+              if cp "$f" "$t.old" 2>/dev/null && { cat "$f"; echo; cat "$n"; } > "$t" 2>/dev/null && cp "$t" "$f" 2>/dev/null && { [ -z "$also" ] || cp "$t" "$also" 2>/dev/null; } && cmp -s "$t" "$f" && cmp -s "$t" "${also:-$t}"; then :
+              else why="the note could not be placed"; [ ! -s "$t.old" ] || { cp "$t.old" "$f"; [ -z "$also" ] || cp "$t.old" "$also"; } 2>/dev/null; fi
+            fi
+            rm -f "$t" "$t.old"
+            if [ -n "$why" ]; then echo "tc-worker: no note on repeated rubrics for $2 ($why): this repair runs as before"
+            elif [ -n "$rn" ]; then echo "tc-worker: note on repeated rubrics placed for $2 ($1: $(wc -l < "$n") lines, sha256 $(sha256sum < "$n" | cut -c1-12), alone)"
+            else echo "tc-worker: note on repeated rubrics placed for $2 ($1: $(wc -l < "$n") lines, sha256 $(sha256sum < "$n" | cut -c1-12), below the $(( $(wc -l < "$f") - $(wc -l < "$n") - 1 )) lines of the notes already there)"; fi
+          }
           round() {  # <area>: one round of the official worker
             local area=$1 args only wid ld="$HOME/.local/share/tauceti/logs"
             if [ "$KIND" = fix ]; then
@@ -745,6 +786,8 @@ jobs:
             # Kept repairs: what this lane repairs is written down for the copies, and stored work of an earlier repair of the
             # same pull request and head commit is handed to its agent, or nothing is. Never fails the round.
             [ -z "$kf" ] || [ "$KIND" != fix ] || timeout 150 bash "$kf" begin "$area" "${WID:-worker1}" "$FORGE" || true
+            # The repair note (see the header), after the two notes above. Never fails the round.
+            local rn=; [ "$KIND" != fix ] || [ "$DRY" = true ] || repeatnote "${WID:-worker1}" "$area" || true
             local try t0 rc g limit=720 hung="$RUNNER_TEMP/hung-$area"; [ "$FORGE" != project ] || limit=1500
             [ "$KIND" = fix ] || ld="$ld/worker${area#any}"
             # On the project's own server a round also ends with 75 within seconds while the list of all open pull requests is
@@ -772,6 +815,7 @@ jobs:
               else echo "tc-worker: start of $area failed (75) after $((SECONDS - t0)) s, starting it again"; sleep $((bad * 90)); fi
             done
             echo "ended $(date -u +%s) code $rc" > "$RUNNER_TEMP/lane-$area"
+            [ -z "$rn" ] || rm -f "$rn"      # the repair note, where it lay alone: the next round of this lane finds the folder as this one found it
             [ -z "$pg" ] || bash /usr/local/lib/tc-repair-page.sh check "$pg" || true
             return $rc
           }
