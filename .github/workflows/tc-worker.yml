@@ -1059,7 +1059,9 @@ jobs:
               fi
               # the claim of this round: until its time limit here plus five minutes, at most CLAIM_TTL, at least the worker's default
               ttl=$((19500 - SECONDS)); [ "$ttl" -lt "$CLAIM_TTL" ] || ttl=$CLAIM_TTL; [ "$ttl" -ge 1500 ] || ttl=1500
-              CLAIM_TTL=$ttl timeout --signal=INT --kill-after=120 $((19200 - SECONDS)) tauceti work "${args[@]}"; rc=$?
+              # inside this lane's own /tmp (lanetmp); if that can no longer be entered, with the shared /tmp, as before
+              [ ${#LT[@]} = 0 ] || "${LT[@]}" true 2>/dev/null || { LT=(); echo "tc-worker: $area can no longer enter its own /tmp; its worker starts with the shared /tmp, as before"; }
+              CLAIM_TTL=$ttl timeout --signal=INT --kill-after=120 $((19200 - SECONDS)) "${LT[@]}" tauceti work "${args[@]}"; rc=$?
               [ -z "$g" ] || [ -f "$hung" ] || { pkill -P $g; kill $g; } 2>/dev/null   # after a stop it still has to end the rest of the group
               [ ! -f "$hung" ] || rc=75
               # A list round that found nothing free (the worker's own last log lines say so) is the end of the list for this
@@ -1133,6 +1135,31 @@ jobs:
             [ -e "$s.ok" ] && printf '%s' "$1" | grep -Eq '^(worker|codex)[0-9]{1,3}$' || return 0
             env -i HOME="$HOME" PATH="$PATH" timeout 400 bash "$s" seed "$d/lake-copy" "$d/state/$1/home/.cache/lake" || true
           }
+          lanetmp() {  # <place of the lane on this machine>: a /tmp of its own for the worker of this lane. 29 Dec 2026 (run
+            # 52435789724): the sessions of two lanes both wrote /tmp/pr-body.md, and one lane filed its pull request with the
+            # description of the other. The lane's folder /tmp/tc-lane-<place> (root's, mode 1777, as /tmp is) lies on /tmp in a
+            # mount namespace that root makes once and keeps as the file /run/tc-lane/<place>. The worker enters it through a copy
+            # of nsenter that may do just that (two file capabilities, gone at the next exec): no sudo above the worker and no
+            # user namespace, so user, groups, limits, environment, process group, signals and exit code are the old ones, and
+            # everything but /tmp is the machine's own (the disk watch still counts the folders: they lie in the machine's /tmp).
+            # Sets LT (of the lane): the words that start the worker inside. If anything fails, or a process started that way
+            # would not see exactly what this shell sees, LT stays empty: the lane starts with the shared /tmp, as before, and
+            # says so in one line.
+            local e=/usr/local/lib/tc-lane-enter n=/run/tc-lane/$1 d=/tmp/tc-lane-$1 why
+            local q='env | grep -v "^_="; pwd; id; ulimit -a; grep -E "^(Cap|NoNewPrivs)" /proc/self/status'
+            # prlimit: a program with file capabilities starts with a stack limit of 8 MB at most; the limit of this shell is set again
+            LT=("$e" --mount="$n" -- prlimit --stack="$(prlimit --stack --noheadings --raw -o SOFT,HARD | tr ' ' :)" env -C "$PWD")
+            # timeout, and the first unshare: an unshare that fails while it keeps the namespace as a file leaves a child that waits for ever
+            if ! why=$(sudo -n timeout --kill-after=5 30 flock /run/lock/tc-lane sh -ec '
+                [ -x "$1" ] || { install -m 0755 "$(command -v nsenter)" "$1.new"; setcap cap_sys_admin,cap_sys_chroot+ep "$1.new"; mv "$1.new" "$1"; }
+                mountpoint -q /run/tc-lane || { mkdir -p /run/tc-lane; mount --bind /run/tc-lane /run/tc-lane; mount --make-private /run/tc-lane; }
+                unshare --mount true; install -d -m 1777 "$3"; : > "$2"; unshare --mount="$2" --propagation slave mount --bind "$3" /tmp' sh "$e" "$n" "$d" 2>&1); then
+              why="it could not be made: $(printf '%s' "$why" | tail -n 1 | cut -c1-120)"
+            elif [ "$("${LT[@]}" stat -c %i /tmp 2>/dev/null)" != "$(stat -c %i "$d")" ]; then why="it cannot be entered"
+            elif [ "$("${LT[@]}" sh -c "$q" 2>&1 | sha256sum)" != "$(sh -c "$q" 2>&1 | sha256sum)" ]; then why="a worker would not start in it as it starts here"
+            else echo "tc-worker: lane $1: its worker gets a /tmp of its own ($d)"; return 0; fi
+            LT=(); echo "tc-worker: lane $1 has no /tmp of its own ($why); its worker starts with the shared /tmp, as before"
+          }
           lane() {  # <area> <place of the lane on this machine: 1, 2, ...>: rounds one after the other while the job is young; a failed
             # round ends the lane. A lane whose rounds ended well goes on with waiting repairs (refill), one after the other.
             local rc n= a=$1 own= WID= good=
@@ -1141,6 +1168,7 @@ jobs:
               fix-*) own=worker1; [ -z "$SECOND" ] || { WID="worker8$2"; own=$WID; } ;;
               roadmap-any*) own="worker${a#any}" ;;
             esac
+            local LT=(); lanetmp "$2"
             seedstore "${own:-worker1}"
             local kr=0
             while :; do
