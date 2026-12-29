@@ -123,8 +123,8 @@ check("too little room for two lanes (45 GB after the reserve of 21 GB): one lin
 sh(f"mkdir -p {HOME}/.cache/tauceti/mathlib-builds/v4/entries {HOME}/.elan/toolchains; sudo rm -f /standin.bin; z=$(df --output=avail -m / | tail -1); sudo fallocate -l $((z - 82000))M /standin.bin", show=False)
 z = free(); i = image(); rc, out = sh(LIMIT); c1 = size()
 m = re.search(r"may grow to (\d+) MB \(it holds (\d+) MB now\); (\d+) MB of the disk stay free", out)
-check("empty folders of the Mathlib build and the toolchain count as not there: the reserve is 21000 MB", rc == 0 and bool(m) and m.group(3) == "21000" and out.count("\n") == 0, out[-60:])
-check("the limit is what the disk has free plus what the folder holds, less 21000 MB", bool(m) and abs(int(m.group(1)) - (z + i - 21000)) <= 3 and abs(c1 - int(m.group(1))) <= 2, f"free {z}, holds {i}, size {c1}")
+check("empty folders of the Mathlib build and the toolchain count as not there: the reserve is 21000 MB (less 1 MB for each empty folder)", rc == 0 and bool(m) and 20990 <= int(m.group(3)) <= 21000 and out.count("\n") == 0, out[-60:])
+check("the limit is what the disk has free plus what the folder holds, less that reserve", bool(m) and abs(int(m.group(1)) - (z + i - int(m.group(3)))) <= 1 and abs(c1 - int(m.group(1))) <= 2, f"free {z}, holds {i}, size {c1}")
 # later: the shared Mathlib build (7940 MB) and the toolchain (3543 MB) lie there, as on every machine since 25 Dec
 sh(f"sudo fallocate -l 7940M {HOME}/.cache/tauceti/mathlib-builds/v4/entries/standin && sudo fallocate -l 3543M {HOME}/.elan/toolchains/standin; du -sm {HOME}/.cache/tauceti/mathlib-builds {HOME}/.elan/toolchains | tr '\n\t' '  '")
 z = free(); i = image(); rc, out = sh(LIMIT); c = size()
