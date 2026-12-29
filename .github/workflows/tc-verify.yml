@@ -25,8 +25,14 @@
 #             licenses self-tested`, the compiler errors stand in one block above it, and its run is named
 #             "tc-verify fast | <PR> fast @ <head>", which no search for a full run of that head (`<PR> @ <head>`) finds.
 #             A fast run is never a stamp: whoever accepts a run as the full check must see "tc-verify | " in its name.
-#   newer run a dispatch for the same pull request and mode cancels the one before it (a superseded head); a fast and
-#             a full run never cancel each other.
+#   newer run a dispatch for the same pull request and mode WAITS for the one before it and never cancels it (on main it
+#             cancelled it: 29 Dec, an order that GitHub had kept waiting for 45 minutes woke up and ended the second order
+#             for the same pull request in its minute 25). So a check of five hours cannot be ended by another order, and
+#             part 2 of a check (see "resume") can never end part 1. At most one order waits: a third one for the same pull
+#             request and mode replaces the waiting one, never the running one. A run for a superseded head is no longer
+#             cancelled by the next order: cancel it by hand. The group has a name of its own (tc-verify-resume-...): runs
+#             started from a branch with the old lines (group tc-verify-..., cancelling) and runs of this file neither
+#             cancel nor wait for each other. A fast and a full run never did.
 #   caches    git objects of the clone (one entry per day, saved before any pull-request code runs). A missing or broken
 #             entry = the plain clone; the head is compared with the commit asked for in both cases. The clone has every
 #             commit but file contents only as needed; what the official lint reads without fetching (the old side of each
@@ -106,8 +112,8 @@ permissions:
   contents: read
   actions: read       # resume: the fetch step reads the earlier run and its artifact (this repository is public)
 concurrency:
-  group: tc-verify-${{ inputs.mode }}-${{ inputs.repo }}-${{ inputs.pr }}
-  cancel-in-progress: true
+  group: tc-verify-resume-${{ inputs.mode }}-${{ inputs.repo }}-${{ inputs.pr }}
+  cancel-in-progress: false
 jobs:
   verify:
     if: ${{ github.event_name == 'workflow_dispatch' && github.actor == github.repository_owner }}
