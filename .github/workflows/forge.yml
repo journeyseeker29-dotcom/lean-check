@@ -10,7 +10,7 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        branch: [fix-class-two-fixed-field, fix-fractional-clique-cover]
+        branch: [fix-kahan-constant, fix-distinguishing-statistic, fix-nice-diagram-boundaries, fix-presentation-criterion, fix-mihlin-kernel, fix-tl-lift-additive, fix-finite-variation-metric, fix-point-realization, fix-oper-coordinate-action, fix-characteristic-rank-zero]
     steps:
       - name: Check a roadmap change
         run: |
