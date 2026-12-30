@@ -1,6 +1,11 @@
 name: forge
 on:
   workflow_dispatch:
+    inputs:
+      branches:
+        description: JSON list of branches of the roadmap fork
+        default: '["try-a"]'
+        type: string
 permissions:
   contents: read
 jobs:
@@ -10,14 +15,16 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        branch: [try-a, try-b]
+        branch: ${{ fromJSON(inputs.branches) }}
     steps:
       - name: Check a roadmap change
+        env:
+          BR: ${{ matrix.branch }}
         run: |
           set -u; set +e
           git clone -q --depth 50 https://github.com/TauCetiProject/TauCetiRoadmap.git r && cd r
           git config user.name check; git config user.email check@example.invalid
-          git fetch -q --depth 50 https://github.com/journeyseeker29-dotcom/TauCetiRoadmap.git ${{ matrix.branch }}
+          git fetch -q --depth 50 https://github.com/journeyseeker29-dotcom/TauCetiRoadmap.git "refs/heads/$BR"
           M=$(git rev-parse HEAD)
           git merge -q --no-ff -m merge FETCH_HEAD || exit 3
           git diff --stat $M HEAD
@@ -26,10 +33,10 @@ jobs:
           echo "== goals"; python3 .github/scripts/gen_goals.py --validate $M | tail -15; echo "exit ${PIPESTATUS[0]}"
           echo "== sections"; python3 .github/scripts/check_sections.py --base $M | tail -15; echo "exit ${PIPESTATUS[0]}"
       - name: Build the changed Lean file
-        if: matrix.branch == 'try-b'
         run: |
           set -eu; cd r
+          mods=$(git diff --name-only HEAD^1 HEAD -- 'TauCetiRoadmap/*.lean' | sed 's/\.lean$//; s#/#.#g'); [ -n "$mods" ] || { echo "no Lean file changed"; exit 0; }
           curl -sSfL https://raw.githubusercontent.com/leanprover/elan/master/elan-init.sh | sh -s -- -y --default-toolchain none >/dev/null
           export PATH="$HOME/.elan/bin:$PATH"
           lake exe cache get 2>&1 | tail -3
-          timeout 2000 lake build TauCetiRoadmap.AsymptoticSpectra.Suggested 2>&1 | grep -v "declaration uses" | tail -40; echo "build exit ${PIPESTATUS[0]}"
+          timeout 2000 lake build $mods 2>&1 | grep -v "declaration uses" | tail -40; echo "build exit ${PIPESTATUS[0]}"
