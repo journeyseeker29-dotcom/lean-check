@@ -401,6 +401,34 @@ jobs:
           elif grep -a -qE '^(error: TauCeti/|- TauCeti\.)' "$log"; then st=fast-failed; why="$(grep -a -c '^error: TauCeti/' "$log" || true) error(s) in $what"; exit 1
           else why="lake build ended with exit $brc without an error in a TauCeti module"; exit 1
           fi
+      # 28 to 30 Dec 2026: full builds of pull requests 22997 and 23110 were ended from outside, "lost communication". Both
+      # touch group theory far down, so the build compiles the huge files of GroupTheory/SpecificGroups/Sporadic again, several
+      # at once, 7 to 14 GB each. The worker machines have had the cure since 28 Dec (tc-worker.yml, "Memory guard"): huge
+      # compilations run one after the other, with swap. The same program here. It gets no token (its notes are not sent),
+      # and no guard = the build runs as before, with a warning. The swap is sized after the room that the library needs.
+      - name: Memory guard
+        if: ${{ inputs.mode != 'fast' }}
+        continue-on-error: true
+        timeout-minutes: 6
+        env:
+          SRC: https://raw.githubusercontent.com/${{ github.repository }}/${{ github.sha }}/worker/memguard.py
+        run: |
+          t="$RUNNER_TEMP/memguard.py"; l=/usr/local/lib/tc-memguard.py
+          z=$(df --output=avail -m / | tail -1 | tr -dc 0-9); keep=20000
+          if mountpoint -q "$RUNNER_TEMP/TauCeti/.lake/build"; then
+            keep=$(( $(git -C "$RUNNER_TEMP/TauCeti" ls-tree -r --name-only HEAD -- TauCeti | grep -c '\.lean$') * 4 / 10 + 5000 ))
+          fi
+          g=0; [ $(( ${z:-0} - keep )) -lt 8192 ] || g=8; [ $(( ${z:-0} - keep )) -lt 12288 ] || g=12
+          if [ "$g" != 0 ] && sudo -n fallocate -l "${g}G" /tc-swap && sudo -n chmod 600 /tc-swap &&
+             sudo -n mkswap /tc-swap > /dev/null 2>&1 && sudo -n swapon /tc-swap; then :; else sudo -n rm -f /tc-swap || true; fi
+          if curl -sSfL --retry 8 --retry-all-errors --retry-max-time 240 "$SRC" -o "$t" && python3 -I "$t" --selftest > /dev/null &&
+             sudo -n install -o root -g root -m 0444 "$t" $l &&
+             echo | sudo -n env -i python3 -I $l start "$GITHUB_RUN_ID" journeyseeker29-dotcom/tc-run-reports > /dev/null 2>&1 &&
+             sleep 2 && grep -q '^guard on ' /run/tc-memguard/state; then
+            echo "tc-verify: memory guard runs ($(sha256sum < "$t" | cut -c1-12)); swap $(awk '/SwapTotal/{print int($2/1024)}' /proc/meminfo) MB, disk $z MB free before it, $keep MB kept for the library"
+          else
+            echo "::warning::tc-verify: no memory guard on this machine; the build runs as before"
+          fi
       - name: tauceti verify (all stages, lazy build)
         if: ${{ inputs.mode != 'fast' }}
         env:
@@ -416,6 +444,7 @@ jobs:
             low=$(df --output=avail -m / "$RUNNER_TEMP/TauCeti/.lake/build" 2> /dev/null | sed 1d | tr -dc '0-9\n' | sort -n | sed -n 1p)
             if [ -n "$low" ] && [ "$low" -lt 1000 ]; then echo "tc-verify: NOTE the disk ran full: a failure reported below can be the disk, not the proof"
             elif [ -n "$low" ] && [ "$low" -lt 25000 ]; then echo "tc-verify: NOTE only $(( low / 1000 )) GB of disk were left at the end (under 25 GB)"; fi
+            [ ! -r /run/tc-memguard/state ] || echo "tc-verify: memory | $(head -c 200 /run/tc-memguard/state)"   # lowest free MB, ended, last, swap, paused
             echo "tc-verify: status $st | $why"
             [ "$st" != pass ] || exit 0
             log=$(ls -t "$RUNNER_TEMP"/verify-state/verification/*/*.log 2>/dev/null | sed -n 1p)
