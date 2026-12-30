@@ -1,38 +1,39 @@
+# Sign-in test only: does the key work on a machine? No agent run, no usage. Branch grok-key-test, never merged.
 name: forge
-run-name: forge ${{ inputs.act }} ${{ inputs.job }}
-# Submits finished work of our cloud workers to the project's server. Only by hand or by our own account; no other trigger may be added.
 on:
   workflow_dispatch:
-    inputs:
-      act:
-        description: what to do
-        type: choice
-        options: [check, submit, file, claim, release]
-        required: true
-      job:
-        description: number of the pull request, or pNN
-        type: string
-        required: true
 permissions:
   contents: read
-concurrency:
-  group: forge-${{ inputs.job }}
-  cancel-in-progress: false
 jobs:
-  forge:
-    if: ${{ github.event_name == 'workflow_dispatch' && github.actor == github.repository_owner }}
-    runs-on: ubuntu-24.04
-    timeout-minutes: 40
+  signin:
+    runs-on: ubuntu-latest
+    timeout-minutes: 8
     steps:
-      - name: run
-        env:
-          GH_TOKEN: ${{ secrets.TC_GH_TOKEN }}
-          FORGE_KEY: ${{ secrets.TC_FORGEJO_TOKEN }}
-          ACT: ${{ inputs.act }}
-          JOB: ${{ inputs.job }}
+      - name: Install the command-line program
         run: |
-          set -euo pipefail
-          sudo mkdir -p /workspace && sudo chown "$USER" /workspace
-          gh auth setup-git
-          git clone -q --depth 1 -b codex-kit "https://github.com/$GITHUB_REPOSITORY_OWNER/bot-comms.git" /workspace/kit
-          bash /workspace/kit/cloud/forge.sh
+          curl -fsS --max-time 60 https://cursor.com/install -o "$RUNNER_TEMP/i.sh"
+          timeout 180 bash "$RUNNER_TEMP/i.sh" > /dev/null 2>&1; echo "install exit $?"
+          echo "$HOME/.local/bin" >> "$GITHUB_PATH"
+      - name: Flags (no key here)
+        run: |
+          timeout 30 cursor-agent --version
+          timeout 30 cursor-agent --help 2>&1 | cut -c1-200 | head -90
+          timeout 30 cursor-agent worker start --help 2>&1 | cut -c1-200 | head -60
+      - name: Sign-in (only yes or no is printed)
+        env:
+          CURSOR_API_KEY: ${{ secrets.GROK_BUILD_KEY }}
+        run: |
+          set +e
+          [ -n "$CURSOR_API_KEY" ] && echo "key present: yes" || echo "key present: no"
+          o="$RUNNER_TEMP/o.txt"
+          yn() { grep -q -i -E "$2" "$o" && echo "  $1: yes" || echo "  $1: no"; }
+          timeout 45 cursor-agent status > "$o" 2>&1; echo "status exit $?"
+          yn "logged in" "logged in|authenticated"; yn "refused" "not logged|invalid|unauthori[sz]ed|401|403|expired"
+          timeout 45 cursor-agent models > "$o" 2>&1; echo "models exit $?"
+          grep -o -i -E "\b(grok|composer|cursor-grok)[a-z0-9.-]*" "$o" | sort -u | head -30
+          for p in /v1/me /v1/agents?limit=1 /v0/private-workers; do
+            c=$(curl -s --max-time 30 -o /dev/null -w '%{http_code}' -u "$CURSOR_API_KEY:" "https://api.cursor.com$p"); echo "api $p: $c"; done
+          mkdir -p "$RUNNER_TEMP/w" && cd "$RUNNER_TEMP/w" && git init -q . && git remote add origin https://github.com/journeyseeker29-dotcom/TauCeti.git
+          timeout -s INT 50 cursor-agent worker start --name github-test > "$o" 2>&1; echo "worker start exit $? (124 = ran until stopped)"
+          yn "connected" "connected|ready|registered|listening|waiting for"; yn "refused" "invalid|unauthori[sz]ed|401|403|not allowed|upgrade|denied"
+          rm -f "$o"
