@@ -22,6 +22,6 @@ jobs:
           git merge -q --no-ff -m merge FETCH_HEAD || exit 3
           git diff --stat $M HEAD
           python3 -m pip --version >/dev/null
-          echo "== fingerprints"; python3 .github/scripts/check_fingerprint_changes.py --base $M; echo "exit $?"
+          echo "== fingerprints"; sed -i -E "s/^SHOWN_PER_ROADMAP = .*/SHOWN_PER_ROADMAP = 99/" .github/scripts/check_fingerprint_changes.py; python3 .github/scripts/check_fingerprint_changes.py --base $M; echo "exit $?"
           echo "== goals"; python3 .github/scripts/gen_goals.py --validate $M | tail -15; echo "exit ${PIPESTATUS[0]}"
           echo "== sections"; python3 .github/scripts/check_sections.py --base $M | tail -15; echo "exit ${PIPESTATUS[0]}"
