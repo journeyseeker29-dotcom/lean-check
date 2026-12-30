@@ -1,38 +1,27 @@
 name: forge
-run-name: forge ${{ inputs.act }} ${{ inputs.job }}
-# Submits finished work of our cloud workers to the project's server. Only by hand or by our own account; no other trigger may be added.
 on:
   workflow_dispatch:
-    inputs:
-      act:
-        description: what to do
-        type: choice
-        options: [check, submit, file, claim, release]
-        required: true
-      job:
-        description: number of the pull request, or pNN
-        type: string
-        required: true
 permissions:
   contents: read
-concurrency:
-  group: forge-${{ inputs.job }}
-  cancel-in-progress: false
 jobs:
-  forge:
-    if: ${{ github.event_name == 'workflow_dispatch' && github.actor == github.repository_owner }}
+  check:
     runs-on: ubuntu-24.04
-    timeout-minutes: 40
+    timeout-minutes: 15
+    strategy:
+      fail-fast: false
+      matrix:
+        branch: [fix-class-two-fixed-field, fix-fractional-clique-cover]
     steps:
-      - name: run
-        env:
-          GH_TOKEN: ${{ secrets.TC_GH_TOKEN }}
-          FORGE_KEY: ${{ secrets.TC_FORGEJO_TOKEN }}
-          ACT: ${{ inputs.act }}
-          JOB: ${{ inputs.job }}
+      - name: Check a roadmap change
         run: |
-          set -euo pipefail
-          sudo mkdir -p /workspace && sudo chown "$USER" /workspace
-          gh auth setup-git
-          git clone -q --depth 1 -b codex-kit "https://github.com/$GITHUB_REPOSITORY_OWNER/bot-comms.git" /workspace/kit
-          bash /workspace/kit/cloud/forge.sh
+          set -u; set +e
+          git clone -q --depth 50 https://github.com/TauCetiProject/TauCetiRoadmap.git r && cd r
+          git config user.name check; git config user.email check@example.invalid
+          git fetch -q --depth 50 https://github.com/journeyseeker29-dotcom/TauCetiRoadmap.git ${{ matrix.branch }}
+          M=$(git rev-parse HEAD)
+          git merge -q --no-ff -m merge FETCH_HEAD || exit 3
+          git diff --stat $M HEAD
+          python3 -m pip --version >/dev/null
+          echo "== fingerprints"; python3 .github/scripts/check_fingerprint_changes.py --base $M; echo "exit $?"
+          echo "== goals"; python3 .github/scripts/gen_goals.py --validate $M | tail -15; echo "exit ${PIPESTATUS[0]}"
+          echo "== sections"; python3 .github/scripts/check_sections.py --base $M | tail -15; echo "exit ${PIPESTATUS[0]}"
