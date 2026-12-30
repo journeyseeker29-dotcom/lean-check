@@ -6,11 +6,11 @@ permissions:
 jobs:
   check:
     runs-on: ubuntu-24.04
-    timeout-minutes: 15
+    timeout-minutes: 45
     strategy:
       fail-fast: false
       matrix:
-        branch: [fix-kahan-constant, fix-distinguishing-statistic, fix-nice-diagram-boundaries, fix-presentation-criterion, fix-mihlin-kernel, fix-tl-lift-additive, fix-finite-variation-metric, fix-point-realization, fix-oper-coordinate-action, fix-characteristic-rank-zero]
+        branch: [try-a, try-b]
     steps:
       - name: Check a roadmap change
         run: |
@@ -25,3 +25,11 @@ jobs:
           echo "== fingerprints"; sed -i -E "s/^SHOWN_PER_ROADMAP = .*/SHOWN_PER_ROADMAP = 99/" .github/scripts/check_fingerprint_changes.py; python3 .github/scripts/check_fingerprint_changes.py --base $M; echo "exit $?"
           echo "== goals"; python3 .github/scripts/gen_goals.py --validate $M | tail -15; echo "exit ${PIPESTATUS[0]}"
           echo "== sections"; python3 .github/scripts/check_sections.py --base $M | tail -15; echo "exit ${PIPESTATUS[0]}"
+      - name: Build the changed Lean file
+        if: matrix.branch == 'try-b'
+        run: |
+          set -eu; cd r
+          curl -sSfL https://raw.githubusercontent.com/leanprover/elan/master/elan-init.sh | sh -s -- -y --default-toolchain none >/dev/null
+          export PATH="$HOME/.elan/bin:$PATH"
+          lake exe cache get 2>&1 | tail -3
+          timeout 2000 lake build TauCetiRoadmap.AsymptoticSpectra.Suggested 2>&1 | grep -v "declaration uses" | tail -40; echo "build exit ${PIPESTATUS[0]}"
