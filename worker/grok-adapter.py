@@ -239,7 +239,9 @@ def result_chars(event):
     result = data.get("result")
     chars = content_chars(result)
     if name == "read":
-        if text_chars(result) == 0:
+        # The real read result has strings (path, contentBlobId) but no file text.
+        success = result.get("success") if isinstance(result, dict) else None
+        if not (isinstance(success, dict) and isinstance(success.get("content"), str) and success["content"]):
             chars += read_chars(data)
         return chars
     if name in ("shell", "grep") and text_chars(result) == 0:
