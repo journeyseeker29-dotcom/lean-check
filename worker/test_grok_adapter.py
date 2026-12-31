@@ -367,7 +367,7 @@ def check_frugal(t, setup, base_env, script):
     assert author_prompt == "author prompt\n\nYour shell tool ends every command after 30 seconds unless you give timeout (ms).\n\n" + expected_note, author_prompt
     assert repair_budget not in author_prompt
 
-    assert re.findall(r"(?:^| )(\d+)\. (?=[A-Z])", repair_prompt.split("repair prompt\n\nrepair note\n\n", 1)[1]) == ["1", "2", "3", "4", "5"], repair_prompt
+    assert re.findall(r"(?:^| )(\d+)\. (?=[A-Z])", repair_prompt.split("repair note\n\n", 1)[1]) == ["1", "2", "3", "4", "5"], repair_prompt
     assert re.findall(r"(?:^| )(\d+)\. (?=[A-Z])", expected_note) == ["1", "2", "3", "4", "5", "6"]
 
     lane_start = script.index("lane() {")
