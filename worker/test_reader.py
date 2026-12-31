@@ -65,4 +65,12 @@ for line in wf.splitlines():
 env = dict(os.environ, READER_REPO="bad", READER_SHA="00", READER_ITEM="x")
 p = subprocess.run([sys.executable, "-I", str(ROOT / "worker/reader.py")], env=env, text=True, capture_output=True, timeout=20)
 ok(p.returncode != 0 and p.stdout.strip() == "reader: bad repository", "reject bad repo")
+ok(reader.from_findings("NO FINDINGS")[0] == "1. exists: PASS - no finding", "no findings")
+rep = "FINDING 1 [api] A.lean:3 foo
+  what: should be public
+  fix: drop private
+"
+got = reader.from_findings(rep)
+ok(got is not None and got[2].startswith("3. api: FAIL - should be public"), "finding report")
+ok(reader.from_findings("something else") is None, "unknown report")
 print("ok: reader offline tests")

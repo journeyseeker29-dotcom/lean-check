@@ -30,6 +30,39 @@ def validate(repo, sha, item):
     return ""
 
 
+FINDING_RE = re.compile(r"^FINDING\s+\d+\s+\[(exists|generality|api|placement|proof|doc|naming)\]")
+
+
+def from_findings(text):
+    """Turn the reader's own report form into the seven answers."""
+    lines = [ln.strip() for ln in text.splitlines() if ln.strip()]
+    if lines == ["NO FINDINGS"] or (lines and lines[-1] == "NO FINDINGS" and not any(FINDING_RE.match(ln) for ln in lines)):
+        if any(FINDING_RE.match(ln) for ln in lines):
+            return None
+        return [f"{i}. {h}: PASS - no finding" for i, h in enumerate(HEADS, 1)]
+    buckets = {h: [] for h in HEADS}
+    current = None
+    saw = False
+    for ln in lines:
+        m = FINDING_RE.match(ln)
+        if m:
+            saw = True
+            current = m.group(1)
+            continue
+        if current and ln.startswith("what:"):
+            buckets[current].append(ln[5:].strip())
+            current = None
+    if not saw:
+        return None
+    out = []
+    for i, h in enumerate(HEADS, 1):
+        if buckets[h]:
+            out.append(f"{i}. {h}: FAIL - " + " ".join(buckets[h]))
+        else:
+            out.append(f"{i}. {h}: PASS - no finding")
+    return out
+
+
 def seven(text):
     found = {}
     for raw in text.splitlines():
@@ -154,7 +187,8 @@ def main():
     data = json.loads(ans.read_text(encoding="utf-8"))
     if data.get("is_error"):
         fail("reader: no answer")
-    lines = seven(data.get("result") or "")
+    result = data.get("result") or ""
+    lines = seven(result) or from_findings(result)
     if not lines:
         fail("reader: no seven answers")
     print("\n".join(lines))
