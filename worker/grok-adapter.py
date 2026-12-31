@@ -136,6 +136,8 @@ BACKGROUND_WAIT = 20 * 60
 if os.environ.get("GITHUB_ACTIONS") == "true" and os.environ.get("GROK_TEST_BACKGROUND_WAIT", "").isdigit():
     # Offline tests only: a shorter wait limit.
     BACKGROUND_WAIT = int(os.environ["GROK_TEST_BACKGROUND_WAIT"])
+# A backgrounded final verification or full build may run longer than the ordinary wait.
+BACKGROUND_LONG_WAIT = 90 * 60
 BACKGROUND_REASONS = {"TIMEOUT", "USER_REQUEST", 1, 2}
 # Second limit, independent of size: hand over after this many rounds in one work session.
 ROUND_LIMIT = 40
@@ -278,6 +280,96 @@ def shell_background_id(event):
         cid = event.get("call_id")
         return "call:" + str(cid)
     return None
+
+
+def long_background_command(command):
+    """Whether a shell command runs the final verification or a full lake build."""
+    if not isinstance(command, str):
+        return False
+    command = command.strip()
+    prefixed = re.match(r"set\s+-o\s+pipefail(?=$|[\s;&])", command)
+    if prefixed:
+        if re.search(r"""tauceti-local-checks["']?\s+["']?verify(?![\w-])""", command):
+            return True
+        if re.search(r"\btauceti_worker\b", command) and re.search(r"\bverify\b", command):
+            return True
+
+    # Redirections are not build targets; remove them before splitting at shell operators.
+    cleaned = re.sub(
+        r"""(?:\d+|&)?(?:>>?|<)(?:&(?:\d+|-)|\s*(?:"[^"]*"|'[^']*'|[^\s;&|<>]+))""",
+        " ", command)
+    for segment in re.split(r"[;&|\n()]+", cleaned):
+        try:
+            tokens = shlex.split(segment)
+        except ValueError:
+            tokens = segment.split()
+        i = 0
+        while i < len(tokens):
+            tok = tokens[i]
+            if re.match(r"^[A-Za-z_][A-Za-z0-9_]*=", tok) or tok in ("time", "exec", "command", "env", "nohup"):
+                i += 1
+            elif tok == "timeout":
+                i += 1
+                while i < len(tokens) and tokens[i].startswith("-"):
+                    i += 1
+                i += 1  # duration
+            else:
+                break
+        tokens = tokens[i:]
+        if not tokens:
+            continue
+        program = tokens[0].rsplit("/", 1)[-1]
+        rest = tokens[1:]
+        if program in ("bash", "sh") and len(rest) >= 2:
+            for j, arg in enumerate(rest[:-1]):
+                if arg.startswith("-") and not arg.startswith("--") and "c" in arg[1:]:
+                    if long_background_command(rest[j + 1]):
+                        return True
+                    break
+                if not arg.startswith("-"):
+                    break
+        executable = program
+        if program.startswith("python"):
+            j = 0
+            while j < len(rest) and rest[j].startswith("-"):
+                j += 1
+            if j < len(rest):
+                executable = rest[j].rsplit("/", 1)[-1]
+        if executable == "tauceti-verify":
+            return True
+        if program == "lake":
+            j = 0
+            # Lake options may precede the build subcommand.
+            while j < len(rest) and rest[j].startswith("-"):
+                j += 1
+            if j < len(rest) and rest[j] == "build":
+                args = rest[j + 1:]
+                targets = []
+                k = 0
+                while k < len(args):
+                    arg = args[k]
+                    if arg in ("-K", "-d", "--dir", "-R", "--root"):
+                        k += 2
+                        continue
+                    if arg == "--" or not arg.startswith("-"):
+                        if arg != "--":
+                            targets.append(arg)
+                    k += 1
+                if not targets:
+                    return True
+    return False
+
+
+def background_command(event):
+    _, data = tool_data(event)
+    args = data.get("args") if isinstance(data.get("args"), dict) else {}
+    result = data.get("result") if isinstance(data.get("result"), dict) else {}
+    success = result.get("success") if isinstance(result.get("success"), dict) else {}
+    for container in (args, success):
+        command = container.get("command")
+        if isinstance(command, str) and command:
+            return command
+    return ""
 
 
 def content_chars(value):
@@ -691,6 +783,7 @@ class RunConverter(Converter):
         self.last_event = None
         self.launched = False
         self.background = {}
+        self.background_long = set()
         self.background_due = None
         self.after_handover = False
         self.handovers = 0
@@ -746,6 +839,7 @@ class RunConverter(Converter):
         self.s_note_result = 0
         self.conversation_chars = self.chars
         self.background = {}
+        self.background_long = set()
         self.background_due = None
 
     def end_run(self):
@@ -852,6 +946,10 @@ class RunConverter(Converter):
                 shell_id = shell_background_id(e)
                 if shell_id is not None:
                     self.background[shell_id] = time.monotonic()
+                    if long_background_command(background_command(e)):
+                        self.background_long.add(shell_id)
+                    else:
+                        self.background_long.discard(shell_id)
             if subtype == "completed" and self.tool(e)[0] == "await":
                 self.await_finished(e)
         elif kind == "system" and e.get("subtype") == "task_notification":
@@ -911,7 +1009,10 @@ class RunConverter(Converter):
         if self.background_alive():
             if boundary and self.background_due is None:
                 self.background_due = time.monotonic()
-            if self.background_due is None or time.monotonic() - self.background_due < BACKGROUND_WAIT:
+            wait = BACKGROUND_WAIT
+            if any(shell_id in self.background_long for shell_id in self.background):
+                wait = BACKGROUND_LONG_WAIT
+            if self.background_due is None or time.monotonic() - self.background_due < wait:
                 return False
             # Waited long enough: hand over at this event even if the command is still alive.
             return True

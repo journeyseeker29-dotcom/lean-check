@@ -251,6 +251,7 @@ def main():
         print("ok: line-by-line streaming")
         check_handover(t)
         check_background(t)
+        check_long_waits()
         check_size_and_rounds(t)
         check_workflow(t)
     print("all offline tests passed")
@@ -268,7 +269,7 @@ def check_frugal(t, setup, base_env, script):
         "5. If the same error survives three corrections, stop editing: print the goal once, think, choose another route. "
         "6. No call only to look at the state, to wait briefly or to re-read what you have just written. "
         "Quality, checks and the rules above stay exactly as they are."
-        " Long commands: in the shell call set timeout (ms) to 1200000 for fresh-check.sh and to 900000 for lake build, so that the call waits for the command to finish; never poll a running command, and never end it early. For the final verification of the worker (the long command that starts with set -o pipefail and runs tauceti-local-checks verify from tauceti_worker, or tauceti-verify, taking 10-30 min), set timeout (ms) to 2400000; if it returned early, wait for the running one, never start a second. If a call of fresh-check.sh ends before its answer, run it again: it waits for the answer of the same request. Do not file the pull request while the answer of the check is outstanding."
+        " Long commands: in the shell call set timeout (ms) to 1200000 for fresh-check.sh and to 900000 for lake build, so that the call waits for the command to finish; never poll a running command, and never end it early. For the final verification of the worker (the long command that starts with set -o pipefail and runs tauceti-local-checks verify from tauceti_worker, or tauceti-verify, taking 10-30 min) and for a full lake build without targets, set timeout (ms) to 5400000; if it returned early, wait for the running one, never start a second. If a call of fresh-check.sh ends before its answer, run it again: it waits for the answer of the same request. Do not file the pull request while the answer of the check is outstanding."
     )
     d = t / "frugal"
     d.mkdir()
@@ -886,10 +887,10 @@ if n > 1:
 # Recorded shape of a shell call that cursor-agent moved to the background: the completed
 # event carries result.success with shellId and backgroundReason, while the command runs on.
 emit(type="tool_call", subtype="started", call_id="bg1",
-     tool_call={"shellToolCall": {"args": {"command": "lake build", "timeout": 30000}}})
+     tool_call={"shellToolCall": {"args": {"command": "lake build TauCeti.Example", "timeout": 30000}}})
 emit(type="tool_call", subtype="completed", call_id="bg1",
-     tool_call={"shellToolCall": {"args": {"command": "lake build", "timeout": 30000},
-                                  "result": {"success": {"command": "lake build", "workingDirectory": "/tmp/work",
+     tool_call={"shellToolCall": {"args": {"command": "lake build TauCeti.Example", "timeout": 30000},
+                                  "result": {"success": {"command": "lake build TauCeti.Example", "workingDirectory": "/tmp/work",
                                                          "exitCode": 0, "shellId": 7, "pid": 4242,
                                                          "msToWait": 30000, "backgroundReason": "TIMEOUT",
                                                          "stdout": "x" * 450000}}}})
@@ -904,7 +905,7 @@ for i in range(3):
          tool_call={"readToolCall": {"args": {"path": "progress.txt"}, "result": {"success": {"content": "y" * 100}}}})
 if mode == "finish":
     (d / "bg_finished").write_text("1")
-    emit(type="system", subtype="task_notification", task_id="7", status="success", title="lake build")
+    emit(type="system", subtype="task_notification", task_id="7", status="success", title="lake build TauCeti.Example")
     time.sleep(0.3)
     emit(type="assistant", message={"role": "assistant", "content": [{"type": "text", "text": "The build finished."}]})
     time.sleep(3)
@@ -951,6 +952,114 @@ def check_background(t):
     assert stopped == "alive", (stopped, n, p.stderr)
     assert n == 3, (n, p.stderr)
     print("ok: a background shell still alive after the wait limit no longer holds the hand-over")
+
+
+def check_long_waits():
+    import contextlib
+    import importlib.util
+    import io
+
+    workflow = yaml.safe_load((ROOT / ".github/workflows/tc-worker.yml").read_text())
+    assert workflow
+    sources = {
+        "proof notes": (ROOT / ".github/workflows/tc-worker.yml").read_text(),
+        "repair notes": (ROOT / "worker/fix-note.md").read_text(),
+    }
+
+    overrides = ("GROK_TEST_BACKGROUND_WAIT", "GROK_TEST_HANDOVER_ROUNDS", "GROK_TEST_HANDOVER_TOKENS")
+    saved = {k: os.environ.pop(k) for k in overrides if k in os.environ}
+    try:
+        spec = importlib.util.spec_from_file_location("adapter_long_waits", ADAPTER)
+        adapter = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(adapter)
+    finally:
+        os.environ.update(saved)
+
+    proof = re.search(r"local TC_GROK_PROOF_NOTES='([^']*)'", sources["proof notes"]).group(1)
+    sources = {"proof notes": proof, "repair notes": sources["repair notes"],
+               "adapter repair text": adapter.repair_notes(proof), "filing guard": adapter.GUARD_BODY}
+    for name, text in sources.items():
+        assert "2400000" not in text, name
+        assert "1200000" in text, name
+        if name != "filing guard":
+            assert "5400000" in text and "set timeout (ms) to 5400000" in text, name
+            assert "900000" in text, name
+    for path in (ROOT / ".github/workflows/tc-worker.yml", ROOT / "worker/fix-note.md", ADAPTER):
+        assert "2400000" not in path.read_text(), path
+
+    long_commands = [
+        'set -o pipefail; "/usr/bin/python3" "/opt/tauceti_worker/scripts/tauceti-local-checks" verify --policy ordinary 2>&1 | tail -40',
+        'set -o pipefail && python3 "/opt/bin/tauceti-local-checks" verify --policy ordinary 2>&1 | tail -40',
+        'set -o pipefail; "/usr/bin/python3" "/opt/bin/tauceti-verify" 2>&1 | tail -40',
+        '"/usr/bin/python3" "/opt/bin/tauceti-verify"',
+        "tauceti-verify",
+        "lake build",
+        "lake build --iofail",
+        "set -o pipefail; lake build --iofail 2>&1 | tail -n 60",
+        "cd TauCeti && lake build > /tmp/build.log 2>&1",
+    ]
+    short_commands = [
+        "lake build TauCeti.Example",
+        "lake build --iofail +TauCeti.Example 2>&1 | tail -n 60",
+        "set -o pipefail; lake build TauCeti.Example 2>&1 | tail -n 60",
+        "bash worker/fresh-check.sh",
+        "set -o pipefail; bash worker/fresh-check.sh 2>&1 | tail -40",
+        'set -o pipefail; tauceti-local-checks style 2>&1 | tail -40',
+        "rg lake build",
+        "sleep 30",
+    ]
+
+    clock = [100.0]
+
+    class Clock:
+        def monotonic(self):
+            return clock[0]
+
+        def __getattr__(self, name):
+            return getattr(time, name)
+
+    adapter.time = Clock()
+
+    def start(commands, result_only=False):
+        c = adapter.RunConverter(KEY)
+        c.begin("Prove it.")
+        with contextlib.redirect_stdout(io.StringIO()):
+            for i, command in enumerate(commands, 1):
+                success = {"command": command, "exitCode": 0, "shellId": i, "backgroundReason": "TIMEOUT"}
+                args = {} if result_only else {"command": command}
+                c.line(json.dumps({"type": "tool_call", "subtype": "completed", "call_id": str(i),
+                                   "session_id": "s1", "tool_call": {"shellToolCall": {
+                                       "args": args, "result": {"success": success}}}}).encode())
+            c.line(json.dumps({"type": "assistant", "session_id": "s1",
+                               "message": {"role": "assistant", "content": [{"type": "text", "text": "Waiting."}]}}).encode())
+        c.chars = adapter.CONTEXT_LIMIT * 4 + 1
+        assert len(c.background) == len(commands)
+        assert not c.should_handover()
+        return c
+
+    assert adapter.BACKGROUND_WAIT == 20 * 60
+    assert adapter.BACKGROUND_LONG_WAIT == 90 * 60
+    for commands, minutes in ((long_commands, 90), (short_commands, 20)):
+        for command in commands:
+            clock[0] = 100.0
+            c = start([command])
+            clock[0] = 100.0 + minutes * 60 - 1
+            assert not c.should_handover(), (command, minutes)
+            clock[0] = 100.0 + minutes * 60
+            assert c.should_handover(), (command, minutes)
+
+    clock[0] = 100.0
+    c = start([long_commands[0], short_commands[0]], result_only=True)
+    clock[0] += 21 * 60
+    assert not c.should_handover()
+    with contextlib.redirect_stdout(io.StringIO()):
+        c.line(json.dumps({"type": "system", "subtype": "task_notification", "task_id": "1"}).encode())
+        c.line(json.dumps({"type": "assistant", "session_id": "s1",
+                           "message": {"role": "assistant", "content": [{"type": "text", "text": "Waiting."}]}}).encode())
+    assert c.should_handover()
+    c.begin("New session.")
+    assert not c.background_long
+    print("ok: verification and full builds wait 90 minutes; other background commands wait 20")
 
 
 SIZE_FAKE = r'''#!/usr/bin/env python3
