@@ -82,6 +82,11 @@ on:
         type: choice
         options: [github, project]
         default: github
+      engine:
+        description: agent engine
+        type: choice
+        options: [claude, grok]
+        default: claude
       dry_run:
         description: only show what the round would do
         type: boolean
@@ -99,6 +104,7 @@ jobs:
     steps:
       - name: Input check
         env:
+          ENGINE: ${{ inputs.engine }}
           AREA: ${{ inputs.area }}
           EFFORT: ${{ inputs.effort }}
           MODEL: ${{ inputs.model }}
@@ -124,8 +130,21 @@ jobs:
           printf '%s' "$AGAIN" | grep -Eq '^[0-9]{1,3}$' || refuse "again_min must be a number"
           [ "$(printf '%s' "$AREA$SKIP$SECOND$AGAIN" | wc -l)" = 0 ] || refuse "line break in an input"
           printf '%s' "$EFFORT" | grep -Eq '^(low|medium|high)$' || refuse "effort must be low, medium or high"
-          printf '%s' "$MODEL" | grep -Eq '^claude-[a-z0-9-]{3,40}$' || refuse "malformed model"
-          [ "$HAVE_CLAUDE" = true ] || refuse "secret CLAUDE_CODE_OAUTH_TOKEN is missing"
+          case "${ENGINE:-claude}" in
+            claude)
+              printf '%s' "$MODEL" | grep -Eq '^claude-[a-z0-9-]{3,40}$' || refuse "malformed model"
+              [ "$HAVE_CLAUDE" = true ] || refuse "secret CLAUDE_CODE_OAUTH_TOKEN is missing"
+              ;;
+            grok)
+              case "$MODEL" in
+                grok-4.7) ;;
+                claude-opus-5-6) MODEL=grok-4.7 ;;
+                *) refuse "malformed model: engine grok uses grok-4.7" ;;
+              esac
+              [ "$EFFORT" = high ] || refuse "engine grok uses high effort"
+              ;;
+            *) refuse "engine must be claude or grok" ;;
+          esac
           [ "$HAVE_GH" = true ] || refuse "secret TC_GH_TOKEN is missing (the worker needs a user token, even to dry-run)"
           [ "$HAVE_FORGE" = true ] || refuse "secret TC_FORGEJO_TOKEN is missing (needed to file on the project's own server)"
           printf '%s' "$KIND" | grep -Eq '^(roadmap|fix)$' || refuse "kind must be roadmap or fix"
@@ -242,9 +261,23 @@ jobs:
           elif timeout 120 git -C "$C.new" fetch --quiet origin +refs/heads/main:refs/remotes/origin/main; then echo main > "$C.new/tauceti-partial-fetch"; echo "tc-worker: only main of the project's server after $((SECONDS - t)) s"
           else echo "tc-worker: the project's server sent nothing"; rm -rf "$C.new"; exit 0; fi
           mv "$C.new" "$C"; du -sm "$C" | cut -f1
+      - name: Cursor agent for the Grok engine
+        if: ${{ inputs.engine == 'grok' }}
+        timeout-minutes: 10
+        run: |
+          set -euo pipefail
+          curl -fsSL --retry 8 --retry-all-errors --retry-max-time 240 https://cursor.com/install -o "$RUNNER_TEMP/cursor-install.sh"
+          bash "$RUNNER_TEMP/cursor-install.sh" > "$RUNNER_TEMP/cursor-install.log" 2>&1 || { echo "::error::tc-worker: cursor-agent installation failed"; exit 1; }
+          sudo mkdir -p /opt/tc-cursor
+          sudo cp -a "$HOME/.local/share/cursor-agent/versions/." /opt/tc-cursor/
+          resolved="$(readlink -f "$HOME/.local/bin/cursor-agent")"
+          sudo ln -sfn "/opt/tc-cursor/$(basename "$(dirname "$resolved")")/cursor-agent" /usr/local/bin/cursor-agent
+          curl -fsSL --retry 8 --retry-all-errors --retry-max-time 240 "https://raw.githubusercontent.com/${{ github.repository }}/${{ github.sha }}/worker/grok-adapter.py" -o "$RUNNER_TEMP/grok-adapter.py"
+          sudo install -o root -g root -m 0555 "$RUNNER_TEMP/grok-adapter.py" /usr/local/lib/tc-grok-adapter.py
+          /usr/local/bin/cursor-agent --version
       - name: Doctor
         env:
-          CLAUDE_CODE_OAUTH_TOKEN: ${{ secrets.CLAUDE_CODE_OAUTH_TOKEN }}
+          CLAUDE_CODE_OAUTH_TOKEN: ${{ inputs.engine != 'grok' && secrets.CLAUDE_CODE_OAUTH_TOKEN || '' }}
         run: tauceti doctor --host
       # One copy of the project's build files for the workers of this machine (worker/lake-copy.sh): the archives and the
       # revision map of a recent main commit, as one official `lake cache get` downloaded them in the workflow tc-lake-copy,
@@ -350,7 +383,9 @@ jobs:
           # agent with the address of the account's profile there (worker_sources.activate): there these two have no effect.
           GIT_AUTHOR_EMAIL: 360389505+journeyseeker29-dotcom@users.noreply.github.com
           GIT_COMMITTER_EMAIL: 360389505+journeyseeker29-dotcom@users.noreply.github.com
-          CLAUDE_CODE_OAUTH_TOKEN: ${{ secrets.CLAUDE_CODE_OAUTH_TOKEN }}
+          CLAUDE_CODE_OAUTH_TOKEN: ${{ inputs.engine != 'grok' && secrets.CLAUDE_CODE_OAUTH_TOKEN || '' }}
+          ENGINE: ${{ inputs.engine }}
+          GROK_BUILD_KEY: ${{ inputs.engine == 'grok' && secrets.GROK_BUILD_KEY || '' }}
           AREA: ${{ inputs.area }}
           MODEL: ${{ inputs.model }}
           EFFORT: ${{ inputs.effort }}
@@ -369,6 +404,23 @@ jobs:
           TAUCETI_SHARED_ARTIFACTS: ${{ inputs.lazy && '0' || '1' }}
           TAUCETI_INHERIT_CLAUDE_CONFIG: '0'
         run: |
+          if [ "${ENGINE:-claude}" = grok ]; then
+            [ -n "${GROK_BUILD_KEY:-}" ] || { echo "::error::tc-worker: REFUSED: secret GROK_BUILD_KEY is missing"; exit 1; }
+            python3 -I - <<'PY' || exit 1
+            import os
+            d = os.path.join(os.environ["RUNNER_TEMP"], "tc-grok-auth")
+            os.mkdir(d, 0o700)
+            fd = os.open(os.path.join(d, "key"), os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
+            os.fchmod(fd, 0o600)
+            with os.fdopen(fd, "w", encoding="utf-8") as f:
+                f.write(os.environ["GROK_BUILD_KEY"].strip() + "\n")
+            PY
+            unset GROK_BUILD_KEY CLAUDE_CODE_OAUTH_TOKEN
+            export XAI_API_KEY=unused-plan-key
+            TAUCETI_GROK_CMD="$(python3 -I -c 'import os, shlex; print(shlex.join(["python3", "-I", "/usr/local/lib/tc-grok-adapter.py", "--cursor-agent", "/usr/local/bin/cursor-agent", "--api-key-file", os.path.join(os.environ["RUNNER_TEMP"], "tc-grok-auth", "key")] + (["--worker-notes"] if os.environ.get("KIND") == "fix" else [])))')"
+            export TAUCETI_GROK_CMD
+            MODEL=grok-4.7
+          fi
           # every run, both ways to pay: one-hour prompt cache for the main conversation (`claude -p`), set here and not left to a default.
           # A Lean build longer than five minutes otherwise makes the whole context be written again. The worker hands its
           # environment on to claude.
@@ -707,6 +759,16 @@ jobs:
               [ "$FORGE" != project ] || args+=(--forgejo --new-pr-forge forgejo)
               if [ "$INSTRUCTIONS" = true ]; then args+=(--extra-roadmap-prompt "$(cat "$RUNNER_TEMP/worker/proof-note.txt")"); echo "tc-worker: proof note passed to the round"; fi
             fi
+            if [ "${ENGINE:-claude}" = grok ]; then
+              local keep=() ai=0
+              while [ "$ai" -lt "${#args[@]}" ]; do
+                if [ "${args[$ai]}" = --quota-cmd ]; then ai=$((ai + 2)); continue; fi
+                if [ "${args[$ai]}" = --agent ]; then keep+=(--agent grok); ai=$((ai + 2)); continue; fi
+                if [ "${args[$ai]}" = --author-model ]; then keep+=(--author-model grok-4.7); ai=$((ai + 2)); continue; fi
+                keep+=("${args[$ai]}"); ai=$((ai + 1))
+              done
+              args=("${keep[@]}")
+            fi
             [ "$DRY" = true ] && args+=(--dry-run)
             # setup takes ~10 of the job's 345 minutes, and the summary below must still print
             # Exit 75 within 15 minutes = the start failed before any proof work (start check, download): the same round
@@ -902,6 +964,9 @@ jobs:
           done
           bad=0; for p in "${pids[@]}"; do wait "$p" || bad=1; done
           exit $bad
+      - name: Remove Grok engine key file
+        if: ${{ always() && inputs.engine == 'grok' }}
+        run: rm -f "$RUNNER_TEMP/tc-grok-auth/key"; rmdir "$RUNNER_TEMP/tc-grok-auth" 2>/dev/null || true
       - name: Summary (status lines only)
         if: always()
         run: |

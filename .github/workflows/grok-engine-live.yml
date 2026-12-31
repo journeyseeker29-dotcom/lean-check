@@ -1,0 +1,34 @@
+# Manual tests only. This repository and its logs are public.
+name: grok-engine-live
+run-name: "grok-engine-test | live"
+on:
+  workflow_dispatch:
+permissions:
+  contents: read
+jobs:
+  test:
+    if: ${{ github.event_name == 'workflow_dispatch' && github.actor == github.repository_owner && github.triggering_actor == github.repository_owner }}
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - name: Cursor agent for the Grok engine
+        timeout-minutes: 10
+        run: |
+          set -euo pipefail
+          curl -fsSL --retry 8 --retry-all-errors --retry-max-time 240 https://cursor.com/install -o "$RUNNER_TEMP/cursor-install.sh"
+          bash "$RUNNER_TEMP/cursor-install.sh" > "$RUNNER_TEMP/cursor-install.log" 2>&1 || { echo "::error::tc-worker: cursor-agent installation failed"; exit 1; }
+          sudo mkdir -p /opt/tc-cursor
+          sudo cp -a "$HOME/.local/share/cursor-agent/versions/." /opt/tc-cursor/
+          resolved="$(readlink -f "$HOME/.local/bin/cursor-agent")"
+          sudo ln -sfn "/opt/tc-cursor/$(basename "$(dirname "$resolved")")/cursor-agent" /usr/local/bin/cursor-agent
+          curl -fsSL --retry 8 --retry-all-errors --retry-max-time 240 "https://raw.githubusercontent.com/${{ github.repository }}/${{ github.sha }}/worker/grok-adapter.py" -o "$RUNNER_TEMP/grok-adapter.py"
+          sudo install -o root -g root -m 0555 "$RUNNER_TEMP/grok-adapter.py" /usr/local/lib/tc-grok-adapter.py
+          /usr/local/bin/cursor-agent --version
+      - name: One tiny live request through the adapter
+        timeout-minutes: 4
+        env:
+          GROK_BUILD_KEY: ${{ secrets.GROK_BUILD_KEY }}
+        run: timeout 200 python3 -I -X utf8 worker/grok-live-test.py

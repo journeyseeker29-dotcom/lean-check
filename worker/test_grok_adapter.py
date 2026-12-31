@@ -1,0 +1,342 @@
+#!/usr/bin/env python3
+"""Offline adapter tests with a fake cursor-agent; no API usage."""
+import json
+import os
+import re
+import shlex
+import signal
+import subprocess
+import sys
+import tempfile
+import time
+from pathlib import Path
+
+import yaml
+
+ROOT = Path(__file__).resolve().parent.parent
+ADAPTER = ROOT / "worker" / "grok-adapter.py"
+sys.path.insert(0, sys.argv[1])
+import tauceti_worker as tc
+from tauceti_worker.agents import classify_agent_failure
+from tauceti_worker.transcript import AgentTranscriptRenderer
+
+TAIL = [
+    "-m", "grok-4.7", "--output-format", "streaming-json",
+    "--permission-mode", "bypassPermissions", "--sandbox", "off",
+    "--no-memory", "--verbatim", "--reasoning-effort", "high",
+]
+KEY = "test-only-key-value"
+
+
+def render(out):
+    r = AgentTranscriptRenderer("grok")
+    rendered = "".join(r.render_line(line + "\n") or "" for line in out.splitlines())
+    return r, rendered
+
+
+FAKE = r'''#!/usr/bin/env python3
+import json, os, signal, sys, time
+from pathlib import Path
+a = sys.argv[1:]
+expected = ["-p", "--force", "--trust", "--model", "grok-4.7-high", "--output-format", "stream-json", "--api-key-file"]
+assert a[:len(expected)] == expected, a
+rest = a[len(expected)+1:]
+prompt = rest[1] if rest else sys.stdin.read()
+Path(os.environ["TEST_CAPTURE"]).write_text(json.dumps({
+    "prompt": prompt, "cwd": os.getcwd(),
+    "xai": "XAI_API_KEY" in os.environ,
+    "secret_env": any(v == "test-only-key-value" for v in os.environ.values()),
+    "key_in_argv": any("test-only-key-value" in x for x in a),
+    "key_file": a[len(expected)],
+}))
+mode = os.environ.get("TEST_MODE", "ok")
+if mode in ("SIGTERM", "SIGINT", "SIGHUP"):
+    sig = getattr(signal, mode)
+    def stop(n, _):
+        Path(os.environ["TEST_SIGNAL"]).write_text(str(n))
+        signal.signal(n, signal.SIG_DFL)
+        os.kill(os.getpid(), n)
+    signal.signal(sig, stop)
+    Path(os.environ["TEST_READY"]).touch()
+    time.sleep(20)
+    sys.exit(9)
+if mode == "auth":
+    print("Authentication required. Please run 'agent login' to authenticate.", file=sys.stderr)
+    sys.exit(1)
+if mode == "limit":
+    print(json.dumps({"type":"system","subtype":"init","session_id":"s"}), flush=True)
+    print(json.dumps({"type":"result","subtype":"error","is_error":True,"result":"You've hit your usage limit."}), flush=True)
+    sys.exit(3)
+if mode == "rate":
+    print("Error: too many requests (429)", file=sys.stderr)
+    sys.exit(1)
+if mode == "exit":
+    print("Error: something went wrong test-only-key-value person@example.com", file=sys.stderr)
+    sys.exit(17)
+if mode == "missing":
+    sys.exit(0)
+if mode == "stream":
+    print(json.dumps({"type":"assistant","message":{"content":[{"type":"text","text":"first"}]}}), flush=True)
+    deadline = time.time() + 10
+    while not Path(os.environ["TEST_READY"]).exists() and time.time() < deadline:
+        time.sleep(0.05)
+    if not Path(os.environ["TEST_READY"]).exists():
+        sys.exit(8)
+    print(json.dumps({"type":"result","subtype":"success","is_error":False,"result":"first"}), flush=True)
+    sys.exit(0)
+sys.stdout.write(Path(os.environ["TEST_FIXTURE"]).read_text())
+'''
+
+
+def main():
+    with tempfile.TemporaryDirectory() as td:
+        t = Path(td)
+        work = t / "work"
+        work.mkdir()
+        key = t / "key"
+        key.write_text(KEY + "\n")
+        key.chmod(0o600)
+        fake = t / "cursor-agent"
+        fake.write_text(FAKE)
+        fake.chmod(0o755)
+        capture = t / "capture.json"
+        (t / "home").mkdir()
+        env = dict(os.environ)
+        env.update({
+            "XAI_API_KEY": "unused-plan-key",
+            "CURSOR_API_KEY": KEY,
+            "TEST_CAPTURE": str(capture),
+            "TEST_FIXTURE": str(ROOT / "worker" / "grok-recorded.jsonl"),
+            "TEST_SIGNAL": str(t / "signal"),
+            "TEST_READY": str(t / "ready"),
+            "HOME": str(t / "home"),
+        })
+        env.pop("CLAUDE_CONFIG_DIR", None)
+
+        def base(extra=()):
+            return [sys.executable, "-I", str(ADAPTER), "--cursor-agent", str(fake),
+                    "--api-key-file", str(key), *extra]
+
+        def command(*args, extra=()):
+            return [*base(extra), *args, *TAIL]
+
+        def run(args, mode="ok", extra=()):
+            return subprocess.run(command(*args, extra=extra), cwd=work,
+                                  env=dict(env, TEST_MODE=mode),
+                                  text=True, capture_output=True, timeout=15)
+
+        prompt = "hello\nUnicode: λ\n- end"
+        p = run(("-p", prompt))
+        assert p.returncode == 0, (p.returncode, p.stdout, p.stderr)
+        events = [json.loads(x) for x in p.stdout.splitlines()]
+        assert [e["type"] for e in events] == [
+            "available_commands", "thought", "thought", "tool_call",
+            "tool_call_update", "text", "text", "usage", "end"], events
+        r, rendered = render(p.stdout)
+        rendered += r.finish(p.returncode)
+        assert r._grok_completed and not r.terminal_failure_text, rendered
+        assert "[thinking]\nChecking the file." in rendered, rendered
+        assert "[tool read]" in rendered and "README.md" in rendered, rendered
+        assert rendered.count("Fixed the proof.") == 1, rendered
+        assert "private prompt" not in p.stdout and "private tool result" not in p.stdout
+        assert r.usage == {
+            "input_tokens": 100, "output_tokens": 25, "cache_read_input_tokens": 50,
+            "cache_creation_input_tokens": 3, "reasoning_output_tokens": 7}, r.usage
+        c = json.loads(capture.read_text())
+        assert c == {"prompt": prompt, "cwd": str(work), "xai": False,
+                     "secret_env": False, "key_in_argv": False, "key_file": str(key)}, c
+        print("ok: recorded events, official worker renderer, environment, working directory")
+
+        old = dict(os.environ)
+        try:
+            os.environ.update({
+                "XAI_API_KEY": "unused-plan-key",
+                "TAUCETI_GROK_HOME": str(t / "grok-home"),
+                "TAUCETI_GROK_CMD": shlex.join(base()),
+            })
+            argv, worker_env = tc.host_agent_argv("official prompt", "grok")
+            q = subprocess.run(argv, cwd=work, env={**worker_env, **{
+                k: v for k, v in env.items() if k.startswith("TEST_")}},
+                text=True, capture_output=True, timeout=15)
+            assert q.returncode == 0, (q.stdout, q.stderr)
+            assert json.loads(capture.read_text())["prompt"] == "official prompt"
+            print("ok: arguments and environment produced by the official worker")
+        finally:
+            os.environ.clear()
+            os.environ.update(old)
+
+        long_prompt = ("whole prompt λ\n" * 10000) + "THE END\r\nline"
+        pf = t / "prompt.md"
+        pf.write_bytes(long_prompt.encode())
+        p = run(("--prompt-file", str(pf)))
+        assert p.returncode == 0, p.stderr
+        assert json.loads(capture.read_text())["prompt"] == long_prompt
+        p = run(("-p", "--starts-with-dash"))
+        assert p.returncode == 0 and json.loads(capture.read_text())["prompt"] == "--starts-with-dash"
+        print("ok: complete prompt files and prompts beginning with a dash")
+
+        notes = t / "home" / ".claude"
+        notes.mkdir()
+        (notes / "CLAUDE.md").write_text("repair note")
+        p = run(("-p", "original"), extra=("--worker-notes",))
+        assert p.returncode == 0
+        assert json.loads(capture.read_text())["prompt"] == "original\n\nrepair note"
+        p = run(("-p", "original"))
+        assert json.loads(capture.read_text())["prompt"] == "original"
+        print("ok: optional repair notes")
+
+        for mode, code, expected in (
+            ("auth", 1, "Failed to authenticate. API Error: 401 Invalid authentication credentials"),
+            ("limit", 3, "You have hit your usage limit."),
+            ("rate", 1, "You\u2019ve hit the rate limit for your plan."),
+            ("exit", 17, "Error: something went wrong *** ***"),
+            ("missing", 1, "cursor-agent exited without a final result"),
+        ):
+            p = run(("-p", "x"), mode=mode)
+            assert p.returncode == code, (mode, p.returncode, p.stdout, p.stderr)
+            assert KEY not in p.stdout + p.stderr and "person@example.com" not in p.stdout + p.stderr
+            r, rendered = render(p.stdout)
+            assert r.terminal_failure_text == expected, (mode, r.terminal_failure_text, rendered)
+            if mode == "limit":
+                assert classify_agent_failure(expected) == "provider subscription limit reached"
+            elif mode == "rate":
+                assert classify_agent_failure(expected) == "provider rate limited or overloaded"
+            elif mode == "auth":
+                assert classify_agent_failure(expected) is None
+        key.chmod(0o644)
+        p = run(("-p", "x"))
+        assert p.returncode == 1 and "Failed to authenticate" in p.stdout
+        key.chmod(0o600)
+        bad = subprocess.run(command("-p", "x") + ["--unknown"], env=env, cwd=work,
+                             text=True, capture_output=True, timeout=10)
+        assert bad.returncode == 2
+        print("ok: errors, redaction, exit codes, key permissions")
+
+        for name in ("SIGTERM", "SIGINT", "SIGHUP"):
+            (t / "ready").unlink(missing_ok=True)
+            (t / "signal").unlink(missing_ok=True)
+            proc = subprocess.Popen(command("-p", "x"), cwd=work,
+                                    env=dict(env, TEST_MODE=name),
+                                    stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True)
+            try:
+                deadline = time.time() + 10
+                while not (t / "ready").exists() and time.time() < deadline:
+                    time.sleep(0.05)
+                assert (t / "ready").exists()
+                sig = getattr(signal, name)
+                proc.send_signal(sig)
+                out, err = proc.communicate(timeout=10)
+                assert proc.returncode == -sig, (name, proc.returncode, out, err)
+                assert (t / "signal").read_text() == str(int(sig))
+            finally:
+                if proc.poll() is None:
+                    proc.kill()
+                    proc.wait(timeout=5)
+        print("ok: signal forwarding")
+
+        (t / "ready").unlink(missing_ok=True)
+        proc = subprocess.Popen(command("-p", "x"), cwd=work, env=dict(env, TEST_MODE="stream"),
+                                stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True)
+        try:
+            first = proc.stdout.readline()
+            assert json.loads(first) == {"type": "text", "data": "first"}
+            assert proc.poll() is None
+            (t / "ready").touch()
+            proc.communicate(timeout=10)
+            assert proc.returncode == 0
+        finally:
+            if proc.poll() is None:
+                proc.kill()
+                proc.wait(timeout=5)
+        print("ok: line-by-line streaming")
+        check_workflow(t)
+    print("all offline tests passed")
+
+
+def check_workflow(t):
+    path = ROOT / ".github/workflows/tc-worker.yml"
+    w = yaml.safe_load(path.read_text())
+    triggers = w.get("on", w.get(True))
+    assert set(triggers) == {"workflow_dispatch"}, triggers
+    engine = triggers["workflow_dispatch"]["inputs"]["engine"]
+    assert engine["default"] == "claude" and engine["options"] == ["claude", "grok"]
+    steps = w["jobs"]["work"]["steps"]
+    by = {s.get("name"): s for s in steps}
+    for s in steps:
+        if "run" in s:
+            script = s["run"]
+            script = re.sub(r"\$\{\{.*?\}\}", "placeholder", script)
+            q = subprocess.run(["bash", "-n"], input=script, text=True, capture_output=True, timeout=10)
+            assert q.returncode == 0, (s.get("name"), q.stderr)
+        if "secrets.GROK_BUILD_KEY" in json.dumps(s):
+            assert s["name"] == "Worker round", s.get("name")
+
+    check = by["Input check"]["run"]
+
+    def inputs(engine, model, claude=False):
+        e = dict(os.environ, ENGINE=engine, AREA="any1", EFFORT="high", MODEL=model,
+                 HAVE_CLAUDE=str(claude).lower(), HAVE_GH="true", HAVE_FORGE="true",
+                 DRY="true", KIND="roadmap", SKIP="", SECOND="", AGAIN="0")
+        return subprocess.run(["bash", "-e", "-c", check], env=e,
+                              text=True, capture_output=True, timeout=10).returncode
+
+    assert inputs("claude", "claude-opus-5-6", True) == 0
+    assert inputs("claude", "claude-opus-5-6", False) != 0
+    assert inputs("claude", "grok-4.7", True) != 0
+    assert inputs("grok", "grok-4.7") == 0
+    assert inputs("grok", "claude-opus-5-6") == 0
+    assert inputs("grok", "grok-4.7-fast") != 0
+
+    script = by["Worker round"]["run"]
+    setup = script[:script.index("# every run, both ways to pay:")]
+    temp = t / "runner"
+    temp.mkdir()
+    e = dict(os.environ, ENGINE="grok", GROK_BUILD_KEY=KEY, RUNNER_TEMP=str(temp), KIND="fix")
+    inspect = "import json,os; print(json.dumps({k:os.environ.get(k) for k in ['GROK_BUILD_KEY','XAI_API_KEY','TAUCETI_GROK_CMD','MODEL']}))"
+    q = subprocess.run(["bash", "-e", "-c", setup + "\npython3 -I -c " + shlex.quote(inspect)],
+                       env=e, text=True, capture_output=True, timeout=10)
+    assert q.returncode == 0, q.stderr
+    assert KEY not in q.stdout
+    d = json.loads(q.stdout)
+    assert d["GROK_BUILD_KEY"] is None and d["XAI_API_KEY"] == "unused-plan-key"
+    assert d["MODEL"] == "grok-4.7" and "--worker-notes" in shlex.split(d["TAUCETI_GROK_CMD"])
+    kf = temp / "tc-grok-auth" / "key"
+    assert kf.read_text().strip() == KEY and (kf.stat().st_mode & 0o777) == 0o600
+
+    q = subprocess.run(["bash", "-e", "-c", setup + "\necho done"],
+                       env=dict(e, ENGINE="claude", RUNNER_TEMP=str(t / "none")),
+                       text=True, capture_output=True, timeout=10)
+    assert q.returncode == 0 and not (t / "none").exists()
+
+    lines = script.splitlines()
+    condition = 'if [ "' + "$" + '{ENGINE:-claude}" = grok ]; then'
+    starts = [i for i, l in enumerate(lines) if l.strip() == condition]
+    assert len(starts) == 2
+    start = starts[1]
+    end = next(i for i in range(start, len(lines)) if lines[i].strip() == "fi")
+    block = "\n".join(lines[start:end + 1])
+    for kind in ("fix", "roadmap"):
+        original = next(l.strip() for l in lines
+                        if l.strip().startswith("args=(--only ") and
+                        (("--only fix," in l) if kind == "fix" else ("--only roadmap" in l)))
+        for eng in ("claude", "grok"):
+            body = "f() {\n" + original + "\n" + block + "\nprintf '%s\\n' \"" + "$" + "{args[@]}\"\n}; f"
+            q = subprocess.run(["bash", "-e", "-c", body],
+                               env=dict(os.environ, ENGINE=eng, MODEL="claude-opus-5-6", EFFORT="high", only=""),
+                               text=True, capture_output=True, timeout=10)
+            assert q.returncode == 0, q.stderr
+            args = q.stdout.splitlines()
+            if eng == "grok":
+                assert args[args.index("--agent") + 1] == "grok"
+                assert args[args.index("--author-model") + 1] == "grok-4.7"
+                assert "--quota-cmd" not in args
+            else:
+                assert args[args.index("--agent") + 1] == "claude"
+                assert "--quota-cmd" in args
+    print("ok: workflow syntax, input checks, key handling, worker arguments")
+
+
+if __name__ == "__main__":
+    if os.environ.get("GITHUB_ACTIONS") != "true":
+        sys.exit("Run this test on GitHub Actions.")
+    main()

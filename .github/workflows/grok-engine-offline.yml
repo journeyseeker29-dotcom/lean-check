@@ -1,0 +1,25 @@
+# Manual tests only. This repository and its logs are public.
+name: grok-engine-offline
+run-name: "grok-engine-test | offline"
+on:
+  workflow_dispatch:
+permissions:
+  contents: read
+jobs:
+  test:
+    if: ${{ github.event_name == 'workflow_dispatch' && github.actor == github.repository_owner && github.triggering_actor == github.repository_owner }}
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - name: Install official worker dependencies
+        run: |
+          set -euo pipefail
+          git clone --quiet https://github.com/TauCetiProject/TauCetiWorker.git "$RUNNER_TEMP/TauCetiWorker"
+          git -C "$RUNNER_TEMP/TauCetiWorker" checkout --quiet 32fc1b9a730a002932b260f0fcdf0665af68df47
+          uv venv "$RUNNER_TEMP/test-venv"
+          uv pip install --quiet --python "$RUNNER_TEMP/test-venv/bin/python" "$RUNNER_TEMP/TauCetiWorker" pyyaml
+      - name: Recorded adapter tests (no API usage)
+        run: timeout 180 "$RUNNER_TEMP/test-venv/bin/python" -I -X utf8 worker/test_grok_adapter.py "$RUNNER_TEMP/TauCetiWorker"
