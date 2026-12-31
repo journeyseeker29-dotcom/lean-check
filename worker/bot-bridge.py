@@ -2,8 +2,9 @@
 """Stands where cursor-agent stands: hands the prompt to the Grok bot and runs the bot's commands on this machine.
 
 No AI and no login of an AI is in here. The two sides talk through the private report repository, by git only:
-branch job/<id>/out is written by this machine, branch job/<id>/in by the bot, each is always one commit with one
-file msg.json, and the two sides take turns. The events this program prints are those of cursor-agent.
+branch job/<id>/out is written by this machine, branch job/<id>/in by the bot, each is always one commit with the
+file msg.json, and the two sides take turns. Beside it the machine keeps scripts.jsonl, every command so far: if the
+machine is lost, the branch stays and nothing has to be thought out again. The events this program prints are those of cursor-agent.
 """
 import json
 import os
@@ -21,6 +22,7 @@ CLAIM_WAIT = 25 * 60     # until a helper of the bot has taken the job
 IDLE_WAIT = 30 * 60      # until the next command of a helper that has taken it
 COMMAND_LIMIT = 90 * 60
 ATTEMPTS = 3
+LIFE = int(os.environ.get("TC_BRIDGE_LIFE") or 240)   # a sign of life this often while a command runs
 CUT = 4000
 HARD_CUT = 30000
 BUDGET = {"proof": 60, "repair": 25, "reader": 10}
@@ -56,7 +58,7 @@ class Line:
     """One job's two branches."""
 
     def __init__(self, job, folder):
-        self.job, self.dir = job, os.path.join(folder, "line")
+        self.job, self.dir, self.scripts = job, os.path.join(folder, "line"), os.path.join(folder, "scripts.jsonl")
         self.env = {k: v for k, v in os.environ.items()
                     if k not in ("GH_TOKEN", "GITHUB_TOKEN", "GH_HOST", "GH_CONFIG_DIR") and not k.startswith("GIT_")}
         self.env["HOME"] = pwd.getpwuid(os.getuid()).pw_dir
@@ -84,12 +86,15 @@ class Line:
                     raise
                 time.sleep(min(60, 3 * 2 ** n))
 
-    def say(self, message):
+    def say(self, message, tries=8):
         blob = self.git("hash-object", "-w", "--stdin", data=json.dumps(message, ensure_ascii=False).encode())
-        tree = self.git("mktree", data=("100644 blob %s\tmsg.json\n" % blob).encode())
+        entries = "100644 blob %s\tmsg.json\n" % blob
+        if os.path.exists(self.scripts):
+            entries += "100644 blob %s\tscripts.jsonl\n" % self.git("hash-object", "-w", self.scripts)
+        tree = self.git("mktree", data=entries.encode())
         commit = self.git("-c", "user.name=bridge", "-c", "user.email=bridge@localhost",
                           "commit-tree", tree, "-m", message["kind"])
-        self.again(lambda: self.git("push", "-q", "--force", REPO, commit + ":refs/heads/job/" + self.job + "/out"))
+        self.again(lambda: self.git("push", "-q", "--force", REPO, commit + ":refs/heads/job/" + self.job + "/out"), tries)
 
     def heard(self):
         """The bot's next message, or None."""
@@ -121,13 +126,18 @@ def shorten(text, limit, path):
     return "%s\n... [%d characters cut; the whole output: %s] ...\n%s" % (head, len(text) - limit, path, tail)
 
 
-def run(script, folder, number, env):
+def run(script, folder, number, env, alive):
     """One command, waited for to its end. Its output goes to a file, so nothing it leaves behind can hold us."""
     path = os.path.join(folder, "%03d.txt" % number)
     with open(path, "wb") as out:
         SELF["proc"] = subprocess.Popen(["timeout", "--kill-after=30", str(COMMAND_LIMIT), "bash", "-c", script],
                                         stdin=subprocess.DEVNULL, stdout=out, stderr=subprocess.STDOUT, env=env)
-        rc = SELF["proc"].wait()
+        while True:
+            try:
+                rc = SELF["proc"].wait(timeout=LIFE)
+                break
+            except subprocess.TimeoutExpired:
+                alive()
         SELF["proc"] = None
     with open(path, encoding="utf-8", errors="replace") as f:
         return rc, f.read(), path
@@ -184,7 +194,16 @@ def session(o, role, folder, line, number):
         call = {"type": "tool_call", "call_id": "%s-%d" % (line.job, seq), "session_id": o["session"]}
         emit({**call, "subtype": "started", "tool_call": {"shellToolCall": {"args": {"command": script}}}})
         started = time.monotonic()
-        rc, text, path = run(script, folder, number, env)
+        with open(line.scripts, "a", encoding="utf-8") as f:
+            f.write(json.dumps({"number": number, "script": script}, ensure_ascii=False) + "\n")
+
+        def alive(seq=seq, started=started):
+            try:
+                line.say({"kind": "busy", "seq": seq, "seconds": int(time.monotonic() - started), "time": int(time.time())}, 1)
+            except (OSError, subprocess.TimeoutExpired):
+                pass
+
+        rc, text, path = run(script, folder, number, env, alive)
         if SELF["stop"] is not None:
             return None, number
         try:

@@ -5,7 +5,7 @@ t = tempfile.mkdtemp()
 repo = t + "/repo.git"
 subprocess.run(["git", "init", "-q", "--bare", repo], check=True)
 work = t + "/work"; os.mkdir(work)
-env = {**os.environ, "TC_BRIDGE_REPO": repo, "TC_BRIDGE_HOME": t + "/bot", "GITHUB_RUN_ID": "77", "KIND": "fix"}
+env = {**os.environ, "TC_BRIDGE_REPO": repo, "TC_BRIDGE_HOME": t + "/bot", "GITHUB_RUN_ID": "77", "KIND": "fix", "TC_BRIDGE_LIFE": "3"}
 mach = [sys.executable, "-I", top + "/worker/mach.py"]
 exe = t + "/cursor-agent"
 with open(top + "/worker/bot-bridge.py") as f, open(exe, "w") as g:
@@ -38,11 +38,19 @@ assert prompt in bot(job, "task").stdout
 r = bot(job, "run", text="pwd; echo hello > a.txt; seq 1 5000; exit 3").stdout
 assert work in r and "characters cut" in r and "[exit 3" in r and len(r) < 4400, r
 assert "hello" in bot(job, "run", text="cat a.txt; sleep 30 &\necho 'q\"uote $HOME'").stdout
+s = subprocess.Popen([*mach, job, "run"], stdin=subprocess.PIPE, stdout=subprocess.PIPE, text=True, env=env)
+s.stdin.write("sleep 12; echo slept"); s.stdin.close()
+time.sleep(8)
+show = lambda f: subprocess.run(["git", "--git-dir", repo, "show", "job/" + job + "/out:" + f], capture_output=True, text=True).stdout
+assert json.loads(show("msg.json"))["kind"] == "busy", show("msg.json")
+assert "slept" in s.stdout.read() and s.wait() == 0
+kept = [json.loads(x) for x in show("scripts.jsonl").splitlines()]
+assert [k["number"] for k in kept] == [1, 2, 3] and kept[2]["script"].startswith("sleep 12"), kept
 bot(job, "done", text="All done, pushed.")
 out, err = a.communicate(timeout=120)
 print(out[-1500:], err[-800:])
 kinds = [json.loads(x)["type"] for x in out.splitlines() if x.startswith("{")]
-assert a.returncode == 0 and kinds.count("tool_call") == 2 and kinds[-1] == "end" and "All done, pushed." in out, kinds
+assert a.returncode == 0 and kinds.count("tool_call") == 3 and kinds[-1] == "end" and "All done, pushed." in out, kinds
 assert not subprocess.run(["git", "--git-dir", repo, "branch"], capture_output=True, text=True).stdout.strip()
 
 b = subprocess.Popen([exe, "-p", "--mode", "ask"], stdin=subprocess.PIPE, stdout=subprocess.PIPE, text=True, env=env, cwd=work)
