@@ -78,7 +78,7 @@ assert a.returncode == 0 and kinds.count("tool_call") == 7 and kinds[-1] == "end
 left = subprocess.run(["git", "--git-dir", repo, "branch"], capture_output=True, text=True).stdout.split()
 assert left == ["lost/fix1"], left      # the unpushed New.lean: earlier commands and the new ones are kept
 kept = subprocess.run(["git", "--git-dir", repo, "show", "lost/fix1:scripts.jsonl"], capture_output=True, text=True).stdout
-assert "from the lost machine" in kept and "New.lean" in kept and len(kept.splitlines()) == 7, kept
+assert "from the lost machine" in kept and "New.lean" in kept and len(kept.splitlines()) == 8, kept
 os.remove(work + "/New.lean")
 
 home = t + "/state/worker54/repo"; os.makedirs(home)
