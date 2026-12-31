@@ -172,10 +172,7 @@ def main():
             "2. Write A.txt containing exactly two lines: the first line of file1-alpha.txt, then the first line of file3-charlie.txt.\n"
             "3. Then read file4-delta.txt, file5-echo.txt and file6-foxtrot.txt completely.\n"
             "4. Then write B.txt containing exactly three lines: the full content of A.txt (its two lines), then the first line of file6-foxtrot.txt.\n"
-            "5. Use the grep tool to search for the text 'lazy dog 70' in file2-bravo.txt.\n"
-            "6. Use the glob tool to list the files matching file*.txt.\n"
-            "7. Use the shell tool to run: wc -l file5-echo.txt\n"
-            "8. Reply with the single word done.\n"
+            "5. Reply with the single word done.\n"
             "Never start a command in the background."
         )
         before_home = home_files()

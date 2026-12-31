@@ -133,6 +133,119 @@ if os.environ.get("GITHUB_ACTIONS") == "true" and os.environ.get("GROK_TEST_BACK
     # Offline tests only: a shorter wait limit.
     BACKGROUND_WAIT = int(os.environ["GROK_TEST_BACKGROUND_WAIT"])
 BACKGROUND_REASONS = {"TIMEOUT", "USER_REQUEST", 1, 2}
+# Second limit, independent of size: hand over after this many rounds in one work session.
+ROUND_LIMIT = 40
+if os.environ.get("GITHUB_ACTIONS") == "true" and os.environ.get("GROK_TEST_HANDOVER_ROUNDS", "").isdigit():
+    # Offline tests only: a lower round limit.
+    ROUND_LIMIT = max(1, int(os.environ["GROK_TEST_HANDOVER_ROUNDS"]))
+# The stream does not carry the text of files read by the read tool (only fileSize, totalLines and
+# readRange), so the size of a read comes from the result's fileSize or from the file on disk.
+# Shell or grep results without any text or length count as this many tokens.
+UNKNOWN_RESULT_TOKENS = 1500
+# Estimate of the new (uncached) tokens of one session: the conversation at its end plus this start.
+NEW_START_TOKENS = 15_500
+
+
+def tool_data(event):
+    """(tool name, data dict with args and result) of a tool_call event."""
+    tc = event.get("tool_call")
+    name, data = "unknown", {}
+    if isinstance(tc, dict):
+        inner = tc.get("tool")
+        if isinstance(inner, dict) and isinstance(inner.get("case"), str):
+            name, data = inner["case"], inner.get("value") or {}
+        else:
+            for k, v in tc.items():
+                if k.endswith("ToolCall") and isinstance(v, dict):
+                    name, data = k, v
+                    break
+    name = re.sub(r"ToolCall$", "", name)
+    name = re.sub(r"([a-z0-9])([A-Z])", r"\1_\2", name).lower() or "unknown"
+    return name, data if isinstance(data, dict) else {}
+
+
+def text_chars(value):
+    """Characters of the strings inside a result."""
+    if isinstance(value, str):
+        return len(value)
+    if isinstance(value, list):
+        return sum(text_chars(v) for v in value)
+    if isinstance(value, dict):
+        return sum(text_chars(v) for v in value.values())
+    return 0
+
+
+def length_fields(value):
+    """Sum of numeric fields whose name says length, size or bytes."""
+    total = 0
+    if isinstance(value, list):
+        return sum(length_fields(v) for v in value)
+    if isinstance(value, dict):
+        for k, v in value.items():
+            if type(v) is int and re.search(r"length|size|bytes", str(k), re.I) and not re.search(r"file", str(k), re.I):
+                total += max(0, v)
+            elif isinstance(v, (dict, list)):
+                total += length_fields(v)
+    return total
+
+
+def read_chars(data):
+    """Characters a read tool call put into the conversation when its result carries no text."""
+    args = data.get("args") if isinstance(data.get("args"), dict) else {}
+    result = data.get("result") if isinstance(data.get("result"), dict) else {}
+    success = result.get("success") if isinstance(result.get("success"), dict) else {}
+    rng = success.get("readRange", success.get("read_range"))
+    start = end = None
+    if isinstance(rng, dict):
+        start = rng.get("startLine", rng.get("start_line"))
+        end = rng.get("endLine", rng.get("end_line"))
+    offset = args.get("offset")
+    limit = args.get("limit")
+    partial = (type(start) is int and type(end) is int and type(success.get("totalLines")) is int
+               and (start > 1 or end < success["totalLines"])) or type(limit) is int
+    path = args.get("path", args.get("file_path", args.get("filePath")))
+    lines = None
+    if isinstance(path, str) and path:
+        try:
+            with open(path, "rb") as f:
+                raw = f.read(64 * 1024 * 1024)
+            lines = raw.splitlines(keepends=True)
+        except OSError:
+            lines = None
+    if lines is not None:
+        first = 1
+        if type(start) is int:
+            first = start
+        elif type(offset) is int:
+            first = offset if offset >= 1 else 1
+        last = len(lines)
+        if type(end) is int:
+            last = end
+        elif type(limit) is int:
+            last = first + limit - 1
+        return sum(len(x) for x in lines[max(0, first - 1):max(0, last)])
+    size = success.get("fileSize", success.get("file_size"))
+    if type(size) is int and size >= 0:
+        total = success.get("totalLines", success.get("total_lines"))
+        if partial and type(start) is int and type(end) is int and type(total) is int and total > 0:
+            return size * max(0, min(end, total) - start + 1) // total
+        return size
+    return 0
+
+
+def result_chars(event):
+    """Characters one completed tool call added to the conversation."""
+    name, data = tool_data(event)
+    result = data.get("result")
+    chars = content_chars(result)
+    if name == "read":
+        if text_chars(result) == 0:
+            chars += read_chars(data)
+        return chars
+    if name in ("shell", "grep") and text_chars(result) == 0:
+        lengths = length_fields(result)
+        chars += lengths if lengths else UNKNOWN_RESULT_TOKENS * 4
+    return chars
 
 
 def shell_background_id(event):
@@ -641,7 +754,8 @@ class RunConverter(Converter):
             # The final answer after the last tool round is one more model call.
             sizes.append(self.chars)
         rounds = len(sizes)
-        estimate = sum(max(0, n) // 4 + START_TOKENS for n in sizes)
+        # New tokens: every part of the conversation is processed uncached once; resent parts are cached.
+        estimate = max(0, self.chars) // 4 + NEW_START_TOKENS
         entries = self.stream_usage or self.result_usage
         if entries:
             def total(*keys):
@@ -712,7 +826,7 @@ class RunConverter(Converter):
                     self.active.discard(str(cid))
                 elif self.active_anonymous:
                     self.active_anonymous -= 1
-                self.chars += content_chars(self.tool(e)[2])
+                self.chars += result_chars(e)
                 self.s_tools_done = True
                 self.s_text_after_tools = False
                 shell_id = shell_background_id(e)
@@ -761,7 +875,9 @@ class RunConverter(Converter):
         e = self.last_event
         if not e or self.note_run or self.result is not None or self.errors:
             return False
-        if not self.session or not self.idle() or self.chars <= self.threshold * 4:
+        if not self.session or not self.idle():
+            return False
+        if self.chars <= self.threshold * 4 and self.s_rounds < ROUND_LIMIT:
             return False
         kind = e.get("type")
         boundary = (kind == "tool_call" and e.get("subtype") == "completed") or kind == "assistant"

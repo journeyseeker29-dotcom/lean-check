@@ -251,6 +251,7 @@ def main():
         print("ok: line-by-line streaming")
         check_handover(t)
         check_background(t)
+        check_size_and_rounds(t)
         check_workflow(t)
     print("all offline tests passed")
 
@@ -313,7 +314,7 @@ def check_frugal(t, setup, base_env, script):
         assert KEY not in p.stdout + p.stderr
         return p, tuple(int(m.group(i)) for i in range(1, 5)), summaries[0]
 
-    stream = (ROOT / "worker/grok-frugal-recorded.jsonl").read_text()
+    stream = (ROOT / "worker/grok-frugal-synthetic.jsonl").read_text()
     key = t / "key"
 
     author = configured("roadmap")
@@ -622,7 +623,7 @@ def check_handover(t):
         env = dict(os.environ)
         env.update({
             "HANDOVER_DIR": str(d), "HANDOVER_MODE": mode,
-            "HANDOVER_FIXTURE": str(ROOT / "worker" / "grok-frugal-recorded.jsonl"),
+            "HANDOVER_FIXTURE": str(ROOT / "worker" / "grok-frugal-synthetic.jsonl"),
             "HOME": str(t / "home"),
         })
         cmd = [sys.executable, "-I", str(ADAPTER), "--cursor-agent", str(fake),
@@ -769,7 +770,8 @@ def check_handover(t):
     # (calls 1 and 3) have known usage here; a session without any usage report prints "unknown".
     assert [g[5] for g in parsed] == ["12/100/1", "22/200/2", "32/300/3", "42/400/4", "52/500/5"], (lines, detail)
     for g in parsed:
-        assert int(g[3]) >= 1 and int(g[6]) >= 12000 * int(g[3]), (lines, detail)
+        # The estimate is the new (uncached) tokens of the session: its size at the end plus the start.
+        assert int(g[3]) >= 1 and int(g[6]) == int(g[4]) + 15500, (lines, detail)
     summary = [x for x in err.splitlines() if x.startswith("grok-adapter summary:")][0]
     m = re.search(r" sessions=(\d+) unknown=(\d+) estimate=(\d+)$", summary)
     assert m and (int(m.group(1)), int(m.group(2))) == (5, 0), (summary, detail)
@@ -877,6 +879,118 @@ def check_background(t):
     assert stopped == "alive", (stopped, n, p.stderr)
     assert n == 3, (n, p.stderr)
     print("ok: a background shell still alive after the wait limit no longer holds the hand-over")
+
+
+SIZE_FAKE = r'''#!/usr/bin/env python3
+import json, os, signal, sys, time
+from pathlib import Path
+
+d = Path(os.environ["SIZE_DIR"])
+mode = os.environ["SIZE_MODE"]
+a = sys.argv[1:]
+resume = next((x.split("=", 1)[1] for x in a if x.startswith("--resume=")), None)
+prompt = a[a.index("--") + 1] if "--" in a else sys.stdin.read()
+log = d / "calls.jsonl"
+n = len(log.read_text().splitlines()) + 1 if log.exists() else 1
+note_prompt = ("write a hand-over note: goal, target and claim, what is done, files, "
+               "open errors, next steps, checks already passed; nothing else")
+is_note = prompt == note_prompt
+sid = resume or ("s%d" % n)
+with log.open("a") as f:
+    f.write(json.dumps({"n": n, "resume": resume, "note": is_note, "sid": sid}) + "\n")
+
+def emit(**e):
+    e["session_id"] = sid
+    print(json.dumps(e), flush=True)
+
+def finish(text):
+    emit(type="result", subtype="success", is_error=False, result=text,
+         usage={"inputTokens": 10, "outputTokens": 1, "cacheReadTokens": 100, "cacheWriteTokens": 0})
+    sys.exit(0)
+
+signal.signal(signal.SIGTERM, lambda sig, _f: sys.exit(0))
+emit(type="system", subtype="init")
+emit(type="user", message={"role": "user", "content": [{"type": "text", "text": prompt}]})
+if is_note:
+    note = "Hand-over from " + sid + ": keep going."
+    emit(type="assistant", message={"role": "assistant", "content": [{"type": "text", "text": note}]})
+    finish(note)
+
+def wait():
+    time.sleep(12)
+    sys.exit(9)
+
+if n == 1 and mode == "read":
+    # Real shape of a read result: no text, only sizes (live run 52955174075).
+    for i in range(1, 5):
+        name = "big%d.txt" % i
+        size = Path(name).stat().st_size
+        lines = len(Path(name).read_text().splitlines())
+        emit(type="tool_call", subtype="started", call_id="r%d" % i,
+             tool_call={"readToolCall": {"args": {"path": name}}})
+        emit(type="tool_call", subtype="completed", call_id="r%d" % i,
+             tool_call={"readToolCall": {"args": {"path": name}, "result": {"success": {
+                 "isEmpty": False, "exceededLimit": False, "totalLines": lines, "fileSize": size,
+                 "path": name, "readRange": {"startLine": 1, "endLine": lines},
+                 "contentBlobId": "b" * 44}}}})
+        time.sleep(0.05)
+    wait()
+if n == 1 and mode == "rounds":
+    for i in range(1, 46):
+        emit(type="tool_call", subtype="started", call_id="c%d" % i,
+             tool_call={"grepToolCall": {"args": {"pattern": "x"}}})
+        emit(type="tool_call", subtype="completed", call_id="c%d" % i,
+             tool_call={"grepToolCall": {"args": {"pattern": "x"}, "result": {"success": {"matches": []}}}})
+        time.sleep(0.02)
+        if (d / "rounds-done").exists():
+            break
+    wait()
+emit(type="assistant", message={"role": "assistant", "content": [{"type": "text", "text": "Done."}]})
+finish("Done.")
+'''
+
+
+def check_size_and_rounds(t):
+    root = t / "size"
+    root.mkdir()
+    fake = root / "cursor-agent"
+    fake.write_text(SIZE_FAKE)
+    fake.chmod(0o755)
+    key = t / "key"
+
+    def scenario(mode, extra_env):
+        d = root / mode
+        d.mkdir()
+        work = d / "work"
+        work.mkdir()
+        for i in range(1, 5):
+            (work / ("big%d.txt" % i)).write_text(("line of big file %d with some words\n" % i) * 860)
+        env = dict(os.environ, SIZE_DIR=str(d), SIZE_MODE=mode, HOME=str(t / "home"), **extra_env)
+        cmd = [sys.executable, "-I", str(ADAPTER), "--cursor-agent", str(fake),
+               "--api-key-file", str(key), "-p", "Read the files.", *TAIL]
+        p = subprocess.run(cmd, cwd=work, env=env, text=True, capture_output=True, timeout=60)
+        calls = [json.loads(x) for x in (d / "calls.jsonl").read_text().splitlines()]
+        sessions = [x for x in p.stderr.splitlines() if x.startswith("grok-adapter session ")]
+        return p, calls, sessions
+
+    # Reads whose result carries no text: the file size on disk counts, so the limit is crossed.
+    p, calls, sessions = scenario("read", {"GROK_TEST_HANDOVER_TOKENS": "25000"})
+    detail = (p.returncode, p.stderr, calls, sessions)
+    assert p.returncode == 0, detail
+    assert [c["note"] for c in calls] == [False, True, False], detail
+    assert calls[1]["resume"] == "s1" and calls[2]["resume"] is None, detail
+    m = re.search(r"size_end=(\d+)", sessions[0])
+    assert m and int(m.group(1)) > 25000, detail
+    print("ok: read results without text are sized from the file, hand-over follows")
+
+    # Round limit: small results, size stays below the limit, 40 rounds cause the hand-over.
+    p, calls, sessions = scenario("rounds", {})
+    detail = (p.returncode, p.stderr, calls, sessions)
+    assert p.returncode == 0, detail
+    assert [c["note"] for c in calls] == [False, True, False], detail
+    m = re.search(r"rounds=(\d+) size_end=(\d+)", sessions[0])
+    assert m and 40 <= int(m.group(1)) <= 42 and int(m.group(2)) < 110000, detail
+    print("ok: hand-over after 40 rounds in one session")
 
 
 def check_workflow(t):
