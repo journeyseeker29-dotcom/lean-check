@@ -180,7 +180,7 @@ def main():
         (notes / "CLAUDE.md").write_text("repair note")
         p = run(("-p", "original"), extra=("--worker-notes",))
         assert p.returncode == 0
-        assert json.loads(capture.read_text())["prompt"] == "original\n\nrepair note"
+        assert json.loads(capture.read_text())["prompt"] == "original\n\nYour shell tool ends every command after 30 seconds unless you give timeout (ms).\n\nrepair note"
         p = run(("-p", "original"))
         assert json.loads(capture.read_text())["prompt"] == "original"
         print("ok: optional repair notes")
@@ -268,7 +268,7 @@ def check_frugal(t, setup, base_env, script):
         "5. If the same error survives three corrections, stop editing: print the goal once, think, choose another route. "
         "6. No call only to look at the state, to wait briefly or to re-read what you have just written. "
         "Quality, checks and the rules above stay exactly as they are."
-        " Long commands: in the shell call set block_until_ms (or timeout, whichever your shell tool has) to 1200000 for fresh-check.sh and to 900000 for lake build, so that the call waits for the command to finish; never poll a running command, and never end it early. For the final verification of the worker (the long command that starts with set -o pipefail and runs tauceti-local-checks verify from tauceti_worker, or tauceti-verify, taking 10-30 min), set block_until_ms (or timeout, whichever your shell tool has) to 2400000; if it returned early, wait for the running one, never start a second. If a call of fresh-check.sh ends before its answer, run it again: it waits for the answer of the same request. Do not file the pull request while the answer of the check is outstanding."
+        " Long commands: in the shell call set timeout (ms) to 1200000 for fresh-check.sh and to 900000 for lake build, so that the call waits for the command to finish; never poll a running command, and never end it early. For the final verification of the worker (the long command that starts with set -o pipefail and runs tauceti-local-checks verify from tauceti_worker, or tauceti-verify, taking 10-30 min), set timeout (ms) to 2400000; if it returned early, wait for the running one, never start a second. If a call of fresh-check.sh ends before its answer, run it again: it waits for the answer of the same request. Do not file the pull request while the answer of the check is outstanding."
     )
     d = t / "frugal"
     d.mkdir()
@@ -322,7 +322,7 @@ def check_frugal(t, setup, base_env, script):
     assert "--worker-notes" not in author, author
     p, counts, summary = session(author, stream, ("-p", "author prompt"), str(key))
     assert p.returncode == 0, (p.stdout, p.stderr)
-    assert json.loads(capture.read_text())["prompt"] == "author prompt\n\n" + expected_note
+    assert json.loads(capture.read_text())["prompt"] == "author prompt\n\nYour shell tool ends every command after 30 seconds unless you give timeout (ms).\n\n" + expected_note
     err_lines = p.stderr.strip().splitlines()
     assert err_lines[-1] == summary and all(l.startswith("grok-adapter session ") for l in err_lines[:-1]), p.stderr
     assert len(err_lines) == 2 and " usage=51/900/24 " in err_lines[0] and "sessions=1 unknown=0 " in summary, p.stderr
@@ -355,7 +355,7 @@ def check_frugal(t, setup, base_env, script):
     p, repair_counts, _ = session(repair, stream, ("--prompt-file", str(pf)), str(key))
     assert p.returncode == 0, (p.stdout, p.stderr)
     repair_prompt = json.loads(capture.read_text())["prompt"]
-    assert repair_prompt == "repair prompt\n\nrepair note\n\n" + expected_repair, repair_prompt
+    assert repair_prompt == "repair prompt\n\nYour shell tool ends every command after 30 seconds unless you give timeout (ms).\n\nrepair note\n\n" + expected_repair, repair_prompt
     assert repair_budget in repair_prompt
     for proof_budget in ("Aim at 70 calls", "at most 25 reading or search calls", "60 in the whole task"):
         assert proof_budget not in repair_prompt, repair_prompt
@@ -364,7 +364,7 @@ def check_frugal(t, setup, base_env, script):
     p, _, _ = session(author, stream, ("-p", "author prompt"), str(key))
     assert p.returncode == 0, (p.stdout, p.stderr)
     author_prompt = json.loads(capture.read_text())["prompt"]
-    assert author_prompt == "author prompt\n\n" + expected_note, author_prompt
+    assert author_prompt == "author prompt\n\nYour shell tool ends every command after 30 seconds unless you give timeout (ms).\n\n" + expected_note, author_prompt
     assert repair_budget not in author_prompt
 
     assert re.findall(r"(?:^| )(\d+)\. (?=[A-Z])", repair_prompt.split("repair prompt\n\nrepair note\n\n", 1)[1]) == ["1", "2", "3", "4", "5"], repair_prompt
@@ -674,7 +674,8 @@ def check_handover(t):
     original = "Prove the original target.\nUnicode: λ"
     note_prompt = ("write a hand-over note: goal, target and claim, what is done, files, "
                    "open errors, next steps, checks already passed; nothing else")
-    continuation = "the files in the working copy are yours, go on; do not claim or start again"
+    continuation = ("the files in the working copy are yours, go on; do not claim or start again. "
+                   "Files listed in the note as read: do not read them again unless you need a line you do not have.")
 
     def scenario(mode, interrupt=False):
         d = root / mode
@@ -832,9 +833,17 @@ def check_handover(t):
     # This fake reports usage events during the session, so even the sessions ended by SIGTERM
     # (calls 1 and 3) have known usage here; a session without any usage report prints "unknown".
     assert [g[5] for g in parsed] == ["12/100/1", "22/200/2", "32/300/3", "42/400/4", "52/500/5"], (lines, detail)
-    for g in parsed:
-        # The estimate is the new (uncached) tokens of the session: its size at the end plus the start.
-        assert int(g[3]) >= 1 and int(g[6]) == int(g[4]) + 15500, (lines, detail)
+    note_prompt_chars = len(note_prompt)
+    for c, g in zip(calls, parsed):
+        assert int(g[3]) >= 1, (lines, detail)
+        if g[1] == "note":
+            # A note session resumes the old conversation: only the note prompt and the note answer are new.
+            answer = len("Hand-over from " + c["sid"] + ": preserve the existing proof and check.")
+            assert int(g[6]) == (note_prompt_chars + answer) // 4 + 15500, (lines, detail)
+            assert int(g[6]) < int(g[4]) + 15500, (lines, detail)
+        else:
+            # The estimate is the new (uncached) tokens of the session: its size at the end plus the start.
+            assert int(g[6]) == int(g[4]) + 15500, (lines, detail)
     summary = [x for x in err.splitlines() if x.startswith("grok-adapter summary:")][0]
     m = re.search(r" sessions=(\d+) unknown=(\d+) estimate=(\d+)$", summary)
     assert m and (int(m.group(1)), int(m.group(2))) == (5, 0), (summary, detail)

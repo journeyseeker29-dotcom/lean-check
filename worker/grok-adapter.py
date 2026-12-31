@@ -121,7 +121,11 @@ if os.environ.get("GITHUB_ACTIONS") == "true" and os.environ.get("GROK_TEST_HAND
     CONTEXT_LIMIT = max(1000, int(os.environ["GROK_TEST_HANDOVER_TOKENS"]))
 HANDOVER_PROMPT = ("write a hand-over note: goal, target and claim, what is done, files, "
                    "open errors, next steps, checks already passed; nothing else")
-CONTINUE_PROMPT = "the files in the working copy are yours, go on; do not claim or start again"
+CONTINUE_PROMPT = ("the files in the working copy are yours, go on; do not claim or start again. "
+                   "Files listed in the note as read: do not read them again unless you need a line you do not have.")
+# At most this many hand-overs in one run; after that the session just continues.
+MAX_HANDOVERS = 6
+SHELL_SENTENCE = "Your shell tool ends every command after 30 seconds unless you give timeout (ms)."
 STOP_GRACE = 10
 HANDOVER_TIMEOUT = 600
 # Estimate of one model call: the conversation it resends (chars/4) plus a fixed start.
@@ -688,6 +692,10 @@ class RunConverter(Converter):
         self.launched = False
         self.background = {}
         self.background_due = None
+        self.after_handover = False
+        self.handovers = 0
+        self.s_note_text = 0
+        self.s_note_result = 0
 
     def emit(self, event):
         kind = event.get("type")
@@ -733,6 +741,9 @@ class RunConverter(Converter):
         self.s_text_after_tools = False
         self.s_note = note_run
         self.s_start_chars = None
+        self.s_base_chars = self.chars
+        self.s_note_text = 0
+        self.s_note_result = 0
         self.conversation_chars = self.chars
         self.background = {}
         self.background_due = None
@@ -758,6 +769,10 @@ class RunConverter(Converter):
         rounds = len(sizes)
         # New tokens: every part of the conversation is processed uncached once; resent parts are cached.
         estimate = max(0, self.chars) // 4 + NEW_START_TOKENS
+        if self.s_note:
+            # A note session resumes the old conversation, whose size is not new: count only the
+            # note prompt and the note answer.
+            estimate = (len(HANDOVER_PROMPT) + max(self.s_note_text, self.s_note_result)) // 4 + NEW_START_TOKENS
         entries = self.stream_usage or self.result_usage
         if entries:
             def total(*keys):
@@ -780,6 +795,8 @@ class RunConverter(Converter):
         except ValueError:
             e = None
         self.last_event = e if isinstance(e, dict) else None
+        if isinstance(e, dict) and self.note_run and e.get("type") == "result" and isinstance(e.get("result"), str):
+            self.s_note_result = len(e["result"])
         if self.session_open and self.s_start_chars is None:
             self.s_start_chars = self.chars
         super().line(raw)
@@ -815,6 +832,7 @@ class RunConverter(Converter):
                             self.run_saw_text = True
                             if self.note_run:
                                 self.note_parts.append(block["text"])
+                                self.s_note_text += len(block["text"])
         elif kind == "tool_call":
             cid = e.get("call_id")
             subtype = e.get("subtype")
@@ -877,9 +895,16 @@ class RunConverter(Converter):
         e = self.last_event
         if not e or self.note_run or self.result is not None or self.errors:
             return False
+        if self.handovers >= MAX_HANDOVERS:
+            return False
         if not self.session or not self.idle():
             return False
-        if self.chars <= self.threshold * 4 and self.s_rounds < ROUND_LIMIT:
+        if self.after_handover:
+            # Counted from this session's own start, not from the start of the run.
+            below = self.chars - self.s_base_chars <= CONTEXT_LIMIT * 4
+        else:
+            below = self.chars <= self.threshold * 4
+        if below and self.s_rounds < ROUND_LIMIT:
             return False
         kind = e.get("type")
         boundary = (kind == "tool_call" and e.get("subtype") == "completed") or kind == "assistant"
@@ -936,7 +961,7 @@ if [ -n "${RUNNER_TEMP:-}" ] && [ -d "$store" ]; then
           [ -f "$d" ] || continue
           [ "$(head -c 4100 "$d" | head -1)" = "$here" ] || continue 2
         done
-        echo "gh-safe-pr-create: not filed: the check before filing has no answer yet (its request is still waiting). Run fresh-check.sh again from the root of the checkout, with block_until_ms 1200000, read all of its answer, fix what is right, and only then file." >&2
+        echo "gh-safe-pr-create: not filed: the check before filing has no answer yet (its request is still waiting). Run fresh-check.sh again from the root of the checkout, with timeout (ms) 1200000, read all of its answer, fix what is right, and only then file." >&2
         exit 1 ;;
     esac
   done
@@ -1042,6 +1067,7 @@ def main(argv):
         print("grok-adapter: cannot read a nonempty API key from a mode-600 file", file=sys.stderr)
         return 1
 
+    added_notes = False
     if notes:
         home = Path(os.environ.get("HOME", os.path.expanduser("~")))
         p = Path(os.environ.get("CLAUDE_CONFIG_DIR") or str(home / ".claude")) / "CLAUDE.md"
@@ -1049,7 +1075,8 @@ def main(argv):
             if p.is_file() and not p.is_symlink():
                 note = p.read_text(encoding="utf-8")
                 if note.strip() and note.strip() not in prompt:
-                    prompt += "\n\n" + note
+                    prompt += "\n\n" + SHELL_SENTENCE + "\n\n" + note
+                    added_notes = True
         except (OSError, UnicodeError):
             print("grok-adapter: could not read worker repair notes", file=sys.stderr)
 
@@ -1057,7 +1084,7 @@ def main(argv):
         proof_notes = repair_notes(proof_notes)
 
     if proof_notes is not None and proof_notes.strip() and proof_notes.strip() not in prompt:
-        prompt += "\n\n" + proof_notes
+        prompt += "\n\n" + ("" if added_notes else SHELL_SENTENCE + "\n\n") + proof_notes
 
     install_filing_guard()
     executable = executable or shutil.which("cursor-agent") or "cursor-agent"
@@ -1281,6 +1308,8 @@ def main(argv):
                 break
 
             old_chars = c.chars
+            c.handovers += 1
+            c.after_handover = True
             note_rc, _, note_launch_failed = run(HANDOVER_PROMPT, old_session, note_run=True)
             if pending:
                 return interrupted()

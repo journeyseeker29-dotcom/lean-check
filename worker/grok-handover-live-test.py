@@ -159,20 +159,24 @@ def main():
         work = t / "work"
         work.mkdir()
         words = ["alpha", "bravo", "charlie", "delta", "echo", "foxtrot"]
+        numbers = [4173, 8256, 1904, 6382, 2749, 5061]
         for i, w in enumerate(words, 1):
-            lines = ["FIRST-%s-%d" % (w.upper(), i)]
+            lines = ["NUMBER: %d" % numbers[i - 1]]
             k = 0
             while sum(len(x) + 1 for x in lines) < 30000:
                 k += 1
                 lines.append("line %04d of %s: the quick brown fox jumps over the lazy dog %d" % (k, w, k * 7))
             (work / ("file%d-%s.txt" % (i, w))).write_text("\n".join(lines) + "\n")
         prompt = (
-            "Do this task step by step, using the file tools (not shell commands).\n"
-            "1. Read file1-alpha.txt, file2-bravo.txt and file3-charlie.txt completely.\n"
-            "2. Write A.txt containing exactly two lines: the first line of file1-alpha.txt, then the first line of file3-charlie.txt.\n"
-            "3. Then read file4-delta.txt, file5-echo.txt and file6-foxtrot.txt completely.\n"
-            "4. Then write B.txt containing exactly three lines: the full content of A.txt (its two lines), then the first line of file6-foxtrot.txt.\n"
-            "5. Reply with the single word done.\n"
+            "Do this task step by step. Read files with the file tools, not with shell commands.\n"
+            "There are six files: file1-alpha.txt, file2-bravo.txt, file3-charlie.txt, file4-delta.txt, "
+            "file5-echo.txt and file6-foxtrot.txt. Each starts with a line 'NUMBER: <number>'.\n"
+            "1. For each of the six files, in order, one file at a time: read the file completely and write its number "
+            "as the next line of A.txt (A.txt ends with six lines, one number per line, in file order). "
+            "After the number of a file is written into A, go on; the file need not stay in mind.\n"
+            "2. Then write B.txt from A: B.txt contains one line, the six numbers of A.txt in the same order, separated by single spaces.\n"
+            "3. Then run the shell command `sleep 45; echo done` and wait for it to finish; its output must come back with done.\n"
+            "4. Reply with the single word done.\n"
             "Never start a command in the background."
         )
         before_home = home_files()
@@ -229,10 +233,66 @@ def main():
             print("--- end of hand-over note ---")
         new_sessions = [c for c in calls if c["resume"] is None and c["n"] > 1]
         print("new session after the note:", "yes" if new_sessions else "no")
+        print("hand-overs (note invocations):", len(notes))
+        # Reads of the six files, per invocation, from the recorded streams (paths only).
+        reads = []
+        shells = []
+        for c in calls:
+            f = d / ("out-%d.jsonl" % c["n"])
+            for raw in f.read_text().splitlines() if f.exists() else []:
+                try:
+                    e = json.loads(raw)
+                except ValueError:
+                    continue
+                if not isinstance(e, dict) or e.get("type") != "tool_call" or e.get("subtype") != "completed":
+                    continue
+                name, data = tool_parts(e)
+                args = data.get("args") if isinstance(data.get("args"), dict) else {}
+                if name and "read" in name.lower():
+                    path = args.get("path", args.get("file_path", args.get("filePath", args.get("target_file"))))
+                    base = Path(path).name if isinstance(path, str) else "?"
+                    reads.append((c["n"], "note" if c["note"] else "work", base))
+                if name and "shell" in name.lower():
+                    cmd_text = args.get("command") if isinstance(args.get("command"), str) else ""
+                    if "sleep" in cmd_text:
+                        result = data.get("result")
+                        blob = json.dumps(result)
+                        success = result.get("success") if isinstance(result, dict) else None
+                        shells.append({
+                            "invocation": c["n"], "timeout_arg": args.get("timeout"),
+                            "result_kind": sorted(result.keys()) if isinstance(result, dict) else type(result).__name__,
+                            "done_in_result": bool(re.search(r"\bdone\b", blob)),
+                            "background": isinstance(success, dict) and any(
+                                k in success for k in ("backgroundReason", "background_reason", "shellId", "shell_id")),
+                        })
+        six = ["file%d-%s.txt" % (i, w) for i, w in enumerate(words, 1)]
+        print("--- reads (invocation, kind, file) ---")
+        for r_ in reads:
+            print("invocation %d (%s): read %s" % r_)
+        # Note sessions may re-read files to check them for the note; the work sessions are what the rule is about.
+        counts = {f: sum(1 for r_ in reads if r_[2] == f and r_[1] == "work") for f in six}
+        note_counts = {f: sum(1 for r_ in reads if r_[2] == f and r_[1] == "note") for f in six}
+        print("reads per input file in work sessions:", ", ".join("%s: %d" % kv for kv in counts.items()))
+        print("reads per input file in note sessions:", ", ".join("%s: %d" % kv for kv in note_counts.items()))
+        twice = [f for f, n in counts.items() if n > 1]
+        print("input file read twice in work sessions:", ", ".join(twice) if twice else "none")
+        print("--- shell command sleep 45 ---")
+        for sh in shells:
+            print(sh)
+        sleep_done = any(sh["done_in_result"] and not sh["background"] for sh in shells)
+        print("sleep returned done:", "yes" if sleep_done else "no")
+        # Per-session real new tokens (usage input + cache write) against the estimate.
+        print("--- per-session real vs estimated new tokens ---")
+        for line in err.splitlines():
+            m = re.match(r"grok-adapter session (\d+): kind=(\w+) .*usage=(\S+) estimate=(\d+)", line)
+            if m:
+                u = m.group(3)
+                real = u.split("/")[0] if u != "unknown" else "unknown"
+                print("session %s kind=%s real_new=%s estimate=%s" % (m.group(1), m.group(2), real, m.group(4)))
         a = (work / "A.txt").read_text() if (work / "A.txt").exists() else None
         b = (work / "B.txt").read_text() if (work / "B.txt").exists() else None
-        want_a = "FIRST-ALPHA-1\nFIRST-CHARLIE-3\n"
-        want_b = "FIRST-ALPHA-1\nFIRST-CHARLIE-3\nFIRST-FOXTROT-6\n"
+        want_a = "".join("%d\n" % n for n in numbers)
+        want_b = " ".join("%d" % n for n in numbers) + "\n"
         def norm(s):
             return None if s is None else "\n".join(x.rstrip() for x in s.strip().splitlines()) + "\n"
         print("file A:", "missing" if a is None else ("correct" if norm(a) == want_a else "wrong"))
@@ -242,7 +302,8 @@ def main():
         if b is not None and norm(b) != want_b:
             print("B.txt content:", safe(b, key)[:500])
         print("files in work dir:", ", ".join(sorted(x.name for x in work.iterdir())))
-        ok = rc == 0 and handover and norm(a) == want_a and norm(b) == want_b
+        ok = (rc == 0 and 1 <= len(notes) <= 3 and not twice and sleep_done
+              and norm(a) == want_a and norm(b) == want_b)
         try:
             report_shapes(d, key, before_home, home_files())
         except Exception as ex:
