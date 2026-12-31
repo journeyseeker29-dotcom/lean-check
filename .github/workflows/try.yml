@@ -9,11 +9,23 @@ on:
       test:
         description: file name in klaus-test/
         required: true
+      repository:
+        description: owner/name of the repository to read, for test=reader
+        required: false
+        default: ''
+      sha:
+        description: 40-digit commit to read, for test=reader
+        required: false
+        default: ''
+      roadmap:
+        description: roadmap item, for test=reader
+        required: false
+        default: ''
 permissions:
   contents: read
 jobs:
   try:
-    if: ${{ github.event_name == 'workflow_dispatch' && github.actor == github.repository_owner && github.triggering_actor == github.repository_owner && inputs.test != 'grok-offline' && inputs.test != 'grok-live' }}
+    if: ${{ github.event_name == 'workflow_dispatch' && github.actor == github.repository_owner && github.triggering_actor == github.repository_owner && inputs.test != 'grok-offline' && inputs.test != 'grok-live' && inputs.test != 'reader' && inputs.test != 'reader-offline' }}
     runs-on: ubuntu-24.04
     timeout-minutes: 40
     steps:
@@ -93,3 +105,59 @@ jobs:
         env:
           GROK_BUILD_KEY: ${{ secrets.GROK_BUILD_KEY }}
         run: timeout 200 python3 -I -X utf8 worker/grok-live-test.py
+
+  reader_offline:
+    if: ${{ github.event_name == 'workflow_dispatch' && github.actor == github.repository_owner && github.triggering_actor == github.repository_owner && inputs.test == 'reader-offline' }}
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - name: Offline reader tests
+        run: python3 -I -X utf8 worker/test_reader.py
+  reader:
+    if: ${{ github.event_name == 'workflow_dispatch' && github.actor == github.repository_owner && github.triggering_actor == github.repository_owner && inputs.test == 'reader' }}
+    runs-on: ubuntu-24.04
+    timeout-minutes: 25
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - name: Cursor agent for the reader
+        timeout-minutes: 8
+        run: |
+          set -euo pipefail
+          curl -fsSL --retry 8 --retry-all-errors --retry-max-time 240 https://cursor.com/install -o "$RUNNER_TEMP/cursor-install.sh" >/dev/null
+          bash "$RUNNER_TEMP/cursor-install.sh" > "$RUNNER_TEMP/cursor-install.log" 2>&1 || exit 1
+          sudo mkdir -p /opt/tc-cursor
+          sudo cp -a "$HOME/.local/share/cursor-agent/versions/." /opt/tc-cursor/
+          resolved="$(readlink -f "$HOME/.local/bin/cursor-agent")"
+          sudo ln -sfn "/opt/tc-cursor/$(basename "$(dirname "$resolved")")/cursor-agent" /usr/local/bin/cursor-agent
+      - name: One fresh reader
+        timeout-minutes: 16
+        env:
+          GROK_BUILD_KEY: ${{ secrets.GROK_BUILD_KEY }}
+          READER_REPO: ${{ inputs.repository }}
+          READER_SHA: ${{ inputs.sha }}
+          READER_ITEM: ${{ inputs.roadmap }}
+        run: |
+          set -euo pipefail
+          trap 'rm -rf -- "$RUNNER_TEMP/tc-grok-reader-auth"' EXIT
+          trap 'exit 129' HUP
+          trap 'exit 130' INT
+          trap 'exit 143' TERM
+          [ -n "${GROK_BUILD_KEY:-}" ] || exit 1
+          python3 -I - <<'PY'
+          import os
+          d = os.path.join(os.environ["RUNNER_TEMP"], "tc-grok-reader-auth")
+          os.mkdir(d, 0o700)
+          fd = os.open(os.path.join(d, "key"), os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
+          os.fchmod(fd, 0o600)
+          with os.fdopen(fd, "w", encoding="utf-8") as f:
+              f.write(os.environ["GROK_BUILD_KEY"].strip() + "\n")
+          PY
+          unset GROK_BUILD_KEY
+          export READER_KEY_FILE="$RUNNER_TEMP/tc-grok-reader-auth/key"
+          export READER_WORK="$RUNNER_TEMP/reader-work"
+          python3 -I -X utf8 worker/reader.py
