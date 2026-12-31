@@ -336,6 +336,7 @@ def check_workflow():
         "worker/grok-adapter.py", "worker/grok-live-test.py", "worker/grok-recorded.jsonl", "worker/grok-frugal-recorded.jsonl",
         "worker/test_grok_adapter.py", "worker/fresh-check-loop.sh", "worker/grok-check.py",
         "worker/taken.py",
+        "worker/fresh-check.sh", "worker/fix-note.md",
         "worker/grok-check-recorded.json", "worker/test_grok_proof.py",
     }
     assert changed <= allowed, changed - allowed
@@ -754,7 +755,15 @@ done
             scripts.mkdir(parents=True)
             create = scripts / "gh-safe-pr-create"
             executable(create, '#!/usr/bin/env bash\necho "created $*"\n')
-            adapter.install_filing_guard()
+            old_home = os.environ.get("HOME")
+            os.environ["HOME"] = str(x.home)
+            try:
+                adapter.install_filing_guard()
+            finally:
+                if old_home is None:
+                    os.environ.pop("HOME", None)
+                else:
+                    os.environ["HOME"] = old_home
             assert "tc-grok filing guard" in create.read_text()
             adapter.install_filing_guard()
             assert (scripts / "gh-safe-pr-create.tc-grok-real").exists()

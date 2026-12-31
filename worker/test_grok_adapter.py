@@ -267,6 +267,7 @@ def check_frugal(t, setup, base_env, script):
         "5. If the same error survives three corrections, stop editing: print the goal once, think, choose another route. "
         "6. No call only to look at the state, to wait briefly or to re-read what you have just written. "
         "Quality, checks and the rules above stay exactly as they are."
+        " Long commands: in the shell call set block_until_ms to 1200000 for fresh-check.sh and to 900000 for lake build, so that the call waits for the command to finish; never poll a running command, and never end it early. If a call of fresh-check.sh ends before its answer, run it again: it waits for the answer of the same request. Do not file the pull request while the answer of the check is outstanding."
     )
     d = t / "frugal"
     d.mkdir()
