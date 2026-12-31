@@ -130,8 +130,14 @@ def next_jobs():
         time.sleep(8)
 
 
+WAIT_ONCE = ("[this call answers by itself when the command ends, at the latest after 12 minutes. EVERY mach.py call needs"
+             " block_until_ms: 780000. If it is in the background already: ONE waiting call of 780000 ms, no short looks,"
+             " no reading of the terminal file; every look sends the whole conversation again]")
+
+
 def result(job):
     s, end = state(job), time.monotonic() + BLOCK
+    print(WAIT_ONCE, flush=True)
     started, lost = time.monotonic(), 0
     while time.monotonic() < end:
         try:
