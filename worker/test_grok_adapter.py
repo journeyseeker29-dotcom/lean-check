@@ -321,7 +321,9 @@ def check_frugal(t, setup, base_env, script):
     p, counts, summary = session(author, stream, ("-p", "author prompt"), str(key))
     assert p.returncode == 0, (p.stdout, p.stderr)
     assert json.loads(capture.read_text())["prompt"] == "author prompt\n\n" + expected_note
-    assert p.stderr.strip() == summary, p.stderr
+    err_lines = p.stderr.strip().splitlines()
+    assert err_lines[-1] == summary and all(l.startswith("grok-adapter session ") for l in err_lines[:-1]), p.stderr
+    assert len(err_lines) == 2 and " usage=51/900/24 " in err_lines[0] and "sessions=1 unknown=0 " in summary, p.stderr
     assert counts == (3, 11 + 7 + 13 + 2 + 17 + 1, 200 + 300 + 400, 5 + 19), counts
     extra = re.search(r" rounds=(\d+) reading_calls=(\d+) calls_before_first_edit=(\d+) conversation_tokens=(\d+)$", summary)
     # read, shell, grep: three rounds; read and grep are reading calls; no edit, so all three come before the first edit.
