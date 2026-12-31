@@ -341,7 +341,12 @@ def check_frugal(t, setup, base_env, script):
         "Every call resends this whole conversation, so calls are what costs. " + repair_budget +
         " In every answer at most 4 calls; every search limited to the needed lines (rg -n -m 20), "
         "every read to at most 120 lines. Look up a name only when you are about to use it. "
-        "2. Think the proof through" + expected_note.split("2. Think the proof through", 1)[1]
+        "1. Think the proof through"
+        + expected_note.split("2. Think the proof through", 1)[1]
+        .replace(" 3. After a build", " 2. After a build")
+        .replace(" 4. Never start a build", " 3. Never start a build")
+        .replace(" 5. If the same error", " 4. If the same error")
+        .replace(" 6. No call only", " 5. No call only")
     )
     repair = configured("fix")
     assert repair[-3:] == ["--worker-notes", "--proof-notes", expected_note], repair
@@ -361,6 +366,56 @@ def check_frugal(t, setup, base_env, script):
     author_prompt = json.loads(capture.read_text())["prompt"]
     assert author_prompt == "author prompt\n\n" + expected_note, author_prompt
     assert repair_budget not in author_prompt
+
+    assert re.findall(r"(?:^| )(\d+)\. (?=[A-Z])", repair_prompt.split("repair prompt\n\nrepair note\n\n", 1)[1]) == ["1", "2", "3", "4", "5"], repair_prompt
+    assert re.findall(r"(?:^| )(\d+)\. (?=[A-Z])", expected_note) == ["1", "2", "3", "4", "5", "6"]
+
+    lane_start = script.index("lane() {")
+    lane_code = script[lane_start:script.index("lanefree() {", lane_start)]
+    capture_round = "import json,os,sys; open(os.environ['TEST_ROUNDS'], 'a').write(json.dumps({'area':sys.argv[1],'kind':os.environ['KIND'],'cmd':os.environ.get('TAUCETI_GROK_CMD')}) + '\\n')"
+    mocks = r"""
+set +e
+HOME="$RUNNER_TEMP/home"; mkdir -p "$HOME"
+SECOND=other DRY=false AGAIN=0
+lanetmp() { :; }
+seedstore() { :; }
+du() { :; }
+df() { echo 100000; }
+refilled=0
+refill() { refilled=$((refilled + 1)); if [ "$refilled" -le 2 ]; then echo "$refilled"; fi; }
+"""
+    mocks += "round() { python3 -I -c " + shlex.quote(capture_round) + ' "$1"; }\n'
+
+    def switched(kind, engine="grok"):
+        temp = d / ("switch-" + kind + "-" + engine)
+        temp.mkdir()
+        rounds = temp / "rounds.jsonl"
+        env = dict(base_env, KIND=kind, ENGINE=engine, RUNNER_TEMP=str(temp), TEST_ROUNDS=str(rounds))
+        env.pop("TAUCETI_GROK_CMD", None)
+        start = "any1" if kind == "roadmap" else "fix3"
+        q = subprocess.run(["bash", "-e", "-c", setup + "\n" + mocks + lane_code + "\nlane " + start + " 1"],
+                           env=env, text=True, capture_output=True, timeout=10)
+        assert q.returncode == 0, (q.stdout, q.stderr)
+        return [json.loads(line) for line in rounds.read_text().splitlines()]
+
+    records = switched("roadmap")
+    assert [(r["area"], r["kind"]) for r in records] == [("any1", "roadmap"), ("fix1", "fix"), ("fix2", "fix")], records
+    assert shlex.split(records[0]["cmd"]) == author, records
+    for record in records[1:]:
+        switched_cmd = shlex.split(record["cmd"])
+        assert switched_cmd == repair, switched_cmd
+        assert switched_cmd.count("--worker-notes") == 1, switched_cmd
+        p, _, _ = session(switched_cmd, stream, ("--prompt-file", str(pf)), str(key))
+        assert p.returncode == 0, (p.stdout, p.stderr)
+        switched_prompt = json.loads(capture.read_text())["prompt"]
+        assert switched_prompt == repair_prompt, switched_prompt
+        assert repair_budget in switched_prompt and "Aim at 70 calls" not in switched_prompt, switched_prompt
+    direct = switched("fix")
+    assert direct and all(r["kind"] == "fix" and r["cmd"] == records[1]["cmd"] for r in direct), direct
+    other_engine = switched("roadmap", "claude")
+    assert [r["kind"] for r in other_engine] == ["roadmap", "fix", "fix"], other_engine
+    assert all(r["cmd"] is None for r in other_engine), other_engine
+    print("ok: repair note numbering and proof lane switching to repair")
 
     assert configured("roadmap", "claude") == []
     assert configured("fix", "claude") == []

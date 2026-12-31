@@ -1016,7 +1016,16 @@ def repair_notes(text):
         " In every answer at most 4 calls; every search limited to the needed lines (rg -n -m 20), "
         "every read to at most 120 lines. Look up a name only when you are about to use it."
     )
-    return text[:match.start()] + REPAIR_BUDGET + retained + text[match.end():]
+    rest = text[match.end():]
+    for number, start in (
+        (2, "Think the proof through"),
+        (3, "After a build read ALL errors"),
+        (4, "Never start a build while one is running"),
+        (5, "If the same error survives three corrections"),
+        (6, "No call only to look at the state"),
+    ):
+        rest = rest.replace(f" {number}. {start}", f" {number - 1}. {start}", 1)
+    return text[:match.start()] + REPAIR_BUDGET + retained + rest
 
 
 def main(argv):
