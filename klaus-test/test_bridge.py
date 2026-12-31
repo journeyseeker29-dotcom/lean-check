@@ -27,6 +27,13 @@ p = subprocess.run([exe, "-p", "--mode", "ask", "--trust", "--api-key-file", key
                    input="Reply with the single word READY and nothing else.\n", capture_output=True, text=True, env=env, cwd=work)
 assert json.loads(p.stdout.splitlines()[-1])["result"] == "READY", (p.stdout, p.stderr)
 
+seed = t + "/seed"; os.mkdir(seed)
+with open(seed + "/scripts.jsonl", "w") as f:
+    f.write(json.dumps({"number": 1, "script": "echo from the lost machine"}) + "\n")
+for c in (["init", "-q"], ["add", "."], ["-c", "user.name=a", "-c", "user.email=a@b", "commit", "-qm", "lost"],
+          ["push", "-q", repo, "HEAD:refs/heads/lost/fix1"]):
+    subprocess.run(["git", "-C", seed, *c], check=True)
+
 prompt = "Task: fix pull request #1.\n" + "x" * 70000 + "\nEND"
 a = subprocess.Popen([sys.executable, "-I", top + "/worker/grok-adapter.py", "--cursor-agent", exe, "--api-key-file", key,
                       "-p", prompt, "-m", "grok-4.7", "--output-format", "streaming-json", "--permission-mode",
@@ -34,7 +41,9 @@ a = subprocess.Popen([sys.executable, "-I", top + "/worker/grok-adapter.py", "--
                      stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True, env=env, cwd=work)
 job = bot("next").stdout.split()[0]
 assert "-repair-" in job
-assert prompt in bot(job, "task").stdout
+told = bot(job, "task").stdout
+assert prompt in told and "earlier.jsonl" in told
+assert "from the lost machine" in bot(job, "run", text="cat /tmp/tc-bridge/" + job + "/earlier.jsonl").stdout
 r = bot(job, "run", text="pwd; echo hello > a.txt; seq 1 5000; exit 3").stdout
 assert work in r and "characters cut" in r and "[exit 3" in r and len(r) < 4400, r
 assert "hello" in bot(job, "run", text="cat a.txt; sleep 30 &\necho 'q\"uote $HOME'").stdout
@@ -45,12 +54,12 @@ show = lambda f: subprocess.run(["git", "--git-dir", repo, "show", "job/" + job 
 assert json.loads(show("msg.json"))["kind"] == "busy", show("msg.json")
 assert "slept" in s.stdout.read() and s.wait() == 0
 kept = [json.loads(x) for x in show("scripts.jsonl").splitlines()]
-assert [k["number"] for k in kept] == [1, 2, 3] and kept[2]["script"].startswith("sleep 12"), kept
+assert [k["number"] for k in kept] == [1, 2, 3, 4] and kept[3]["script"].startswith("sleep 12"), kept
 bot(job, "done", text="All done, pushed.")
 out, err = a.communicate(timeout=120)
 print(out[-1500:], err[-800:])
 kinds = [json.loads(x)["type"] for x in out.splitlines() if x.startswith("{")]
-assert a.returncode == 0 and kinds.count("tool_call") == 3 and kinds[-1] == "end" and "All done, pushed." in out, kinds
+assert a.returncode == 0 and kinds.count("tool_call") == 4 and kinds[-1] == "end" and "All done, pushed." in out, kinds
 assert not subprocess.run(["git", "--git-dir", repo, "branch"], capture_output=True, text=True).stdout.strip()
 
 b = subprocess.Popen([exe, "-p", "--mode", "ask"], stdin=subprocess.PIPE, stdout=subprocess.PIPE, text=True, env=env, cwd=work)

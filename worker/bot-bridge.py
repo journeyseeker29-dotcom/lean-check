@@ -111,6 +111,26 @@ class Line:
         self.seen = sha
         return message if isinstance(message, dict) else None
 
+    def lost(self, name, path):
+        """The commands of a machine that was lost on the same piece (branch lost/<name>), written to path; True if there are any."""
+        ref = "refs/heads/lost/" + name
+        try:
+            if not name or not self.again(lambda: self.git("ls-remote", REPO, ref, limit=40), 4):
+                return False
+            self.again(lambda: self.git("fetch", "-q", "--depth=1", "--no-write-fetch-head", REPO, "+" + ref + ":refs/heads/lost"), 4)
+            text = self.git("show", "refs/heads/lost:scripts.jsonl")
+        except (OSError, subprocess.TimeoutExpired):
+            return False
+        with open(path, "w", encoding="utf-8") as f:
+            f.write(text + "\n")
+        return True
+
+    def forget(self, name):
+        try:
+            self.git("push", "-q", REPO, "--delete", "refs/heads/lost/" + name, limit=60)
+        except (OSError, subprocess.TimeoutExpired):
+            pass
+
     def close(self):
         try:
             self.git("push", "-q", REPO, "--delete", "refs/heads/job/" + self.job + "/out",
@@ -156,6 +176,15 @@ def role_of(o):
     if o["mode"] == "ask":
         return "reader"
     return "repair" if os.environ.get("KIND") == "fix" or "pull request #" in o["prompt"][:400] else "proof"
+
+
+def piece_of(o, role):
+    """The name under which the work of a lost machine is kept: fixNNNNN or anyN; none for a reader."""
+    if role == "reader":
+        return ""
+    found = re.search(r"pull request #(\d{1,7})", o["prompt"][:3000])
+    area = os.environ.get("AREA", "")
+    return "fix" + found.group(1) if role == "repair" and found else area if re.fullmatch(r"(any|fix)\d{1,7}", area) else ""
 
 
 def wait(line, seconds):
@@ -254,15 +283,25 @@ def main(argv):
         except (OSError, subprocess.TimeoutExpired):
             return result("the line to the bot does not work", True)
         return result("READY")
+    piece, earlier = piece_of(o, role), False
     for attempt in range(1, ATTEMPTS + 1):
         line = None
         shutil.rmtree(os.path.join(folder, "line"), ignore_errors=True)
         try:
             line = Line(job if attempt == 1 else "%s-again%d" % (job, attempt), folder)
+            if attempt == 1 and not number and line.lost(piece, os.path.join(folder, "earlier.jsonl")):
+                earlier = True
+                o["prompt"] = first = first + (
+                    "\n\nAn earlier machine was lost while it worked on this same task; nothing of it was pushed. Its commands "
+                    "are in %s/earlier.jsonl (one JSON object per line: number, script, sometimes rc). Read them in ONE call, "
+                    "make its edits again with one script, leaving out its dead ends, check that they build, and go on where "
+                    "it stopped. Do not investigate again what it had settled." % folder)
             text, number = session(o, role, folder, line, number)
         except (OSError, subprocess.TimeoutExpired):
             text = None
         if line is not None:
+            if earlier and text is not None:
+                line.forget(piece)
             line.close()
         if SELF["stop"] is not None:
             return 128 + SELF["stop"]
