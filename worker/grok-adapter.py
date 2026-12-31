@@ -879,6 +879,28 @@ def child_environment():
     return env
 
 
+REPAIR_BUDGET = (
+    "Aim at 25 calls for the whole repair. Read the review once and only the files it names; "
+    "at most 12 reading or search calls; plan the answer to ALL findings, then one pass of edits, "
+    "one build, one correction pass, the final verification once."
+)
+
+
+def repair_notes(text):
+    """Replace the proof budget with the smaller repair budget; keep general advice that fits repairs."""
+    match = re.search(
+        r"Aim at 70 calls for the whole task\. 1\. Reading budget: [^\n]*?(?= 2\. Think the proof through)",
+        text,
+    )
+    if not match:
+        return text
+    retained = (
+        " In every answer at most 4 calls; every search limited to the needed lines (rg -n -m 20), "
+        "every read to at most 120 lines. Look up a name only when you are about to use it."
+    )
+    return text[:match.start()] + REPAIR_BUDGET + retained + text[match.end():]
+
+
 def main(argv):
     try:
         prompt, key_file, executable, notes, proof_notes = parse(argv)
@@ -903,6 +925,9 @@ def main(argv):
                     prompt += "\n\n" + note
         except (OSError, UnicodeError):
             print("grok-adapter: could not read worker repair notes", file=sys.stderr)
+
+    if proof_notes is not None and notes:
+        proof_notes = repair_notes(proof_notes)
 
     if proof_notes is not None and proof_notes.strip() and proof_notes.strip() not in prompt:
         prompt += "\n\n" + proof_notes

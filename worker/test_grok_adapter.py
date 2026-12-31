@@ -331,14 +331,35 @@ def check_frugal(t, setup, base_env, script):
     assert extra and tuple(int(v) for v in extra.groups()[:3]) == (3, 2, 3), summary
     assert int(extra.group(4)) > 0, summary
 
+    repair_budget = (
+        "Aim at 25 calls for the whole repair. Read the review once and only the files it names; "
+        "at most 12 reading or search calls; plan the answer to ALL findings, then one pass of edits, "
+        "one build, one correction pass, the final verification once."
+    )
+    expected_repair = (
+        "Every call resends this whole conversation, so calls are what costs. " + repair_budget +
+        " In every answer at most 4 calls; every search limited to the needed lines (rg -n -m 20), "
+        "every read to at most 120 lines. Look up a name only when you are about to use it. "
+        "2. Think the proof through" + expected_note.split("2. Think the proof through", 1)[1]
+    )
     repair = configured("fix")
     assert repair[-3:] == ["--worker-notes", "--proof-notes", expected_note], repair
     pf = d / "prompt.md"
     pf.write_text("repair prompt")
     p, repair_counts, _ = session(repair, stream, ("--prompt-file", str(pf)), str(key))
     assert p.returncode == 0, (p.stdout, p.stderr)
-    assert json.loads(capture.read_text())["prompt"] == "repair prompt\n\nrepair note\n\n" + expected_note
+    repair_prompt = json.loads(capture.read_text())["prompt"]
+    assert repair_prompt == "repair prompt\n\nrepair note\n\n" + expected_repair, repair_prompt
+    assert repair_budget in repair_prompt
+    for proof_budget in ("Aim at 70 calls", "at most 25 reading or search calls", "60 in the whole task"):
+        assert proof_budget not in repair_prompt, repair_prompt
     assert repair_counts == counts
+
+    p, _, _ = session(author, stream, ("-p", "author prompt"), str(key))
+    assert p.returncode == 0, (p.stdout, p.stderr)
+    author_prompt = json.loads(capture.read_text())["prompt"]
+    assert author_prompt == "author prompt\n\n" + expected_note, author_prompt
+    assert repair_budget not in author_prompt
 
     assert configured("roadmap", "claude") == []
     assert configured("fix", "claude") == []
