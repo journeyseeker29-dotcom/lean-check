@@ -121,6 +121,8 @@ HANDOVER_PROMPT = ("write a hand-over note: goal, target and claim, what is done
 CONTINUE_PROMPT = "the files in the working copy are yours, go on; do not claim or start again"
 STOP_GRACE = 10
 HANDOVER_TIMEOUT = 600
+# Estimate of one model call: the conversation it resends (chars/4) plus a fixed start.
+START_TOKENS = 12_000
 
 
 def content_chars(value):
@@ -254,6 +256,42 @@ class Converter:
         self.reading_calls = 0
         self.calls_before_edit = 0
         self.seen_edit = False
+        # Per cursor-agent invocation ("session"): rounds and the conversation size at each round.
+        self.sessions = []
+        self.session_open = False
+        self.s_calls = 0
+        self.s_rounds = 0
+        self.s_round_chars = []
+        self.s_open = set()
+        self.s_open_anon = 0
+        self.s_counted = set()
+        self.s_tools_done = False
+        self.s_text_after_tools = False
+        self.s_note = False
+
+    def session_call(self, event):
+        # Same round rule as count_call, but counted inside one invocation only.
+        cid = event.get("call_id")
+        subtype = event.get("subtype")
+        if subtype not in ("started", "completed"):
+            return
+        known = isinstance(cid, (str, int))
+        if known:
+            if str(cid) in self.s_counted:
+                if subtype == "completed":
+                    self.s_open.discard(str(cid))
+                return
+            self.s_counted.add(str(cid))
+            if subtype == "started":
+                self.s_open.add(str(cid))
+        elif subtype == "completed" and self.s_open_anon:
+            self.s_open_anon -= 1
+            return
+        elif subtype == "started":
+            self.s_open_anon += 1
+        if len(self.s_open) + self.s_open_anon <= (1 if subtype == "started" or not known else 0):
+            self.s_rounds += 1
+            self.s_round_chars.append(self.conversation_chars)
 
     def count_call(self, event):
         # One count per call: its "started" event, or its "completed" event when no start was seen.
@@ -373,6 +411,8 @@ class Converter:
             name, args, result = self.tool(e)
             cid = e.get("call_id")
             self.count_call(e)
+            if self.session_open:
+                self.session_call(e)
             if e.get("subtype") in ("started", "completed"):
                 if isinstance(cid, (str, int)):
                     self.tool_ids.add(str(cid))
@@ -424,7 +464,9 @@ class Converter:
         minutes = max(0.0, time.monotonic() - started) / 60
         print(f"grok-adapter summary: tool_calls={calls} new/cached/out={new}/{cached}/{out} minutes={minutes:.2f}"
               f" rounds={self.rounds} reading_calls={self.reading_calls}"
-              f" calls_before_first_edit={self.calls_before_edit} conversation_tokens={self.conversation_chars // 4}",
+              f" calls_before_first_edit={self.calls_before_edit} conversation_tokens={self.conversation_chars // 4}"
+              f" sessions={len(self.sessions)} unknown={sum(1 for x in self.sessions if x['usage'] is None)}"
+              f" estimate={sum(x['estimate'] for x in self.sessions)}",
               file=sys.stderr, flush=True)
 
     def finish(self, rc):
@@ -492,6 +534,7 @@ class RunConverter(Converter):
         self.note_parts = []
         self.run_saw_text = False
         self.last_event = None
+        self.launched = False
 
     def emit(self, event):
         kind = event.get("type")
@@ -525,8 +568,25 @@ class RunConverter(Converter):
         self.note_parts = []
         self.run_saw_text = False
         self.last_event = None
+        self.session_open = True
+        self.launched = False
+        self.s_calls = 0
+        self.s_rounds = 0
+        self.s_round_chars = []
+        self.s_open = set()
+        self.s_open_anon = 0
+        self.s_counted = set()
+        self.s_tools_done = False
+        self.s_text_after_tools = False
+        self.s_note = note_run
+        self.s_start_chars = None
+        self.conversation_chars = self.chars
 
     def end_run(self):
+        if self.session_open:
+            self.session_open = False
+            if self.launched:
+                self.close_session()
         self.saved_usage.extend(self.stream_usage or self.result_usage)
         self.saved_calls += len(self.tool_ids) + self.anonymous_tools
         self.stream_usage = []
@@ -534,14 +594,41 @@ class RunConverter(Converter):
         self.tool_ids = set()
         self.anonymous_tools = 0
 
+    def close_session(self):
+        start = len(self.current_prompt) if self.s_start_chars is None else self.s_start_chars
+        sizes = [start] + list(self.s_round_chars[1:])
+        if self.s_text_after_tools:
+            # The final answer after the last tool round is one more model call.
+            sizes.append(self.chars)
+        rounds = len(sizes)
+        estimate = sum(max(0, n) // 4 + START_TOKENS for n in sizes)
+        entries = self.stream_usage or self.result_usage
+        if entries:
+            def total(*keys):
+                return sum(max(0, e.get(k, 0)) for e in entries for k in keys)
+            usage_text = "%d/%d/%d" % (total("input_tokens", "cache_creation_input_tokens"),
+                                       total("cache_read_input_tokens"), total("output_tokens"))
+            known = True
+        else:
+            usage_text, known = "unknown", False
+        calls = len(self.tool_ids) + self.anonymous_tools
+        n = len(self.sessions) + 1
+        self.sessions.append({"usage": usage_text if known else None, "estimate": estimate})
+        print(f"grok-adapter session {n}: kind={'note' if self.s_note else 'work'} calls={calls} rounds={rounds}"
+              f" size_end={self.chars // 4} usage={usage_text} estimate={estimate}",
+              file=sys.stderr, flush=True)
+
     def line(self, raw):
         try:
             e = json.loads(raw.decode("utf-8", errors="replace").strip())
         except ValueError:
             e = None
         self.last_event = e if isinstance(e, dict) else None
+        if self.session_open and self.s_start_chars is None:
+            self.s_start_chars = self.chars
         super().line(raw)
         if not isinstance(e, dict):
+            self.conversation_chars = self.chars
             return
         kind = e.get("type")
         if kind == "user":
@@ -586,6 +673,13 @@ class RunConverter(Converter):
                 elif self.active_anonymous:
                     self.active_anonymous -= 1
                 self.chars += content_chars(self.tool(e)[2])
+                self.s_tools_done = True
+                self.s_text_after_tools = False
+        if kind == "tool_call" and e.get("subtype") == "started":
+            self.s_text_after_tools = False
+        elif kind == "assistant" and self.s_tools_done and self.run_saw_text:
+            self.s_text_after_tools = True
+        self.conversation_chars = self.chars
 
     def idle(self):
         return not self.active and self.active_anonymous == 0
@@ -805,6 +899,7 @@ def main(argv):
                     if pending:
                         return None, False, False
                     try:
+                        c.launched = True
                         # Stay in the worker's process group so its cleanup reaches all descendants.
                         child = subprocess.Popen(
                             cmd,

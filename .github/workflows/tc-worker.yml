@@ -854,7 +854,7 @@ jobs:
                       self.say("session started model=grok-4.7-high")
 
               def line(self, text):
-                  if GROK and re.fullmatch(r"grok-adapter summary: tool_calls=[0-9]+ new/cached/out=[0-9]+/[0-9]+/[0-9]+ minutes=[0-9]+[.][0-9]+( rounds=[0-9]+ reading_calls=[0-9]+ calls_before_first_edit=[0-9]+ conversation_tokens=[0-9]+)?", text.strip()):
+                  if GROK and re.fullmatch(r"grok-adapter summary: tool_calls=[0-9]+ new/cached/out=[0-9]+/[0-9]+/[0-9]+ minutes=[0-9]+[.][0-9]+( rounds=[0-9]+ reading_calls=[0-9]+ calls_before_first_edit=[0-9]+ conversation_tokens=[0-9]+)?( sessions=[0-9]+ unknown=[0-9]+ estimate=[0-9]+)?", text.strip()):
                       self.flush(True)
                       self.say(text.strip())
                       return

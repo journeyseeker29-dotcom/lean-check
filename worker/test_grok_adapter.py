@@ -305,7 +305,7 @@ def check_frugal(t, setup, base_env, script):
         after = time.monotonic()
         summaries = [l for l in p.stderr.splitlines() if l.startswith("grok-adapter summary:")]
         assert len(summaries) == 1, (p.stdout, p.stderr)
-        m = re.fullmatch(r"grok-adapter summary: tool_calls=(\d+) new/cached/out=(\d+)/(\d+)/(\d+) minutes=(\d+\.\d+) rounds=(\d+) reading_calls=(\d+) calls_before_first_edit=(\d+) conversation_tokens=(\d+)", summaries[0])
+        m = re.fullmatch(r"grok-adapter summary: tool_calls=(\d+) new/cached/out=(\d+)/(\d+)/(\d+) minutes=(\d+\.\d+) rounds=(\d+) reading_calls=(\d+) calls_before_first_edit=(\d+) conversation_tokens=(\d+) sessions=(\d+) unknown=(\d+) estimate=(\d+)", summaries[0])
         assert m, summaries
         assert 0 <= float(m.group(5)) <= (after - before) / 60 + 0.01, summaries
         # Other diagnostics are allowed only for existing failures; this successful summary contains no content.
@@ -624,7 +624,7 @@ def check_handover(t):
         assert types.count("available_commands") == 1 and types.count("session_started") == 1, detail
         summaries = [x for x in err.splitlines() if x.startswith("grok-adapter summary:")]
         assert len(summaries) == 1, detail
-        m = re.fullmatch(r"grok-adapter summary: tool_calls=(\d+) new/cached/out=(\d+)/(\d+)/(\d+) minutes=(\d+\.\d+) rounds=(\d+) reading_calls=(\d+) calls_before_first_edit=(\d+) conversation_tokens=(\d+)", summaries[0])
+        m = re.fullmatch(r"grok-adapter summary: tool_calls=(\d+) new/cached/out=(\d+)/(\d+)/(\d+) minutes=(\d+\.\d+) rounds=(\d+) reading_calls=(\d+) calls_before_first_edit=(\d+) conversation_tokens=(\d+) sessions=(\d+) unknown=(\d+) estimate=(\d+)", summaries[0])
         assert m, detail
         ns = [c["n"] for c in calls]
         counts = tuple(int(m.group(i)) for i in range(1, 5))
@@ -715,6 +715,28 @@ def check_handover(t):
             assert saved.endswith("saved on SIGTERM\n"), detail
         assert not any(e["type"] in ("end", "error") for e in events), detail
     print("ok: SIGTERM during work or hand-over preserves files and starts no further session")
+
+    # Per-session accounting: sessions ended by SIGTERM have no usage, but every session has an estimate.
+    code, out, err, calls, events, saved, counts, detail = scenario("normal")
+    assert code == 0 and len(calls) == 5, detail
+    lines = [x for x in err.splitlines() if x.startswith("grok-adapter session ")]
+    assert len(lines) == 5, (lines, detail)
+    parsed = []
+    for i, line in enumerate(lines, 1):
+        m = re.fullmatch(r"grok-adapter session (\d+): kind=(work|note) calls=(\d+) rounds=(\d+)"
+                         r" size_end=(\d+) usage=(unknown|\d+/\d+/\d+) estimate=(\d+)", line)
+        assert m and int(m.group(1)) == i, (line, detail)
+        parsed.append(m.groups())
+    assert [g[1] for g in parsed] == ["work", "note", "work", "note", "work"], (lines, detail)
+    # Calls 1 and 3 were ended by the adapter (SIGTERM) for the hand-over: no final result, usage unknown.
+    assert [g[5] for g in parsed] == ["unknown", "22/200/2", "unknown", "42/400/4", "52/500/5"], (lines, detail)
+    for g in parsed:
+        assert int(g[3]) >= 1 and int(g[6]) >= 12000 * int(g[3]), (lines, detail)
+    summary = [x for x in err.splitlines() if x.startswith("grok-adapter summary:")][0]
+    m = re.search(r" sessions=(\d+) unknown=(\d+) estimate=(\d+)$", summary)
+    assert m and (int(m.group(1)), int(m.group(2))) == (5, 2), (summary, detail)
+    assert int(m.group(3)) == sum(int(g[6]) for g in parsed), (summary, lines)
+    print("ok: per-session calls, rounds, size, usage or unknown, and estimate")
 
 
 def check_workflow(t):
