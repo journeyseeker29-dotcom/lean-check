@@ -250,6 +250,7 @@ def main():
                 proc.wait(timeout=5)
         print("ok: line-by-line streaming")
         check_handover(t)
+        check_background(t)
         check_workflow(t)
     print("all offline tests passed")
 
@@ -753,6 +754,108 @@ def check_handover(t):
     assert m and (int(m.group(1)), int(m.group(2))) == (5, 0), (summary, detail)
     assert int(m.group(3)) == sum(int(g[6]) for g in parsed), (summary, lines)
     print("ok: per-session calls, rounds, size, usage or unknown, and estimate")
+
+
+BACKGROUND_FAKE = r"""#!/usr/bin/env python3
+import json, os, signal, sys, time
+from pathlib import Path
+
+d = Path(os.environ["BG_DIR"])
+mode = os.environ["BG_MODE"]
+sid = "bg-session"
+calls = d / "calls"
+n = int(calls.read_text()) + 1 if calls.exists() else 1
+calls.write_text(str(n))
+prompt = sys.stdin.read() if "--" not in sys.argv else sys.argv[sys.argv.index("--") + 1]
+
+def emit(**e):
+    e["session_id"] = sid
+    print(json.dumps(e), flush=True)
+
+def stopped(sig, _frame):
+    (d / "stopped_at").write_text("finished" if (d / "bg_finished").exists() else "alive")
+    signal.signal(sig, signal.SIG_DFL)
+    os.kill(os.getpid(), sig)
+
+signal.signal(signal.SIGTERM, stopped)
+emit(type="system", subtype="init")
+emit(type="user", message={"role": "user", "content": [{"type": "text", "text": prompt}]})
+if n > 1:
+    # Later sessions (hand-over note or the new conversation) finish at once.
+    text = "Hand-over note: the build was moved to the background." if "--resume=" in " ".join(sys.argv) else "Done."
+    emit(type="assistant", message={"role": "assistant", "content": [{"type": "text", "text": text}]})
+    emit(type="result", subtype="success", is_error=False, result=text,
+         usage={"inputTokens": 5, "outputTokens": 1, "cacheReadTokens": 0, "cacheWriteTokens": 0})
+    sys.exit(0)
+
+# Recorded shape of a shell call that cursor-agent moved to the background: the completed
+# event carries result.success with shellId and backgroundReason, while the command runs on.
+emit(type="tool_call", subtype="started", call_id="bg1",
+     tool_call={"shellToolCall": {"args": {"command": "lake build", "timeout": 30000}}})
+emit(type="tool_call", subtype="completed", call_id="bg1",
+     tool_call={"shellToolCall": {"args": {"command": "lake build", "timeout": 30000},
+                                  "result": {"success": {"command": "lake build", "workingDirectory": "/tmp/work",
+                                                         "exitCode": 0, "shellId": 7, "pid": 4242,
+                                                         "msToWait": 30000, "backgroundReason": "TIMEOUT",
+                                                         "stdout": "x" * 450000}}}})
+# The conversation is now above the hand-over limit. These are boundaries where the adapter
+# would otherwise end the session.
+for i in range(3):
+    time.sleep(0.3)
+    emit(type="assistant", message={"role": "assistant", "content": [{"type": "text", "text": "Waiting for the build."}]})
+    emit(type="tool_call", subtype="started", call_id="r%d" % i,
+         tool_call={"readToolCall": {"args": {"path": "progress.txt"}}})
+    emit(type="tool_call", subtype="completed", call_id="r%d" % i,
+         tool_call={"readToolCall": {"args": {"path": "progress.txt"}, "result": {"success": {"content": "y" * 100}}}})
+if mode == "finish":
+    (d / "bg_finished").write_text("1")
+    emit(type="system", subtype="task_notification", task_id="7", status="success", title="lake build")
+    time.sleep(0.3)
+    emit(type="assistant", message={"role": "assistant", "content": [{"type": "text", "text": "The build finished."}]})
+    time.sleep(3)
+    emit(type="result", subtype="success", is_error=False, result="The build finished.",
+         usage={"inputTokens": 5, "outputTokens": 1, "cacheReadTokens": 0, "cacheWriteTokens": 0})
+    sys.exit(0)
+# mode == "alive": the background command never reports its end.
+for i in range(40):
+    time.sleep(0.5)
+    emit(type="assistant", message={"role": "assistant", "content": [{"type": "text", "text": "Still waiting."}]})
+sys.exit(9)
+"""
+
+
+def check_background(t):
+    root = t / "background"
+    root.mkdir()
+    fake = root / "cursor-agent"
+    fake.write_text(BACKGROUND_FAKE)
+    fake.chmod(0o755)
+    key = t / "key"
+    key.write_text(KEY + "\n")
+    key.chmod(0o600)
+
+    def scenario(mode, wait):
+        d = root / mode
+        d.mkdir()
+        env = dict(os.environ, BG_DIR=str(d), BG_MODE=mode, HOME=str(t / "home"),
+                   GROK_TEST_BACKGROUND_WAIT=str(wait))
+        cmd = [sys.executable, "-I", str(ADAPTER), "--cursor-agent", str(fake),
+               "--api-key-file", str(key), "-p", "Prove it.", *TAIL]
+        p = subprocess.run(cmd, cwd=d, env=env, text=True, capture_output=True, timeout=60)
+        n = int((d / "calls").read_text())
+        stopped = (d / "stopped_at").read_text() if (d / "stopped_at").exists() else None
+        return p, n, stopped
+
+    p, n, stopped = scenario("finish", 600)
+    assert p.returncode == 0, (p.returncode, p.stdout, p.stderr)
+    assert stopped == "finished", (stopped, n, p.stderr)
+    assert n == 3, (n, p.stderr)  # work, hand-over note, new conversation
+    print("ok: no hand-over while a background shell is alive, hand-over after it finished")
+
+    p, n, stopped = scenario("alive", 2)
+    assert stopped == "alive", (stopped, n, p.stderr)
+    assert n == 3, (n, p.stderr)
+    print("ok: a background shell still alive after the wait limit no longer holds the hand-over")
 
 
 def check_workflow(t):

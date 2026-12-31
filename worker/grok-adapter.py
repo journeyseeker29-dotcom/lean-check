@@ -123,6 +123,39 @@ STOP_GRACE = 10
 HANDOVER_TIMEOUT = 600
 # Estimate of one model call: the conversation it resends (chars/4) plus a fixed start.
 START_TOKENS = 12_000
+# A shell command that cursor-agent moved to the background keeps running after its tool call
+# "completed". No hand-over while one is alive, but never hold a due hand-over longer than this.
+BACKGROUND_WAIT = 20 * 60
+if os.environ.get("GITHUB_ACTIONS") == "true" and os.environ.get("GROK_TEST_BACKGROUND_WAIT", "").isdigit():
+    # Offline tests only: a shorter wait limit.
+    BACKGROUND_WAIT = int(os.environ["GROK_TEST_BACKGROUND_WAIT"])
+BACKGROUND_REASONS = {"TIMEOUT", "USER_REQUEST", 1, 2}
+
+
+def shell_background_id(event):
+    """Shell id of a completed shell call that was moved to the background, else None."""
+    tc = event.get("tool_call")
+    data = None
+    if isinstance(tc, dict):
+        inner = tc.get("tool")
+        if isinstance(inner, dict) and inner.get("case") == "shellToolCall":
+            data = inner.get("value")
+        elif isinstance(tc.get("shellToolCall"), dict):
+            data = tc["shellToolCall"]
+    if not isinstance(data, dict):
+        return None
+    args = data.get("args") if isinstance(data.get("args"), dict) else {}
+    result = data.get("result") if isinstance(data.get("result"), dict) else {}
+    success = result.get("success") if isinstance(result.get("success"), dict) else {}
+    reason = success.get("backgroundReason", success.get("background_reason"))
+    shell_id = success.get("shellId", success.get("shell_id"))
+    flagged = args.get("isBackground", args.get("is_background")) is True
+    if reason in BACKGROUND_REASONS or (flagged and shell_id not in (None, 0)):
+        if shell_id not in (None, 0):
+            return str(shell_id)
+        cid = event.get("call_id")
+        return "call:" + str(cid)
+    return None
 
 
 def content_chars(value):
@@ -535,6 +568,8 @@ class RunConverter(Converter):
         self.run_saw_text = False
         self.last_event = None
         self.launched = False
+        self.background = {}
+        self.background_due = None
 
     def emit(self, event):
         kind = event.get("type")
@@ -581,6 +616,8 @@ class RunConverter(Converter):
         self.s_note = note_run
         self.s_start_chars = None
         self.conversation_chars = self.chars
+        self.background = {}
+        self.background_due = None
 
     def end_run(self):
         if self.session_open:
@@ -675,11 +712,44 @@ class RunConverter(Converter):
                 self.chars += content_chars(self.tool(e)[2])
                 self.s_tools_done = True
                 self.s_text_after_tools = False
+                shell_id = shell_background_id(e)
+                if shell_id is not None:
+                    self.background[shell_id] = time.monotonic()
+            if subtype == "completed" and self.tool(e)[0] == "await":
+                self.await_finished(e)
+        elif kind == "system" and e.get("subtype") == "task_notification":
+            # cursor-agent reports a finished background shell here; task_id is its shell id.
+            detail = e.get("detail")
+            if not (isinstance(detail, str) and "still running" in detail.lower()):
+                self.background.pop(str(e.get("task_id")), None)
+        elif kind == "system" and e.get("subtype") == "background_shell_timeout":
+            self.background.clear()
         if kind == "tool_call" and e.get("subtype") == "started":
             self.s_text_after_tools = False
         elif kind == "assistant" and self.s_tools_done and self.run_saw_text:
             self.s_text_after_tools = True
         self.conversation_chars = self.chars
+
+    def await_finished(self, event):
+        result = self.tool(event)[2]
+        if not isinstance(result, dict):
+            return
+        for container in (result, result.get("success")):
+            if not isinstance(container, dict):
+                continue
+            for key in ("complete", "success"):
+                done = container.get(key)
+                if key == "success" and isinstance(done, dict) and "complete" in done:
+                    done = done.get("complete")
+                elif key == "success":
+                    continue
+                if isinstance(done, dict):
+                    task = done.get("taskId", done.get("task_id"))
+                    if task is not None:
+                        self.background.pop(str(task), None)
+
+    def background_alive(self):
+        return bool(self.background)
 
     def idle(self):
         return not self.active and self.active_anonymous == 0
@@ -691,7 +761,19 @@ class RunConverter(Converter):
         if not self.session or not self.idle() or self.chars <= self.threshold * 4:
             return False
         kind = e.get("type")
-        return (kind == "tool_call" and e.get("subtype") == "completed") or kind == "assistant"
+        boundary = (kind == "tool_call" and e.get("subtype") == "completed") or kind == "assistant"
+        if self.background_alive():
+            if boundary and self.background_due is None:
+                self.background_due = time.monotonic()
+            if self.background_due is None or time.monotonic() - self.background_due < BACKGROUND_WAIT:
+                return False
+            # Waited long enough: hand over at this event even if the command is still alive.
+            return True
+        if self.background_due is not None:
+            # The background command ended after a hand-over became due.
+            self.background_due = None
+            return True
+        return boundary
 
     def totals(self):
         entries = list(self.saved_usage) + list(self.stream_usage or self.result_usage)
