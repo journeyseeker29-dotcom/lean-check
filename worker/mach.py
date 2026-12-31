@@ -1,0 +1,156 @@
+#!/usr/bin/env python3
+"""The bot's side of the bridge to the GitHub machines.
+
+mach.py next                    waits (up to 12 min) for new jobs, takes them, prints their ids; exit 3: none yet
+mach.py JOB task                prints the task
+mach.py JOB run [-n CHARS]      runs the shell script on standard input on JOB's machine, waits for its end
+mach.py JOB wait                goes on waiting for the command that still runs
+mach.py JOB done                standard input = the final answer; ends the job
+"""
+import json
+import os
+import subprocess
+import sys
+import tempfile
+import time
+
+REPO = os.environ.get("TC_BRIDGE_REPO") or "https://github.com/journeyseeker29-dotcom/tc-run-reports"
+HOME = os.environ.get("TC_BRIDGE_HOME") or "/workspace/bridge"
+BLOCK = 12 * 60
+AUTH = ["-c", "credential.helper=", "-c", "credential.helper=!gh auth git-credential",
+        "-c", "http.lowSpeedLimit=1000", "-c", "http.lowSpeedTime=60"]
+
+
+def git(folder, *args, data=None, limit=90):
+    p = subprocess.run(["git", *AUTH, "--git-dir", folder, *args], input=data, stdout=subprocess.PIPE,
+                       stderr=subprocess.PIPE, timeout=limit, env={**os.environ, "GIT_TERMINAL_PROMPT": "0"})
+    if p.returncode:
+        raise OSError("git %s failed" % args[0])
+    return p.stdout.decode("utf-8", "replace").strip()
+
+
+def again(what, tries=7):
+    for n in range(tries):
+        try:
+            return what()
+        except (OSError, subprocess.TimeoutExpired):
+            if n == tries - 1:
+                raise
+            time.sleep(min(40, 2 * 2 ** n))
+
+
+def folder(job):
+    d = os.path.join(HOME, "jobs", job, "line")
+    if not os.path.isdir(d):
+        os.makedirs(os.path.dirname(d), exist_ok=True)
+        subprocess.run(["git", "init", "-q", "--bare", d], check=True)
+    return d
+
+
+def send(job, message):
+    d = folder(job)
+    blob = git(d, "hash-object", "-w", "--stdin", data=json.dumps(message, ensure_ascii=False).encode())
+    tree = git(d, "mktree", data=("100644 blob %s\tmsg.json\n" % blob).encode())
+    commit = git(d, "-c", "user.name=bot", "-c", "user.email=bot@localhost", "commit-tree", tree, "-m", message["kind"])
+    again(lambda: git(d, "push", "-q", "--force", REPO, commit + ":refs/heads/job/" + job + "/in"))
+
+
+def get(job):
+    d, ref = folder(job), "refs/heads/job/" + job + "/out"
+    git(d, "fetch", "-q", "--depth=1", "--no-write-fetch-head", REPO, "+" + ref + ":refs/heads/out")
+    return json.loads(git(d, "show", "refs/heads/out:msg.json"))
+
+
+def state(job, new=None):
+    path = os.path.join(HOME, "jobs", job, "state.json")
+    if new is not None:
+        with open(path, "w", encoding="utf-8") as f:
+            json.dump(new, f)
+        return new
+    try:
+        with open(path, encoding="utf-8") as f:
+            return json.load(f)
+    except (OSError, ValueError):
+        return {"seq": 0, "sent": 0}
+
+
+def remote(pattern):
+    with tempfile.TemporaryDirectory() as d:
+        subprocess.run(["git", "init", "-q", "--bare", d], check=True)
+        out = again(lambda: git(d, "ls-remote", REPO, pattern))
+    return {line.split("\t")[1]: line.split("\t")[0] for line in out.splitlines() if "\t" in line}
+
+
+def next_jobs():
+    end = time.monotonic() + BLOCK
+    while True:
+        refs = remote("refs/heads/job/*")
+        ids = sorted(r[len("refs/heads/job/"):-4] for r in refs if r.endswith("/out"))
+        new = [j for j in ids if "refs/heads/job/" + j + "/in" not in refs and "-selftest-" not in j]
+        if new:
+            for job in new:
+                send(job, {"kind": "claim", "seq": 0})
+                print(job)
+            return 0
+        if time.monotonic() > end:
+            return 3
+        time.sleep(8)
+
+
+def result(job):
+    s, end = state(job), time.monotonic() + BLOCK
+    started, lost = time.monotonic(), 0
+    while time.monotonic() < end:
+        try:
+            m = get(job)
+            lost = 0
+        except (OSError, subprocess.TimeoutExpired, ValueError):
+            m = {}
+            lost += 1
+            if lost >= 12:
+                print("THE JOB IS CLOSED: its machine has ended or given it to another helper. Stop here.")
+                return 4
+        if m.get("kind") == "result" and m.get("seq") == s["sent"]:
+            state(job, {"seq": m["seq"], "sent": m["seq"]})
+            print(m.get("output") or "(no output)")
+            left = int(m.get("budget") or 0) - int(m.get("calls") or 0)
+            print("[exit %s, %s s, call %s of %s%s]" % (m.get("rc"), m.get("seconds"), m.get("calls"), m.get("budget"),
+                  "" if left > 0 else "; OVER THE BUDGET: finish and submit what is sound now"))
+            return 0
+        time.sleep(3 if time.monotonic() - started < 60 else 8)
+    print("[still running; call again: mach.py %s wait]" % job)
+    return 0
+
+
+def main(a):
+    if a == ["next"]:
+        return next_jobs()
+    if len(a) < 2:
+        print(__doc__)
+        return 2
+    job, what = a[0], a[1]
+    if what == "task":
+        m = again(lambda: get(job))
+        print(m.get("prompt") or "this job has begun already; its task is no longer on the line")
+        return 0
+    if what == "run":
+        s = state(job)
+        if s["sent"] != s["seq"]:
+            print("the command before this one still runs; its result first:")
+            return result(job)
+        cut = int(a[a.index("-n") + 1]) if "-n" in a else 4000
+        send(job, {"kind": "run", "seq": s["seq"] + 1, "script": sys.stdin.read(), "cut": cut})
+        state(job, {"seq": s["seq"], "sent": s["seq"] + 1})
+        return result(job)
+    if what == "wait":
+        return result(job)
+    if what == "done":
+        send(job, {"kind": "done", "seq": state(job)["seq"] + 1, "text": sys.stdin.read()})
+        print("ended")
+        return 0
+    print(__doc__)
+    return 2
+
+
+if __name__ == "__main__":
+    sys.exit(main(sys.argv[1:]))

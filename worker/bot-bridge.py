@@ -1,0 +1,262 @@
+#!/usr/bin/env python3
+"""Stands where cursor-agent stands: hands the prompt to the Grok bot and runs the bot's commands on this machine.
+
+No AI and no login of an AI is in here. The two sides talk through the private report repository, by git only:
+branch job/<id>/out is written by this machine, branch job/<id>/in by the bot, each is always one commit with one
+file msg.json, and the two sides take turns. The events this program prints are those of cursor-agent.
+"""
+import json
+import os
+import pwd
+import re
+import secrets
+import shutil
+import signal
+import subprocess
+import sys
+import time
+
+REPO = os.environ.get("TC_BRIDGE_REPO") or "https://github.com/journeyseeker29-dotcom/tc-run-reports"
+CLAIM_WAIT = 25 * 60     # until a helper of the bot has taken the job
+IDLE_WAIT = 30 * 60      # until the next command of a helper that has taken it
+COMMAND_LIMIT = 90 * 60
+ATTEMPTS = 3
+CUT = 4000
+HARD_CUT = 30000
+BUDGET = {"proof": 60, "repair": 25, "reader": 10}
+SELFTEST = "Reply with the single word READY and nothing else."
+SELF = {"stop": None, "proc": None}
+
+
+def options(argv):
+    o = {"mode": "", "resume": "", "prompt": None}
+    i = 0
+    while i < len(argv):
+        a = argv[i]
+        i += 1
+        if a == "--":
+            o["prompt"] = " ".join(argv[i:])
+            break
+        if a in ("--mode", "--model", "--output-format", "--api-key-file"):
+            if a == "--mode" and i < len(argv):
+                o["mode"] = argv[i]
+            i += 1
+        elif a.startswith("--resume="):
+            o["resume"] = a.split("=", 1)[1]
+    if o["prompt"] is None:
+        o["prompt"] = sys.stdin.read()
+    return o
+
+
+def emit(event):
+    print(json.dumps(event, ensure_ascii=False), flush=True)
+
+
+class Line:
+    """One job's two branches."""
+
+    def __init__(self, job, folder):
+        self.job, self.dir = job, os.path.join(folder, "line")
+        self.env = {k: v for k, v in os.environ.items()
+                    if k not in ("GH_TOKEN", "GITHUB_TOKEN", "GH_HOST", "GH_CONFIG_DIR") and not k.startswith("GIT_")}
+        self.env["HOME"] = pwd.getpwuid(os.getuid()).pw_dir
+        self.env["GIT_TERMINAL_PROMPT"] = "0"
+        gh = next((p for p in ("/usr/bin/gh", "/usr/local/bin/gh") if os.path.exists(p)), "gh")
+        self.auth = ["-c", "credential.helper=", "-c", "credential.helper=!" + gh + " auth git-credential",
+                     "-c", "http.lowSpeedLimit=1000", "-c", "http.lowSpeedTime=60"]
+        self.seen = ""
+        self.git("init", "-q", "--bare", self.dir, plain=True)
+
+    def git(self, *args, data=None, plain=False, limit=120):
+        head = ["git"] if plain else ["git", *self.auth, "--git-dir", self.dir]
+        p = subprocess.run([*head, *args], input=data, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
+                           env=self.env, timeout=limit)
+        if p.returncode:
+            raise OSError("git %s failed" % args[0])
+        return p.stdout.decode("utf-8", "replace").strip()
+
+    def again(self, what, tries=8):
+        for n in range(tries):
+            try:
+                return what()
+            except (OSError, subprocess.TimeoutExpired):
+                if n == tries - 1:
+                    raise
+                time.sleep(min(60, 3 * 2 ** n))
+
+    def say(self, message):
+        blob = self.git("hash-object", "-w", "--stdin", data=json.dumps(message, ensure_ascii=False).encode())
+        tree = self.git("mktree", data=("100644 blob %s\tmsg.json\n" % blob).encode())
+        commit = self.git("-c", "user.name=bridge", "-c", "user.email=bridge@localhost",
+                          "commit-tree", tree, "-m", message["kind"])
+        self.again(lambda: self.git("push", "-q", "--force", REPO, commit + ":refs/heads/job/" + self.job + "/out"))
+
+    def heard(self):
+        """The bot's next message, or None."""
+        ref = "refs/heads/job/" + self.job + "/in"
+        try:
+            now = self.git("ls-remote", REPO, ref, limit=40).split("\t")[0]
+            if not now or now == self.seen:
+                return None
+            self.git("fetch", "-q", "--depth=1", "--no-write-fetch-head", REPO, "+" + ref + ":refs/heads/in")
+            sha = self.git("rev-parse", "refs/heads/in")
+            message = json.loads(self.git("show", "refs/heads/in:msg.json"))
+        except (OSError, subprocess.TimeoutExpired, ValueError):
+            return None
+        self.seen = sha
+        return message if isinstance(message, dict) else None
+
+    def close(self):
+        try:
+            self.git("push", "-q", REPO, "--delete", "refs/heads/job/" + self.job + "/out",
+                     "refs/heads/job/" + self.job + "/in", limit=60)
+        except (OSError, subprocess.TimeoutExpired):
+            pass
+
+
+def shorten(text, limit, path):
+    if len(text) <= limit:
+        return text
+    head, tail = text[:limit // 3], text[-(limit - limit // 3):]
+    return "%s\n... [%d characters cut; the whole output: %s] ...\n%s" % (head, len(text) - limit, path, tail)
+
+
+def run(script, folder, number, env):
+    """One command, waited for to its end. Its output goes to a file, so nothing it leaves behind can hold us."""
+    path = os.path.join(folder, "%03d.txt" % number)
+    with open(path, "wb") as out:
+        SELF["proc"] = subprocess.Popen(["timeout", "--kill-after=30", str(COMMAND_LIMIT), "bash", "-c", script],
+                                        stdin=subprocess.DEVNULL, stdout=out, stderr=subprocess.STDOUT, env=env)
+        rc = SELF["proc"].wait()
+        SELF["proc"] = None
+    with open(path, encoding="utf-8", errors="replace") as f:
+        return rc, f.read(), path
+
+
+def stopped(sig, _frame):
+    SELF["stop"] = sig
+    if SELF["proc"] is not None:
+        try:
+            SELF["proc"].terminate()
+        except OSError:
+            pass
+
+
+def role_of(o):
+    if o["mode"] == "ask":
+        return "reader"
+    return "repair" if os.environ.get("KIND") == "fix" or "pull request #" in o["prompt"][:400] else "proof"
+
+
+def wait(line, seconds):
+    end = time.monotonic() + seconds
+    while time.monotonic() < end and SELF["stop"] is None:
+        message = line.heard()
+        if message:
+            return message
+        time.sleep(4)
+    return None
+
+
+def session(o, role, folder, line, number):
+    """Returns (final text or None, number of commands so far)."""
+    line.say({"kind": "job", "seq": 0, "role": role, "prompt": o["prompt"], "budget": BUDGET[role],
+              "files": folder, "cwd": os.getcwd(), "done_before": number})
+    seq, limit = 0, CLAIM_WAIT
+    env = dict(os.environ)
+    calls = 0
+    while True:
+        message = wait(line, limit)
+        if message is None:
+            return None, number
+        if message.get("kind") == "claim":
+            limit = IDLE_WAIT
+            continue
+        if message.get("kind") == "done":
+            return str(message.get("text") or ""), number
+        if message.get("kind") != "run" or message.get("seq") != seq + 1:
+            continue
+        seq += 1
+        calls += 1
+        number += 1
+        limit = IDLE_WAIT
+        script = str(message.get("script") or "")
+        call = {"type": "tool_call", "call_id": "%s-%d" % (line.job, seq), "session_id": o["session"]}
+        emit({**call, "subtype": "started", "tool_call": {"shellToolCall": {"args": {"command": script}}}})
+        started = time.monotonic()
+        rc, text, path = run(script, folder, number, env)
+        if SELF["stop"] is not None:
+            return None, number
+        try:
+            cut = max(500, min(HARD_CUT, int(message.get("cut") or CUT)))
+        except (TypeError, ValueError):
+            cut = CUT
+        text = shorten(text, cut, path)
+        emit({**call, "subtype": "completed", "tool_call": {"shellToolCall": {
+            "args": {"command": script}, "result": {"success": {"exitCode": rc, "stdout": text}}}}})
+        line.say({"kind": "result", "seq": seq, "rc": rc, "seconds": int(time.monotonic() - started),
+                  "output": text, "calls": calls, "budget": BUDGET[role]})
+
+
+def main(argv):
+    if "--version" in argv:
+        print("bot-bridge 1 (no AI on this machine)")
+        return 0
+    if "--help" in argv:
+        print("bot-bridge: -p [--mode ask] [--trust] [--api-key-file FILE] [--resume=ID]; the Grok bot answers")
+        return 0
+    o = options(argv)
+    for sig in (signal.SIGTERM, signal.SIGINT, signal.SIGHUP, signal.SIGQUIT):
+        signal.signal(sig, stopped)
+    role = role_of(o)
+    job = "%s-%s-%s" % (re.sub(r"\D", "", os.environ.get("GITHUB_RUN_ID", "")) or "0", role, secrets.token_hex(3))
+    o["session"] = o["resume"] or job
+    folder = os.path.join("/tmp/tc-bridge", o["session"] if re.fullmatch(r"[\w-]{3,80}", o["session"]) else job)
+    os.makedirs(folder, mode=0o700, exist_ok=True)
+    emit({"type": "system", "subtype": "init", "session_id": o["session"], "model": "grok-bot"})
+
+    def result(text, error=False):
+        emit({"type": "result", "subtype": "error" if error else "success", "is_error": error,
+              "result": text, "session_id": o["session"]})
+        return 1 if error else 0
+
+    number = len([n for n in os.listdir(folder) if re.fullmatch(r"\d{3}\.txt", n)])
+    if number:
+        o["prompt"] += ("\n\nAn earlier helper has worked on this same task on this machine: its commands' outputs are the "
+                        "files %s/NNN.txt, the last ones first. The files in the working copy are yours." % folder)
+    first = o["prompt"]
+    if role == "reader" and first.strip() == SELFTEST:
+        # The self-test of the machine asks whether the line to the bot works; that needs no AI.
+        try:
+            line = Line(job.replace("-reader-", "-selftest-"), folder)
+            line.say({"kind": "selftest", "seq": 0})
+            line.git("ls-remote", "--exit-code", REPO, "refs/heads/job/" + line.job + "/out")
+            line.close()
+        except (OSError, subprocess.TimeoutExpired):
+            return result("the line to the bot does not work", True)
+        return result("READY")
+    for attempt in range(1, ATTEMPTS + 1):
+        line = None
+        shutil.rmtree(os.path.join(folder, "line"), ignore_errors=True)
+        try:
+            line = Line(job if attempt == 1 else "%s-again%d" % (job, attempt), folder)
+            text, number = session(o, role, folder, line, number)
+        except (OSError, subprocess.TimeoutExpired):
+            text = None
+        if line is not None:
+            line.close()
+        if SELF["stop"] is not None:
+            return 128 + SELF["stop"]
+        if text is not None:
+            if text.strip():
+                emit({"type": "assistant", "message": {"content": [{"type": "text", "text": text}]},
+                      "session_id": o["session"]})
+            return result(text or "done")
+        o["prompt"] = first + ("\n\nAn earlier helper took this task on this machine and stopped answering. The files in "
+                               "the working copy are yours, its claim too; the outputs of its commands are %s/NNN.txt. "
+                               "Look at them first and go on from there; do not start again." % folder)
+    return result("no helper of the bot answered", True)
+
+
+if __name__ == "__main__":
+    sys.exit(main(sys.argv[1:]))

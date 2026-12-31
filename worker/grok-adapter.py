@@ -125,7 +125,7 @@ CONTINUE_PROMPT = ("the files in the working copy are yours, go on; do not claim
                    "Files listed in the note as read: do not read them again unless you need a line you do not have.")
 # At most this many hand-overs in one run; after that the session just continues.
 MAX_HANDOVERS = 6
-SHELL_SENTENCE = "Your shell tool ends every command after 30 seconds unless you give timeout (ms)."
+SHELL_SENTENCE = "Every command is waited for to its end, however long it takes."
 STOP_GRACE = 10
 HANDOVER_TIMEOUT = 600
 # Estimate of one model call: the conversation it resends (chars/4) plus a fixed start.
