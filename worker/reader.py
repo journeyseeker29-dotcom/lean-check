@@ -36,7 +36,7 @@ FINDING_RE = re.compile(r"FINDING\s+\d+\s+\[(exists|generality|api|placement|pro
 def from_findings(text):
     """Turn the reader's own report form into the seven answers."""
     lines = [ln.strip() for ln in text.splitlines() if ln.strip()]
-    plain = [re.sub(r"[*_`>#\-]", "", ln).strip() for ln in lines]
+    plain = [re.sub(r"[^A-Za-z ]", "", ln).strip() for ln in lines]
     if any(x.upper() == "NO FINDINGS" for x in plain) and not any(FINDING_RE.search(ln) for ln in lines):
         return [f"{i}. {h}: PASS - no finding" for i, h in enumerate(HEADS, 1)]
     buckets = {h: [] for h in HEADS}
@@ -61,6 +61,41 @@ def from_findings(text):
             out.append(f"{i}. {h}: PASS - no finding")
     return out
 
+
+
+def from_sections(text):
+    """Collect one answer per head when the reader writes the heads as sections."""
+    buckets = {h: [] for h in HEADS}
+    current = None
+    head_re = re.compile(r"^(?:[*_`>#\-\s]*[1-7]?[.):]?\s*)?[*_`]*(" + "|".join(HEADS) + r")[*_`]*\s*[:.\-]?\s*(.*)$", re.I)
+    for raw in text.splitlines():
+        line = raw.strip()
+        if not line:
+            continue
+        m = head_re.match(line)
+        if m and (m.group(2) or len(line) < 40):
+            current = m.group(1).lower()
+            rest = m.group(2).strip().strip("*_")
+            if rest:
+                buckets[current].append(rest)
+            continue
+        if current:
+            buckets[current].append(line.strip("*_-"))
+    if sum(1 for h in HEADS if buckets[h]) != 7:
+        return None
+    out = []
+    for i, h in enumerate(HEADS, 1):
+        body = " ".join(buckets[h]).strip()
+        if not body:
+            return None
+        verdict = "FAIL" if re.search(r"\bFAIL\b", body, re.I) else ("PASS" if re.search(r"\bPASS\b", body, re.I) else "")
+        if not verdict:
+            if re.search(r"\b(no finding|none|nothing)\b", body, re.I):
+                verdict = "PASS"
+            else:
+                return None
+        out.append(f"{i}. {h}: {verdict} - {body}")
+    return out
 
 def seven(text):
     found = {}
@@ -187,7 +222,9 @@ def main():
     if data.get("is_error"):
         fail("reader: no answer")
     result = data.get("result") or ""
-    lines = seven(result) or from_findings(result)
+    if "\\n" in result and "\n" not in result:
+        result = result.replace("\\n", "\n")
+    lines = seven(result) or from_findings(result) or from_sections(result)
     if not lines:
         fail("reader: no seven answers")
     print("\n".join(lines))
