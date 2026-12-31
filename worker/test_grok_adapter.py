@@ -736,7 +736,7 @@ def check_handover(t):
         assert int(g[3]) >= 1 and int(g[6]) >= 12000 * int(g[3]), (lines, detail)
     summary = [x for x in err.splitlines() if x.startswith("grok-adapter summary:")][0]
     m = re.search(r" sessions=(\d+) unknown=(\d+) estimate=(\d+)$", summary)
-    assert m and (int(m.group(1)), int(m.group(2))) == (5, 2), (summary, detail)
+    assert m and (int(m.group(1)), int(m.group(2))) == (5, 0), (summary, detail)
     assert int(m.group(3)) == sum(int(g[6]) for g in parsed), (summary, lines)
     print("ok: per-session calls, rounds, size, usage or unknown, and estimate")
 
