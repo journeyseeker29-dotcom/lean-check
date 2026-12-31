@@ -61,6 +61,7 @@ jobs:
           bash "$RUNNER_TEMP/cursor-install.sh" > "$RUNNER_TEMP/cursor-install.log" 2>&1 || { echo "::error::cursor-agent installation failed"; exit 1; }
           "$HOME/.local/bin/cursor-agent" --help > "$RUNNER_TEMP/cursor-help.txt" 2>&1
           grep -E -- '--mode|--api-key-file|--trust|--print|--output-format' "$RUNNER_TEMP/cursor-help.txt" || true
+          grep -q -- '--resume' "$RUNNER_TEMP/cursor-help.txt"
           grep -q -- '--mode' "$RUNNER_TEMP/cursor-help.txt"
           grep -q -- '--api-key-file' "$RUNNER_TEMP/cursor-help.txt"
           git fetch --quiet --depth=1 origin be7502fc04417a26326a3e232a9a20cc64009c2e

@@ -2,6 +2,7 @@
 """Run the worker's Grok agent interface through cursor-agent."""
 
 import collections
+import contextlib
 import json
 import os
 import re
@@ -111,6 +112,78 @@ def read_key(path):
     if not key:
         raise ValueError("API key file is empty")
     return key
+
+
+CONTEXT_LIMIT = 110_000
+HANDOVER_PROMPT = ("write a hand-over note: goal, target and claim, what is done, files, "
+                   "open errors, next steps, checks already passed; nothing else")
+CONTINUE_PROMPT = "the files in the working copy are yours, go on; do not claim or start again"
+STOP_GRACE = 10
+HANDOVER_TIMEOUT = 600
+
+
+def content_chars(value):
+    if isinstance(value, str):
+        return len(value)
+    if isinstance(value, list):
+        return sum(content_chars(v) for v in value)
+    if isinstance(value, dict):
+        return sum(content_chars(v) for v in value.values())
+    if type(value) in (int, float):
+        return len(str(value))
+    return 0
+
+
+def sync_work():
+    # Flush changed working files and the Git index to disk without changing the working copy.
+    deadline = time.monotonic() + 5
+
+    def git(*args):
+        q = subprocess.run(["git", "--no-optional-locks", *args], stdin=subprocess.DEVNULL,
+                           stdout=subprocess.PIPE, stderr=subprocess.DEVNULL,
+                           timeout=max(0.1, deadline - time.monotonic()), check=False)
+        if q.returncode:
+            raise OSError("git unavailable")
+        return os.fsdecode(q.stdout)
+
+    def flush(path):
+        try:
+            st = os.lstat(path)
+            if stat.S_ISREG(st.st_mode) or stat.S_ISDIR(st.st_mode):
+                fd = os.open(path, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK)
+                try:
+                    os.fsync(fd)
+                finally:
+                    os.close(fd)
+        except OSError:
+            pass
+
+    try:
+        base = Path(git("rev-parse", "--show-toplevel").rstrip("\n"))
+        status = git("status", "--porcelain=v1", "-z", "--untracked-files=all").split("\0")
+        directories = {base}
+        entries = iter(status)
+        for entry in entries:
+            if time.monotonic() > deadline:
+                return
+            if len(entry) < 4:
+                continue
+            path = base / entry[3:]
+            if "R" in entry[:2] or "C" in entry[:2]:
+                next(entries, None)
+            try:
+                if stat.S_ISREG(os.lstat(path).st_mode):
+                    flush(path)
+                    directories.add(path.parent)
+            except OSError:
+                pass
+        flush(Path(git("rev-parse", "--absolute-git-dir").rstrip("\n")) / "index")
+        for directory in directories:
+            if time.monotonic() > deadline:
+                break
+            flush(directory)
+    except (OSError, subprocess.SubprocessError):
+        pass
 
 
 def map_error(message):
@@ -356,6 +429,155 @@ class Converter:
         return rc if rc != 0 else 1
 
 
+class RunConverter(Converter):
+    """Present several cursor-agent invocations to the worker as one run."""
+
+    def __init__(self, key):
+        super().__init__(key)
+        self.announced = set()
+        self.saved_usage = []
+        self.saved_calls = 0
+        self.runs = 0
+        self.note_run = False
+        self.stopping = False
+        self.active = set()
+        self.active_anonymous = 0
+        self.chars = 0
+        self.threshold = CONTEXT_LIMIT
+        self.current_prompt = ""
+        self.seen_user = False
+        self.note_parts = []
+        self.run_saw_text = False
+        self.last_event = None
+
+    def emit(self, event):
+        kind = event.get("type")
+        if kind in ("available_commands", "session_started"):
+            if kind in self.announced:
+                return
+            self.announced.add(kind)
+        if self.note_run:
+            # The hand-over note belongs to the next session, not to the worker's answer.
+            if kind != "usage":
+                return
+        super().emit(event)
+
+    def begin(self, prompt, note_run=False):
+        self.runs += 1
+        self.result = None
+        self.errors = []
+        self.stderr = collections.deque(maxlen=40)
+        self.session = None
+        self.tools = set()
+        self.active = set()
+        self.active_anonymous = 0
+        self.stream_usage = []
+        self.result_usage = []
+        self.tool_ids = set()
+        self.anonymous_tools = 0
+        self.note_run = note_run
+        self.stopping = False
+        self.current_prompt = prompt
+        self.seen_user = False
+        self.note_parts = []
+        self.run_saw_text = False
+        self.last_event = None
+
+    def end_run(self):
+        self.saved_usage.extend(self.stream_usage or self.result_usage)
+        self.saved_calls += len(self.tool_ids) + self.anonymous_tools
+        self.stream_usage = []
+        self.result_usage = []
+        self.tool_ids = set()
+        self.anonymous_tools = 0
+
+    def line(self, raw):
+        try:
+            e = json.loads(raw.decode("utf-8", errors="replace").strip())
+        except ValueError:
+            e = None
+        self.last_event = e if isinstance(e, dict) else None
+        super().line(raw)
+        if not isinstance(e, dict):
+            return
+        kind = e.get("type")
+        if kind == "user":
+            message = e.get("message")
+            content = message.get("content", []) if isinstance(message, dict) else []
+            texts = []
+            if isinstance(content, str):
+                texts = [content]
+            elif isinstance(content, list):
+                texts = [b["text"] for b in content
+                         if isinstance(b, dict) and isinstance(b.get("text"), str)]
+            text = "".join(texts)
+            # The initial prompt is already counted; the first user event is Cursor's echo.
+            if not self.seen_user:
+                self.seen_user = True
+            else:
+                self.chars += len(text)
+        elif kind == "assistant":
+            message = e.get("message")
+            content = message.get("content", []) if isinstance(message, dict) else []
+            if isinstance(content, str):
+                content = [{"type": "text", "text": content}]
+            if isinstance(content, list):
+                for block in content:
+                    if isinstance(block, dict) and block.get("type") == "text" and isinstance(block.get("text"), str):
+                        self.chars += len(block["text"])
+                        if block["text"]:
+                            self.run_saw_text = True
+                            if self.note_run:
+                                self.note_parts.append(block["text"])
+        elif kind == "tool_call":
+            cid = e.get("call_id")
+            subtype = e.get("subtype")
+            if subtype == "started":
+                if cid is not None:
+                    self.active.add(str(cid))
+                else:
+                    self.active_anonymous += 1
+            elif subtype == "completed":
+                if cid is not None:
+                    self.active.discard(str(cid))
+                elif self.active_anonymous:
+                    self.active_anonymous -= 1
+                self.chars += content_chars(self.tool(e)[2])
+
+    def idle(self):
+        return not self.active and self.active_anonymous == 0
+
+    def should_handover(self):
+        e = self.last_event
+        if not e or self.note_run or self.result is not None or self.errors:
+            return False
+        if not self.session or not self.idle() or self.chars <= self.threshold * 4:
+            return False
+        kind = e.get("type")
+        return (kind == "tool_call" and e.get("subtype") == "completed") or kind == "assistant"
+
+    def totals(self):
+        entries = list(self.saved_usage) + list(self.stream_usage or self.result_usage)
+        out = {}
+        for entry in entries:
+            for k, v in entry.items():
+                if type(v) is int:
+                    out[k] = out.get(k, 0) + max(0, v)
+        return out
+
+    def summary(self, started):
+        current_stream, current_result = self.stream_usage, self.result_usage
+        current_ids, current_anon = self.tool_ids, self.anonymous_tools
+        self.stream_usage = list(self.saved_usage) + list(current_stream or current_result)
+        self.result_usage = []
+        self.anonymous_tools = current_anon + self.saved_calls
+        try:
+            super().summary(started)
+        finally:
+            self.stream_usage, self.result_usage = current_stream, current_result
+            self.tool_ids, self.anonymous_tools = current_ids, current_anon
+
+
 def child_environment():
     env = dict(os.environ)
     remove = {
@@ -395,7 +617,6 @@ def main(argv):
         print("grok-adapter: cannot read a nonempty API key from a mode-600 file", file=sys.stderr)
         return 1
 
-    c = Converter(key)
     if notes:
         home = Path(os.environ.get("HOME", os.path.expanduser("~")))
         p = Path(os.environ.get("CLAUDE_CONFIG_DIR") or str(home / ".claude")) / "CLAUDE.md"
@@ -411,82 +632,274 @@ def main(argv):
         prompt += "\n\n" + proof_notes
 
     executable = executable or shutil.which("cursor-agent") or "cursor-agent"
-    cmd = [
+    base_cmd = [
         executable, "-p", "--force", "--trust",
         "--model", "grok-4.7-high", "--output-format", "stream-json",
         "--api-key-file", key_file,
     ]
-    encoded = prompt.encode("utf-8")
-    use_stdin = len(encoded) > 64 * 1024 or prompt.startswith("-")
-    if not use_stdin:
-        cmd += ["--", prompt]
-
+    c = RunConverter(key)
     child = None
+    started = time.monotonic()
     pending = []
+    timers = []
+
+    def send(proc, sig):
+        if proc is not None:
+            try:
+                proc.send_signal(sig)
+            except ProcessLookupError:
+                pass
+
+    def kill_if_running(proc):
+        if proc.poll() is None:
+            try:
+                proc.kill()
+            except ProcessLookupError:
+                pass
+
+    def later(delay, fn, proc):
+        t = threading.Timer(delay, fn, args=(proc,))
+        t.daemon = True
+        timers.append(t)
+        t.start()
+        return t
 
     def handle(sig, _frame):
         pending.append(sig)
         if child is not None:
-            try:
-                child.send_signal(sig)
-            except ProcessLookupError:
-                pass
+            send(child, sig)
+            if len(pending) == 1:
+                later(STOP_GRACE, kill_if_running, child)
 
     for sig in SIGNALS:
         signal.signal(sig, handle)
 
-    with tempfile.TemporaryFile() as inp:
-        if use_stdin:
-            inp.write(encoded)
-            inp.seek(0)
-        mask = signal.pthread_sigmask(signal.SIG_BLOCK, SIGNALS)
+    def run(text, resume=None, note_run=False):
+        nonlocal child
+        c.begin(text, note_run)
+        c.session = resume
+        cmd = list(base_cmd)
+        if resume is not None:
+            cmd.append("--resume=" + resume)
+        encoded = text.encode("utf-8")
+        use_stdin = len(encoded) > 64 * 1024 or text.startswith("-")
+        if not use_stdin:
+            cmd += ["--", text]
+        handover = False
+        expired = threading.Event()
+        local_timers = []
+
+        def stop(proc, grace=STOP_GRACE):
+            if proc.poll() is None:
+                send(proc, signal.SIGTERM)
+            t = later(grace, kill_if_running, proc)
+            local_timers.append(t)
+
+        stack = contextlib.ExitStack()
         try:
+            with contextlib.nullcontext():
+                inp = stack.enter_context(tempfile.TemporaryFile())
+                if use_stdin:
+                    inp.write(encoded)
+                    inp.seek(0)
+                mask = signal.pthread_sigmask(signal.SIG_BLOCK, SIGNALS)
+                try:
+                    if pending:
+                        return None, False, False
+                    try:
+                        # Stay in the worker's process group so its cleanup reaches all descendants.
+                        child = subprocess.Popen(
+                            cmd,
+                            cwd=os.getcwd(),
+                            env=child_environment(),
+                            stdin=inp if use_stdin else subprocess.DEVNULL,
+                            stdout=subprocess.PIPE,
+                            stderr=subprocess.PIPE,
+                            preexec_fn=lambda: signal.pthread_sigmask(signal.SIG_SETMASK, mask),
+                        )
+                    except OSError:
+                        return 127, False, True
+                finally:
+                    signal.pthread_sigmask(signal.SIG_SETMASK, mask)
+
+            proc = child
+
+            def drain():
+                for raw in iter(proc.stderr.readline, b""):
+                    line = raw.decode("utf-8", errors="replace").rstrip("\r\n")
+                    if line.strip():
+                        c.stderr.append(c.clean(line)[:4000])
+
+            reader = threading.Thread(target=drain, daemon=True)
+            reader.start()
+            if note_run:
+                def expire(proc):
+                    if proc.poll() is None:
+                        expired.set()
+                        stop(proc)
+                local_timers.append(later(HANDOVER_TIMEOUT, expire, proc))
             try:
-                # Stay in the worker's process group so its cleanup reaches all descendants.
-                started = time.monotonic()
-                child = subprocess.Popen(
-                    cmd,
-                    cwd=os.getcwd(),
-                    env=child_environment(),
-                    stdin=inp if use_stdin else subprocess.DEVNULL,
-                    stdout=subprocess.PIPE,
-                    stderr=subprocess.PIPE,
-                    preexec_fn=lambda: signal.pthread_sigmask(signal.SIG_SETMASK, mask),
-                )
-            except OSError:
-                c.emit({"type": "error", "message": "grok-adapter: cannot start cursor-agent"})
-                return 127
+                for raw in proc.stdout:
+                    c.line(raw)
+                    if not handover and not pending and c.should_handover():
+                        # All tools observed by the adapter have completed.
+                        handover = True
+                        c.stopping = True
+                        stop(proc)
+                if pending and proc.poll() is None:
+                    local_timers.append(later(STOP_GRACE, kill_if_running, proc))
+                while True:
+                    try:
+                        rc = proc.wait(timeout=1)
+                        break
+                    except subprocess.TimeoutExpired:
+                        if pending and not getattr(proc, "_grok_signal_timer", False):
+                            proc._grok_signal_timer = True
+                            local_timers.append(later(STOP_GRACE, kill_if_running, proc))
+            except BaseException:
+                if proc.poll() is None:
+                    proc.terminate()
+                try:
+                    proc.wait(timeout=5)
+                except subprocess.TimeoutExpired:
+                    proc.kill()
+                    proc.wait(timeout=5)
+                raise
+            reader.join(timeout=5)
+            proc.stdout.close()
+            if not reader.is_alive():
+                proc.stderr.close()
+            if expired.is_set():
+                rc = rc or 1
+                c.errors.append("cursor-agent hand-over note timed out")
+            return rc, handover, False
         finally:
-            signal.pthread_sigmask(signal.SIG_SETMASK, mask)
+            for t in local_timers:
+                t.cancel()
+            stack.close()
+            c.end_run()
+            # No child is active between sessions; a signal in this interval stays pending.
+            child = None
 
-        def drain():
-            for raw in iter(child.stderr.readline, b""):
-                line = raw.decode("utf-8", errors="replace").rstrip("\r\n")
-                if line.strip():
-                    c.stderr.append(c.clean(line)[:4000])
+    def successful(rc):
+        return (
+            rc == 0 and c.result is not None and not c.result.get("is_error")
+            and c.result.get("subtype") in (None, "success") and not c.errors
+        )
 
-        reader = threading.Thread(target=drain, daemon=True)
-        reader.start()
-        try:
-            for raw in child.stdout:
-                c.line(raw)
-            rc = child.wait()
-        except BaseException:
-            if child.poll() is None:
-                child.terminate()
-            try:
-                child.wait(timeout=5)
-            except subprocess.TimeoutExpired:
-                child.kill()
-                child.wait(timeout=5)
-            c.summary(started)
-            raise
-        reader.join(timeout=5)
-        child.stdout.close()
-        if not reader.is_alive():
-            child.stderr.close()
+    def reset_context(text):
+        c.chars = len(text)
+        # A single initial prompt may itself exceed the limit; do not loop without progress.
+        c.threshold = CONTEXT_LIMIT if len(text) < CONTEXT_LIMIT * 4 else len(text) / 4 + CONTEXT_LIMIT
 
-    code = c.finish(rc)
+    def interrupted():
+        sync_work()
+        c.summary(started)
+        sig = pending[0]
+        sys.stdout.flush()
+        sys.stderr.flush()
+        signal.signal(sig, signal.SIG_DFL)
+        os.kill(os.getpid(), sig)
+        return 128 + sig
+
+    handover_fallback = []
+    resume_session = [None]
+    try:
+        reset_context(prompt)
+        current, resume = prompt, None
+        while True:
+            if pending:
+                return interrupted()
+            resume_session[0] = resume
+            rc, handover, launch_failed = run(current, resume)
+            if pending:
+                return interrupted()
+            if launch_failed and resume is None and handover_fallback:
+                # The new session could not even start. Return to the previous session.
+                old_session, old_chars, old_threshold = handover_fallback.pop()
+                c.chars = old_chars
+                c.threshold = max(old_threshold, old_chars / 4) + CONTEXT_LIMIT
+                current, resume = CONTINUE_PROMPT, old_session
+                continue
+            handover_fallback.clear()
+            if launch_failed:
+                c.emit({"type": "error", "message": "grok-adapter: cannot start cursor-agent"})
+                if c.runs > 1:
+                    c.summary(started)
+                return 127
+            if not handover:
+                break
+
+            # The agent may have finished on its own just as the boundary was reached.
+            if successful(rc):
+                break
+
+            old_session = c.session or resume_session[0]
+            # Preserve an actual provider limit or authentication error received during shutdown.
+            provider_errors = [
+                d for d in [*c.errors, *c.stderr]
+                if map_error(c.clean(d)) in (LIMIT, RATE, LOGIN)
+            ]
+            if provider_errors:
+                c.errors = provider_errors
+                if rc == 0:
+                    rc = 1
+                if c.result is not None:
+                    c.result = dict(c.result, is_error=True)
+                break
+            if not old_session:
+                break
+
+            old_chars = c.chars
+            note_rc, _, note_launch_failed = run(HANDOVER_PROMPT, old_session, note_run=True)
+            if pending:
+                return interrupted()
+            note = ""
+            if not note_launch_failed and successful(note_rc):
+                result = c.result.get("result") if c.result else None
+                if isinstance(result, str):
+                    note = result
+                elif result is None:
+                    note = "".join(c.note_parts)
+            note = c.clean(note).strip()
+            # Never pass a note from a different session to a new conversation.
+            if c.session and c.session != old_session:
+                note = ""
+            if note:
+                current = prompt + "\n\n" + note + "\n\n" + CONTINUE_PROMPT
+                resume = None
+                reset_context(current)
+                handover_fallback.append((old_session, old_chars, CONTEXT_LIMIT))
+            else:
+                current = CONTINUE_PROMPT
+                resume = old_session
+                c.chars = old_chars + len(HANDOVER_PROMPT) + len(CONTINUE_PROMPT)
+                c.threshold = max(CONTEXT_LIMIT, c.chars / 4) + CONTEXT_LIMIT
+
+        if pending:
+            return interrupted()
+        final_result = c.result
+        if c.runs > 1 and final_result is not None:
+            # Only the final invocation determines whether its result text still needs emitting.
+            c.result = dict(final_result)
+            totals = c.totals()
+            if totals:
+                c.result["usage"] = totals
+            if not c.run_saw_text:
+                text = final_result.get("result")
+                if successful(rc) and isinstance(text, str) and text:
+                    c.emit({"type": "text", "data": text})
+                    c.saw_text = True
+        code = c.finish(rc)
+    except BaseException:
+        c.summary(started)
+        raise
+    finally:
+        for t in timers:
+            t.cancel()
+
+    if pending:
+        sync_work()
     c.summary(started)
     if code < 0:
         sig = -code

@@ -249,6 +249,7 @@ def main():
                 proc.kill()
                 proc.wait(timeout=5)
         print("ok: line-by-line streaming")
+        check_handover(t)
         check_workflow(t)
     print("all offline tests passed")
 
@@ -376,6 +377,340 @@ def check_frugal(t, setup, base_env, script):
                            text=True, capture_output=True, timeout=10)
         assert q.returncode == 2, (extra, q.returncode, q.stderr)
     print("ok: frugal proof notes for authors and repairs, numeric session summary")
+
+
+HANDOVER_FAKE = r'''#!/usr/bin/env python3
+import copy, json, os, signal, sys, time
+from pathlib import Path
+
+d = Path(os.environ["HANDOVER_DIR"])
+mode = os.environ["HANDOVER_MODE"]
+a = sys.argv[1:]
+expected = ["-p", "--force", "--trust", "--model", "grok-4.7-high", "--output-format", "stream-json", "--api-key-file"]
+assert a[:len(expected)] == expected, a
+rest = a[len(expected)+1:]
+resume = None
+if rest and rest[0].startswith("--resume="):
+    resume = rest.pop(0).split("=", 1)[1]
+if rest:
+    assert rest[0] == "--" and len(rest) == 2, rest
+    prompt = rest[1]
+else:
+    prompt = sys.stdin.read()
+
+log = d / "calls.jsonl"
+previous = [json.loads(x) for x in log.read_text().splitlines()] if log.exists() else []
+n = len(previous) + 1
+note_prompt = ("write a hand-over note: goal, target and claim, what is done, files, "
+               "open errors, next steps, checks already passed; nothing else")
+is_note = prompt == note_prompt
+sid = resume or ("s%d" % n)
+work = Path("progress.txt")
+with log.open("a") as f:
+    f.write(json.dumps({"n": n, "resume": resume, "prompt": prompt, "note": is_note,
+                        "sid": sid, "pid": os.getpid(),
+                        "work": work.read_text() if work.exists() else ""}) + "\n")
+
+templates = {}
+for raw in Path(os.environ["HANDOVER_FIXTURE"]).read_text().splitlines():
+    e = json.loads(raw)
+    k = e["type"] + (":" + e["subtype"] if e["type"] == "tool_call" else "")
+    templates.setdefault(k, e)
+
+def emit(k, **changes):
+    e = copy.deepcopy(templates.get(k, {"type": k}))
+    e["session_id"] = sid
+    for key, value in changes.items():
+        e[key] = value
+    print(json.dumps(e), flush=True)
+
+def tool(cid, size=None):
+    if size is None:
+        emit("tool_call:started", call_id=cid,
+             tool_call={"readToolCall": {"args": {"path": "progress.txt"}}})
+    else:
+        emit("tool_call:completed", call_id=cid,
+             tool_call={"readToolCall": {"args": {"path": "progress.txt"},
+                                         "result": {"success": {"content": "x" * size}}}})
+
+def record_usage():
+    emit("usage", usage={"inputTokens": 10*n, "outputTokens": n,
+                         "cacheReadTokens": 100*n, "cacheWriteTokens": 2})
+
+def echo():
+    emit("system", subtype="init")
+    emit("user", message={"role": "user", "content": [{"type": "text", "text": prompt}]})
+
+def finish(text):
+    emit("result", subtype="success", is_error=False, result=text,
+         usage={"inputTokens": 10*n, "outputTokens": n,
+                "cacheReadTokens": 100*n, "cacheWriteTokens": 2})
+    sys.exit(0)
+
+def wait(seconds=12):
+    end = time.time() + seconds
+    while time.time() < end:
+        time.sleep(0.05)
+    sys.exit(9)
+
+def stopped(sig, _frame):
+    if (d / "parallel-open").exists():
+        (d / "violation").write_text("stopped while a tool was running")
+    if mode == "save-on-signal":
+        with work.open("a") as f:
+            f.write("saved on SIGTERM\n")
+            f.flush()
+            os.fsync(f.fileno())
+    (d / "stopped").write_text(str(sig))
+    signal.signal(sig, signal.SIG_DFL)
+    os.kill(os.getpid(), sig)
+
+signal.signal(signal.SIGTERM, stopped)
+echo()
+
+if is_note:
+    assert resume, "hand-over must resume the old session"
+    record_usage()
+    if mode == "signal-note":
+        with work.open("a") as f:
+            f.write("work during note\n")
+        (d / "ready").touch()
+        wait()
+    if mode == "note-limit":
+        emit("result", subtype="error", is_error=True, result="You've hit your usage limit.")
+        sys.exit(3)
+    if mode == "note-failed":
+        print("hand-over failed", file=sys.stderr)
+        # Even a returned partial note must not replace the old session after a failure.
+        finish_error = {"type": "result", "subtype": "error", "is_error": True,
+                        "result": "partial note", "session_id": sid}
+        print(json.dumps(finish_error), flush=True)
+        sys.exit(4)
+    if mode == "note-empty":
+        finish("")
+    if mode == "note-whitespace":
+        finish("  \n ")
+    note = "Hand-over from " + sid + ": preserve the existing proof and check."
+    emit("assistant", message={"role": "assistant", "content": [{"type": "text", "text": note}]})
+    finish(note)
+
+with work.open("a") as f:
+    f.write("work %d\n" % n)
+record_usage()
+
+if mode == "note-limit" and n == 3:
+    assert resume == "s1"
+    print("Error: too many requests (429)", file=sys.stderr)
+    sys.exit(1)
+
+if mode == "limit" and n == 3:
+    tool("same")
+    tool("same", 20)
+    emit("result", subtype="error", is_error=True, result="You've hit your usage limit.")
+    sys.exit(3)
+
+if mode == "limit-before" and n == 1:
+    tool("same")
+    tool("same", 20)
+    emit("error", message="You've hit your usage limit.")
+    tool("large")
+    tool("large", 450000)
+    sys.exit(3)
+
+if mode in ("signal-tool", "save-on-signal") and n == 3:
+    tool("running-a")
+    tool("running-b")
+    tool("running-a", 450000)  # running-b is still active
+    (d / "ready").touch()
+    wait()
+
+if mode.startswith("note-") and n == 3:
+    assert resume == "s1", (mode, resume)
+    tool("same")
+    tool("same", 100)
+    emit("assistant", message={"role": "assistant", "content": [{"type": "text", "text": "Continued old session."}]})
+    finish("Continued old session.")
+
+if mode == "signal-note" or mode in ("signal-tool", "save-on-signal", "limit"):
+    grow = n == 1
+elif mode.startswith("note-"):
+    grow = n == 1
+else:
+    grow = n in (1, 3)
+
+if grow:
+    # Below the threshold: the echoed prompt must not cause an early hand-over.
+    tool("small")
+    tool("small", 1000)
+    time.sleep(0.05)
+    tool("same")
+    tool("parallel")
+    (d / "parallel-open").touch()
+    tool("same", 440001)
+    time.sleep(0.2)
+    work_before = work.read_text()
+    with work.open("a") as f:
+        f.write("parallel tool finished\n")
+    (d / "parallel-open").unlink()
+    tool("parallel", 10)
+    wait()
+
+emit("assistant", message={"role": "assistant", "content": [{"type": "text", "text": "Done."}]})
+finish("Done.")
+'''
+
+
+def check_handover(t):
+    root = t / "handover"
+    root.mkdir()
+    fake = root / "cursor-agent"
+    fake.write_text(HANDOVER_FAKE)
+    fake.chmod(0o755)
+    key = t / "key"
+    original = "Prove the original target.\nUnicode: λ"
+    note_prompt = ("write a hand-over note: goal, target and claim, what is done, files, "
+                   "open errors, next steps, checks already passed; nothing else")
+    continuation = "the files in the working copy are yours, go on; do not claim or start again"
+
+    def scenario(mode, interrupt=False):
+        d = root / mode
+        d.mkdir()
+        work = d / "work"
+        work.mkdir()
+        subprocess.run(["git", "init", "-q"], cwd=work, check=True, timeout=10,
+                       stdout=subprocess.PIPE, stderr=subprocess.PIPE)
+        env = dict(os.environ)
+        env.update({
+            "HANDOVER_DIR": str(d), "HANDOVER_MODE": mode,
+            "HANDOVER_FIXTURE": str(ROOT / "worker" / "grok-frugal-recorded.jsonl"),
+            "HOME": str(t / "home"),
+        })
+        cmd = [sys.executable, "-I", str(ADAPTER), "--cursor-agent", str(fake),
+               "--api-key-file", str(key), "-p", original, *TAIL]
+        before = time.monotonic()
+        proc = subprocess.Popen(cmd, cwd=work, env=env, text=True,
+                                stdout=subprocess.PIPE, stderr=subprocess.PIPE,
+                                start_new_session=True)
+        try:
+            if interrupt:
+                deadline = time.monotonic() + 10
+                while not (d / "ready").exists() and proc.poll() is None and time.monotonic() < deadline:
+                    time.sleep(0.05)
+                assert (d / "ready").exists(), mode
+                # Allow the adapter to read the stream before interrupting it.
+                time.sleep(0.1)
+                proc.send_signal(signal.SIGTERM)
+            out, err = proc.communicate(timeout=20)
+        finally:
+            if proc.poll() is None:
+                os.killpg(proc.pid, signal.SIGKILL)
+                proc.communicate(timeout=5)
+            else:
+                try:
+                    os.killpg(proc.pid, signal.SIGKILL)
+                except ProcessLookupError:
+                    pass
+        after = time.monotonic()
+        calls = [json.loads(x) for x in (d / "calls.jsonl").read_text().splitlines()]
+        events = [json.loads(x) for x in out.splitlines()]
+        types = [e["type"] for e in events]
+        detail = (mode, proc.returncode, out, err, [{k: v for k, v in c.items() if k != "prompt"} for c in calls])
+        assert not (d / "violation").exists(), detail
+        assert (d / "parallel-open").exists() is False, detail
+        assert types.count("available_commands") == 1 and types.count("session_started") == 1, detail
+        summaries = [x for x in err.splitlines() if x.startswith("grok-adapter summary:")]
+        assert len(summaries) == 1, detail
+        m = re.fullmatch(r"grok-adapter summary: tool_calls=(\d+) new/cached/out=(\d+)/(\d+)/(\d+) minutes=(\d+\.\d+)", summaries[0])
+        assert m, detail
+        ns = [c["n"] for c in calls]
+        counts = tuple(int(m.group(i)) for i in range(1, 5))
+        assert counts[1:] == (sum(10*n + 2 for n in ns), sum(100*n for n in ns), sum(ns)), (counts, detail)
+        assert 0 <= float(m.group(5)) <= (after-before)/60 + 0.01, detail
+        forwarded_calls = sum(e["type"] == "tool_call" for e in events)
+        assert counts[0] == forwarded_calls, (counts, detail)
+        saved = (work / "progress.txt").read_text()
+        for c in calls:
+            if not c["note"]:
+                assert "work %d\n" % c["n"] in saved, detail
+        assert calls[0]["prompt"] == original and calls[0]["resume"] is None, detail
+        assert "Hand-over from" not in out and KEY not in out + err, detail
+        for c in calls:
+            try:
+                os.kill(c["pid"], 0)
+            except ProcessLookupError:
+                pass
+            else:
+                # A terminated orphan could briefly remain a zombie.
+                statpath = Path("/proc/%d/stat" % c["pid"])
+                try:
+                    state = statpath.read_text().rsplit(")", 1)[1].split()[0]
+                except FileNotFoundError:
+                    state = "Z"
+                assert state == "Z", (c["pid"], state, detail)
+        return proc.returncode, out, err, calls, events, saved, counts, detail
+
+    code, out, err, calls, events, saved, counts, detail = scenario("normal")
+    assert code == 0, detail
+    assert len(calls) == 5, detail
+    assert [c["resume"] for c in calls] == [None, "s1", None, "s3", None], detail
+    assert calls[1]["prompt"] == note_prompt and calls[3]["prompt"] == note_prompt, detail
+    for index, sid in ((2, "s1"), (4, "s3")):
+        expected = (original + "\n\nHand-over from " + sid
+                    + ": preserve the existing proof and check.\n\n" + continuation)
+        assert calls[index]["prompt"] == expected, detail
+    assert saved.count("parallel tool finished\n") == 2, detail
+    assert [e["type"] for e in events].count("end") == 1 and events[-1]["type"] == "end", detail
+    assert not any(e["type"] == "error" for e in events), detail
+    assert counts[0] == 6, detail
+    assert events[-1]["usage"] == {
+        "input_tokens": sum(10*n for n in range(1, 6)),
+        "output_tokens": sum(range(1, 6)),
+        "cache_read_input_tokens": sum(100*n for n in range(1, 6)),
+        "cache_creation_input_tokens": 10,
+    }, detail
+    r, rendered = render(out)
+    rendered += r.finish(code)
+    assert r._grok_completed and not r.terminal_failure_text, detail
+    print("ok: repeated hand-over at idle boundaries, one worker run, summed usage")
+
+    for mode in ("note-failed", "note-empty", "note-whitespace"):
+        code, out, err, calls, events, saved, counts, detail = scenario(mode)
+        assert code == 0, detail
+        assert len(calls) == 3, detail
+        assert calls[1]["resume"] == calls[2]["resume"] == "s1", detail
+        assert calls[2]["prompt"] == continuation and not calls[2]["note"], detail
+        assert "work 1\n" in calls[2]["work"], detail
+        assert [e["type"] for e in events].count("end") == 1, detail
+        assert not any(e["type"] == "error" for e in events), detail
+        r, rendered = render(out)
+        rendered += r.finish(code)
+        assert r._grok_completed and not r.terminal_failure_text, detail
+    print("ok: failed or empty hand-over note resumes the old session")
+
+    for mode, length, exit_code, message in (
+        ("limit-before", 1, 3, "You have hit your usage limit."),
+        ("limit", 3, 3, "You have hit your usage limit."),
+        ("note-limit", 3, 1, "You\u2019ve hit the rate limit for your plan."),
+    ):
+        code, out, err, calls, events, saved, counts, detail = scenario(mode)
+        assert code == exit_code and len(calls) == length, detail
+        errors = [e for e in events if e["type"] == "error"]
+        assert errors == [{"type": "error", "message": message}], detail
+        assert not any(e["type"] == "end" for e in events), detail
+        r, rendered = render(out)
+        assert r.terminal_failure_text == message, detail
+    print("ok: usage and rate limits end the combined run with the mapped error")
+
+    for mode in ("signal-tool", "save-on-signal", "signal-note"):
+        code, out, err, calls, events, saved, counts, detail = scenario(mode, interrupt=True)
+        assert code == -signal.SIGTERM, detail
+        assert len(calls) == (2 if mode == "signal-note" else 3), detail
+        assert (root / mode / "stopped").read_text() == str(int(signal.SIGTERM)), detail
+        assert "work 1\n" in saved and "parallel tool finished\n" in saved, detail
+        if mode == "save-on-signal":
+            assert saved.endswith("saved on SIGTERM\n"), detail
+        assert not any(e["type"] in ("end", "error") for e in events), detail
+    print("ok: SIGTERM during work or hand-over preserves files and starts no further session")
 
 
 def check_workflow(t):
