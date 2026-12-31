@@ -257,8 +257,7 @@ def main():
 def check_frugal(t, setup, base_env, script):
     expected_note = (
         "Every call resends this whole conversation, so calls are what costs. Aim at 70 calls for the whole task. "
-        "1. Before the first line of Lean, read what you need in few calls: several files or searches in ONE shell command, "
-        "only the needed lines (rg -n -m, sed -n), never a whole large file. "
+        "1. Reading budget: at most 25 reading or search calls before your first complete draft and 60 in the whole task; in every answer at most 4 calls; every search limited to the needed lines (rg -n -m 20), every read to at most 120 lines. Pick the target from the first list you see that fits; do not survey the project. Look up a name only when you are about to use it. "
         "2. Think the proof through and write complete files, not one lemma per call. "
         "3. After a build read ALL errors, think about all of them, and correct all of them together; put the edits and the next build into ONE shell command "
         "(a small script for the edits, then lake build ... 2>&1 | tail -n 60). "
@@ -306,7 +305,7 @@ def check_frugal(t, setup, base_env, script):
         after = time.monotonic()
         summaries = [l for l in p.stderr.splitlines() if l.startswith("grok-adapter summary:")]
         assert len(summaries) == 1, (p.stdout, p.stderr)
-        m = re.fullmatch(r"grok-adapter summary: tool_calls=(\d+) new/cached/out=(\d+)/(\d+)/(\d+) minutes=(\d+\.\d+)", summaries[0])
+        m = re.fullmatch(r"grok-adapter summary: tool_calls=(\d+) new/cached/out=(\d+)/(\d+)/(\d+) minutes=(\d+\.\d+) rounds=(\d+) reading_calls=(\d+) calls_before_first_edit=(\d+) conversation_tokens=(\d+)", summaries[0])
         assert m, summaries
         assert 0 <= float(m.group(5)) <= (after - before) / 60 + 0.01, summaries
         # Other diagnostics are allowed only for existing failures; this successful summary contains no content.
@@ -324,6 +323,10 @@ def check_frugal(t, setup, base_env, script):
     assert json.loads(capture.read_text())["prompt"] == "author prompt\n\n" + expected_note
     assert p.stderr.strip() == summary, p.stderr
     assert counts == (3, 11 + 7 + 13 + 2 + 17 + 1, 200 + 300 + 400, 5 + 19), counts
+    extra = re.search(r" rounds=(\d+) reading_calls=(\d+) calls_before_first_edit=(\d+) conversation_tokens=(\d+)$", summary)
+    # read, shell, grep: three rounds; read and grep are reading calls; no edit, so all three come before the first edit.
+    assert extra and tuple(int(v) for v in extra.groups()[:3]) == (3, 2, 3), summary
+    assert int(extra.group(4)) > 0, summary
 
     repair = configured("fix")
     assert repair[-3:] == ["--worker-notes", "--proof-notes", expected_note], repair
@@ -621,7 +624,7 @@ def check_handover(t):
         assert types.count("available_commands") == 1 and types.count("session_started") == 1, detail
         summaries = [x for x in err.splitlines() if x.startswith("grok-adapter summary:")]
         assert len(summaries) == 1, detail
-        m = re.fullmatch(r"grok-adapter summary: tool_calls=(\d+) new/cached/out=(\d+)/(\d+)/(\d+) minutes=(\d+\.\d+)", summaries[0])
+        m = re.fullmatch(r"grok-adapter summary: tool_calls=(\d+) new/cached/out=(\d+)/(\d+)/(\d+) minutes=(\d+\.\d+) rounds=(\d+) reading_calls=(\d+) calls_before_first_edit=(\d+) conversation_tokens=(\d+)", summaries[0])
         assert m, detail
         ns = [c["n"] for c in calls]
         counts = tuple(int(m.group(i)) for i in range(1, 5))

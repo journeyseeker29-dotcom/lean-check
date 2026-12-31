@@ -246,6 +246,45 @@ class Converter:
         self.anonymous_tools = 0
         self.stream_usage = []
         self.result_usage = []
+        self.conversation_chars = 0
+        self.counted = set()
+        self.open_calls = set()
+        self.open_anonymous = 0
+        self.rounds = 0
+        self.reading_calls = 0
+        self.calls_before_edit = 0
+        self.seen_edit = False
+
+    def count_call(self, event):
+        # One count per call: its "started" event, or its "completed" event when no start was seen.
+        cid = event.get("call_id")
+        subtype = event.get("subtype")
+        if subtype not in ("started", "completed"):
+            return
+        if isinstance(cid, (str, int)):
+            if str(cid) in self.counted:
+                if subtype == "completed":
+                    self.open_calls.discard(str(cid))
+                return
+            self.counted.add(str(cid))
+            if subtype == "started":
+                self.open_calls.add(str(cid))
+        elif subtype == "completed" and self.open_anonymous:
+            self.open_anonymous -= 1
+            return
+        elif subtype == "started":
+            self.open_anonymous += 1
+        # A round is one moment with tool calls: calls that start while an earlier call is still open
+        # belong to the same round.
+        if len(self.open_calls) + self.open_anonymous <= (1 if subtype == "started" or not isinstance(cid, (str, int)) else 0):
+            self.rounds += 1
+        name = self.tool(event)[0]
+        if name in ("read", "grep", "glob", "search", "sem_search", "ls"):
+            self.reading_calls += 1
+        if name in ("edit", "write", "multi_edit", "delete", "apply_patch", "edit_file", "write_file"):
+            self.seen_edit = True
+        elif not self.seen_edit:
+            self.calls_before_edit += 1
 
     def clean(self, v):
         if isinstance(v, str):
@@ -333,6 +372,7 @@ class Converter:
         elif kind == "tool_call":
             name, args, result = self.tool(e)
             cid = e.get("call_id")
+            self.count_call(e)
             if e.get("subtype") in ("started", "completed"):
                 if isinstance(cid, (str, int)):
                     self.tool_ids.add(str(cid))
@@ -382,7 +422,9 @@ class Converter:
         out = total("output_tokens")
         calls = len(self.tool_ids) + self.anonymous_tools
         minutes = max(0.0, time.monotonic() - started) / 60
-        print(f"grok-adapter summary: tool_calls={calls} new/cached/out={new}/{cached}/{out} minutes={minutes:.2f}",
+        print(f"grok-adapter summary: tool_calls={calls} new/cached/out={new}/{cached}/{out} minutes={minutes:.2f}"
+              f" rounds={self.rounds} reading_calls={self.reading_calls}"
+              f" calls_before_first_edit={self.calls_before_edit} conversation_tokens={self.conversation_chars // 4}",
               file=sys.stderr, flush=True)
 
     def finish(self, rc):
@@ -567,6 +609,7 @@ class RunConverter(Converter):
         return out
 
     def summary(self, started):
+        self.conversation_chars = self.chars
         current_stream, current_result = self.stream_usage, self.result_usage
         current_ids, current_anon = self.tool_ids, self.anonymous_tools
         self.stream_usage = list(self.saved_usage) + list(current_stream or current_result)
