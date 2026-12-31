@@ -39,6 +39,99 @@ sys.exit(p.wait())
 '''
 
 
+def shape(v, depth=0):
+    """Key names and lengths/numeric values only; never string contents."""
+    if isinstance(v, dict):
+        if depth > 6:
+            return "{...%d keys}" % len(v)
+        return "{" + ", ".join("%s: %s" % (k, shape(x, depth + 1)) for k, x in v.items()) + "}"
+    if isinstance(v, list):
+        if not v:
+            return "[]"
+        kinds = sorted({type(x).__name__ for x in v})
+        inner = shape(v[0], depth + 1) if isinstance(v[0], (dict, list)) else "/".join(kinds)
+        chars = sum(len(x) for x in v if isinstance(x, str))
+        return "[%d items %s%s]" % (len(v), inner, " str_chars=%d" % chars if chars else "")
+    if isinstance(v, str):
+        return "str(%d)" % len(v)
+    if isinstance(v, bool) or v is None:
+        return repr(v)
+    if isinstance(v, (int, float)):
+        return repr(v)
+    return type(v).__name__
+
+
+def tool_parts(e):
+    tc = e.get("tool_call")
+    if not isinstance(tc, dict):
+        return None, {}
+    inner = tc.get("tool")
+    if isinstance(inner, dict) and isinstance(inner.get("case"), str):
+        return inner["case"], inner.get("value") if isinstance(inner.get("value"), dict) else {}
+    for k, v in tc.items():
+        if k.endswith("ToolCall") and isinstance(v, dict):
+            return k, v
+    return "unknown", {}
+
+
+def home_files():
+    home = Path(os.path.expanduser("~"))
+    found = {}
+    for base in (home,):
+        for root, dirs, files in os.walk(base):
+            dirs[:] = [x for x in dirs if x not in ("versions", ".git", "work", "lean-check", "node_modules")]
+            for f in files:
+                fp = Path(root) / f
+                try:
+                    st = fp.stat()
+                except OSError:
+                    continue
+                found[str(fp.relative_to(home))] = (st.st_size, st.st_mtime)
+    return found
+
+
+def report_shapes(d, key, before, after):
+    print("--- first completed event of every tool kind: key names and lengths (no contents) ---")
+    seen = set()
+    kinds = {}
+    shell_args = []
+    others = {}
+    for f in sorted(d.glob("out-*.jsonl"), key=lambda x: int(x.stem.split("-")[1])):
+        for raw in f.read_text(errors="replace").splitlines():
+            try:
+                e = json.loads(raw)
+            except ValueError:
+                continue
+            if not isinstance(e, dict):
+                continue
+            t = "%s/%s" % (e.get("type"), e.get("subtype"))
+            others[t] = others.get(t, 0) + 1
+            if e.get("type") != "tool_call":
+                continue
+            name, data = tool_parts(e)
+            kinds[(name, e.get("subtype"))] = kinds.get((name, e.get("subtype")), 0) + 1
+            if name and "shell" in name.lower() and isinstance(data.get("args"), dict):
+                names = sorted(data["args"].keys())
+                if names not in shell_args:
+                    shell_args.append(names)
+            if e.get("subtype") != "completed" or name in seen:
+                continue
+            seen.add(name)
+            print("tool %s: event keys=%s; tool_call keys=%s" % (name, sorted(e.keys()), sorted((e.get("tool_call") or {}).keys())))
+            print("   data: " + safe(shape(data), key)[:3000])
+    print("tool kinds seen (name, subtype): count:", ", ".join("%s/%s: %d" % (k[0], k[1], v) for k, v in sorted(kinds.items(), key=str)))
+    print("shell tool argument names:", shell_args if shell_args else "no shell call seen")
+    print("event types seen:", ", ".join("%s: %d" % kv for kv in sorted(others.items())))
+    print("--- files under the home of cursor-agent, new or changed during the run (names and sizes) ---")
+    n = 0
+    for name in sorted(after):
+        if before.get(name) != after[name]:
+            n += 1
+            if n <= 80:
+                print("%s: %d bytes%s" % (safe(name, key), after[name][0], "" if name not in before else " (changed, was %d)" % before[name][0]))
+    print("home files new or changed:", n)
+
+
 def safe(text, key):
     text = text.replace(key, "***") if key else text
     text = EMAIL.sub("***", text)
@@ -79,9 +172,13 @@ def main():
             "2. Write A.txt containing exactly two lines: the first line of file1-alpha.txt, then the first line of file3-charlie.txt.\n"
             "3. Then read file4-delta.txt, file5-echo.txt and file6-foxtrot.txt completely.\n"
             "4. Then write B.txt containing exactly three lines: the full content of A.txt (its two lines), then the first line of file6-foxtrot.txt.\n"
-            "5. Reply with the single word done.\n"
+            "5. Use the grep tool to search for the text 'lazy dog 70' in file2-bravo.txt.\n"
+            "6. Use the glob tool to list the files matching file*.txt.\n"
+            "7. Use the shell tool to run: wc -l file5-echo.txt\n"
+            "8. Reply with the single word done.\n"
             "Never start a command in the background."
         )
+        before_home = home_files()
         env = dict(os.environ, HANDOVER_LIVE_DIR=str(d), GROK_TEST_HANDOVER_TOKENS="25000", XAI_API_KEY="unused-plan-key")
         cmd = [
             sys.executable, "-I", str(ROOT / "worker" / "grok-adapter.py"),
@@ -149,6 +246,10 @@ def main():
             print("B.txt content:", safe(b, key)[:500])
         print("files in work dir:", ", ".join(sorted(x.name for x in work.iterdir())))
         ok = rc == 0 and handover and norm(a) == want_a and norm(b) == want_b
+        try:
+            report_shapes(d, key, before_home, home_files())
+        except Exception as ex:
+            print("shape report failed:", type(ex).__name__)
         print("live hand-over test:", "passed" if ok else "failed")
         return 0 if ok else 1
 
