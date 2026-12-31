@@ -12,7 +12,7 @@ REPO_RE = re.compile(r"^[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+$")
 SHA_RE = re.compile(r"^[0-9a-f]{40}$")
 ITEM_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9 ._§()/-]{0,200}$")
 HEADS = ("exists", "generality", "api", "placement", "proof", "doc", "naming")
-LINE_RE = re.compile(r"^([1-7])\. (exists|generality|api|placement|proof|doc|naming): (\S.*)$")
+LINE_RE = re.compile(r"^[*_`>#\-\s]*([1-7])[.):]\s*[*_`]*\s*(exists|generality|api|placement|proof|doc|naming)\s*[*_`]*\s*[:\-\u2013\u2014]\s*(.+)$", re.I)
 
 
 def fail(msg):
@@ -30,27 +30,26 @@ def validate(repo, sha, item):
     return ""
 
 
-FINDING_RE = re.compile(r"^FINDING\s+\d+\s+\[(exists|generality|api|placement|proof|doc|naming)\]")
+FINDING_RE = re.compile(r"FINDING\s+\d+\s+\[(exists|generality|api|placement|proof|doc|naming)\]", re.I)
 
 
 def from_findings(text):
     """Turn the reader's own report form into the seven answers."""
     lines = [ln.strip() for ln in text.splitlines() if ln.strip()]
-    if lines == ["NO FINDINGS"] or (lines and lines[-1] == "NO FINDINGS" and not any(FINDING_RE.match(ln) for ln in lines)):
-        if any(FINDING_RE.match(ln) for ln in lines):
-            return None
+    plain = [re.sub(r"[*_`>#\-]", "", ln).strip() for ln in lines]
+    if any(x.upper() == "NO FINDINGS" for x in plain) and not any(FINDING_RE.search(ln) for ln in lines):
         return [f"{i}. {h}: PASS - no finding" for i, h in enumerate(HEADS, 1)]
     buckets = {h: [] for h in HEADS}
     current = None
     saw = False
     for ln in lines:
-        m = FINDING_RE.match(ln)
+        m = FINDING_RE.search(ln)
         if m:
             saw = True
-            current = m.group(1)
+            current = m.group(1).lower()
             continue
-        if current and ln.startswith("what:"):
-            buckets[current].append(ln[5:].strip())
+        if current and re.sub(r"^[*_`\-\s]+", "", ln).lower().startswith("what:"):
+            buckets[current].append(re.sub(r"^.*?what:\s*", "", ln, flags=re.I).strip())
             current = None
     if not saw:
         return None
@@ -70,7 +69,7 @@ def seven(text):
         m = LINE_RE.fullmatch(line)
         if not m:
             continue
-        n, head, rest = m.group(1), m.group(2), m.group(3).strip()
+        n, head, rest = m.group(1), m.group(2).lower(), m.group(3).strip().strip("*`")
         if HEADS[int(n) - 1] != head:
             continue
         if n in found:
