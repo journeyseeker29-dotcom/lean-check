@@ -398,12 +398,20 @@ refill() { echo x >> "$RUNNER_TEMP/refilled"; c=$(wc -l < "$RUNNER_TEMP/refilled
         assert q.returncode == 0, (q.stdout, q.stderr)
         return [json.loads(line) for line in rounds.read_text().splitlines()]
 
+    def without_key_path(cmd):
+        # Each test run has its own RUNNER_TEMP; every other argument must be identical.
+        result = list(shlex.split(cmd) if isinstance(cmd, str) else cmd)
+        i = result.index("--api-key-file") + 1
+        assert result[i].endswith("/tc-grok-auth/key"), result[i]
+        result[i] = "tc-grok-auth/key"
+        return result
+
     records = switched("roadmap")
     assert [(r["area"], r["kind"]) for r in records] == [("any1", "roadmap"), ("fix1", "fix"), ("fix2", "fix")], records
-    assert shlex.split(records[0]["cmd"]) == author, records
+    assert without_key_path(records[0]["cmd"]) == without_key_path(author), records
     for record in records[1:]:
         switched_cmd = shlex.split(record["cmd"])
-        assert switched_cmd == repair, switched_cmd
+        assert without_key_path(switched_cmd) == without_key_path(repair), switched_cmd
         assert switched_cmd.count("--worker-notes") == 1, switched_cmd
         p, _, _ = session(switched_cmd, stream, ("--prompt-file", str(pf)), str(key))
         assert p.returncode == 0, (p.stdout, p.stderr)
@@ -411,7 +419,7 @@ refill() { echo x >> "$RUNNER_TEMP/refilled"; c=$(wc -l < "$RUNNER_TEMP/refilled
         assert switched_prompt == repair_prompt, switched_prompt
         assert repair_budget in switched_prompt and "Aim at 70 calls" not in switched_prompt, switched_prompt
     direct = switched("fix")
-    assert direct and all(r["kind"] == "fix" and r["cmd"] == records[1]["cmd"] for r in direct), direct
+    assert direct and all(r["kind"] == "fix" and without_key_path(r["cmd"]) == without_key_path(records[1]["cmd"]) for r in direct), direct
     other_engine = switched("roadmap", "claude")
     assert [r["kind"] for r in other_engine] == ["roadmap", "fix", "fix"], other_engine
     assert all(r["cmd"] is None for r in other_engine), other_engine
