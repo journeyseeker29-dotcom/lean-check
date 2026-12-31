@@ -417,7 +417,10 @@ jobs:
           PY
             unset GROK_BUILD_KEY CLAUDE_CODE_OAUTH_TOKEN
             export XAI_API_KEY=unused-plan-key
-            TAUCETI_GROK_CMD="$(python3 -I -c 'import os, shlex; print(shlex.join(["python3", "-I", "/usr/local/lib/tc-grok-adapter.py", "--cursor-agent", "/usr/local/bin/cursor-agent", "--api-key-file", os.path.join(os.environ["RUNNER_TEMP"], "tc-grok-auth", "key")] + (["--worker-notes"] if os.environ.get("KIND") == "fix" else [])))')"
+            # Grok engine only (this block): authors when KIND is not fix; repairs get the same notes after their own.
+            TC_GROK_PROOF_NOTES='Every call resends this whole conversation, so calls are what costs. Aim at 70 calls for the whole task. 1. Before the first line of Lean, read what you need in few calls: several files or searches in ONE shell command, only the needed lines (rg -n -m, sed -n), never a whole large file. 2. Think the proof through and write complete files, not one lemma per call. 3. After a build read ALL errors, think about all of them, and correct all of them together; put the edits and the next build into ONE shell command (a small script for the edits, then lake build ... 2>&1 | tail -n 60). Never build after a single small change while other errors are known. 4. Never start a build while one is running, and never kill one to restart it with a small change. 5. If the same error survives three corrections, stop editing: print the goal once, think, choose another route. 6. No call only to look at the state, to wait briefly or to re-read what you have just written. Quality, checks and the rules above stay exactly as they are.'
+            TAUCETI_GROK_CMD="$(TC_GROK_PROOF_NOTES="$TC_GROK_PROOF_NOTES" python3 -I -c 'import os, shlex; print(shlex.join(["python3", "-I", "/usr/local/lib/tc-grok-adapter.py", "--cursor-agent", "/usr/local/bin/cursor-agent", "--api-key-file", os.path.join(os.environ["RUNNER_TEMP"], "tc-grok-auth", "key")] + (["--worker-notes"] if os.environ.get("KIND") == "fix" else []) + ["--proof-notes", os.environ["TC_GROK_PROOF_NOTES"]]))')"
+            unset TC_GROK_PROOF_NOTES
             export TAUCETI_GROK_CMD
             MODEL=grok-4.7
           fi
@@ -457,6 +460,7 @@ jobs:
           import json, os, re, signal, sys, time
 
           PARENT, API = sys.argv[1], sys.argv[2:3] == ["api"]
+          GROK = sys.argv[3:4] == ["grok"]
           HOME = os.path.expanduser("~")
           LOGS = os.path.join(HOME, ".local/share/tauceti/logs")
           USAGE = os.path.join(HOME, ".local/state/tauceti/budget/usage")
@@ -568,6 +572,10 @@ jobs:
                       self.say(f"result: {e.get('subtype', '?')}; turns={e.get('num_turns', '?')}" + (f"; cost=${cost:.2f}" if isinstance(cost, (int, float)) else ""))
 
               def line(self, text):
+                  if GROK and re.fullmatch(r"grok-adapter summary: tool_calls=[0-9]+ new/cached/out=[0-9]+/[0-9]+/[0-9]+ minutes=[0-9]+[.][0-9]+", text.strip()):
+                      self.flush(True)
+                      self.say(text.strip())
+                      return
                   m = HEAD.match(text)
                   if m:
                       self.flush(True)
@@ -673,7 +681,12 @@ jobs:
                       pass
           os._exit(0)
           PY
-          nice -n 5 env -i HOME="$HOME" PATH="$PATH" python3 -I "$RUNNER_TEMP/follow.py" $$ "${BILLING:-}" 2>/dev/null &
+          if [ "${ENGINE:-claude}" = grok ]; then
+            nice -n 5 env -i HOME="$HOME" PATH="$PATH" python3 -I "$RUNNER_TEMP/follow.py" $$ "${BILLING:-}" grok 2>/dev/null &
+          else
+            nice -n 5 env -i HOME="$HOME" PATH="$PATH" python3 -I "$RUNNER_TEMP/follow.py" $$ "${BILLING:-}" 2>/dev/null &
+          fi
+          # Every 15 s: lowest free memory, highest load, lowest free disk. Every 5 min: a short status file in the private
           # Every 15 s: lowest free memory, highest load, lowest free disk. Every 5 min: a short status file in the private
           # report repository (branch live, no log text), so that a machine that hangs or runs full is seen from outside.
           ( m=99999999; l=0; d=99999999; n=0; sha=; f="$RUNNER_TEMP/live.txt"; u="repos/journeyseeker29-dotcom/tc-run-reports/contents/live/$GITHUB_RUN_ID.txt"
