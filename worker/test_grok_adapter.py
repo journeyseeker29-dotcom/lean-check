@@ -381,8 +381,8 @@ lanetmp() { :; }
 seedstore() { :; }
 du() { :; }
 df() { echo 100000; }
-refilled=0
-refill() { refilled=$((refilled + 1)); if [ "$refilled" -le 2 ]; then echo "$refilled"; fi; }
+# refill runs in a command substitution, so keep its counter in a file.
+refill() { echo x >> "$RUNNER_TEMP/refilled"; c=$(wc -l < "$RUNNER_TEMP/refilled"); if [ "$c" -le 2 ]; then echo "$c"; fi; }
 """
     mocks += "round() { python3 -I -c " + shlex.quote(capture_round) + ' "$1"; }\n'
 
