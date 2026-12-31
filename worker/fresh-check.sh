@@ -48,7 +48,11 @@ go_on() {  # <why> [<detail>]: the one line for the author when there is no chec
   [ -z "$store" ] || [ -z "$key" ] || { echo "none $(date -u +%H:%M:%SZ) $(( $(date +%s) - t0 )) s: $(printf '%s' "$1${2:+: $2}" | clean) machine $mlines+$((mall - mlines)) check version $VERSION" > "$store/$key.status"; } 2>/dev/null
   exit 0
 }
-trap 'go_on "stopped"' HUP INT TERM
+left_early() {  # ended before its request was written: nothing is waiting, a later call starts the check
+  [ -z "${mine:-}" ] || [ -z "$store" ] || [ -z "$key" ] || rm -f "$store/$key.status" 2>/dev/null
+  exit 0
+}
+trap 'left_early' HUP INT TERM
 [ -n "$here" ] || go_on "its own folder was not found"
 prompt="$here/fresh-check-prompt.txt"; [ -s "$prompt" ] || go_on "its instructions are missing"
 G() { timeout 60 git --no-optional-locks -c core.fsmonitor=false "$@"; }
@@ -60,7 +64,19 @@ printf '%s' "$base" | grep -Eq '^[0-9a-f]{40,64}$' || go_on "no base commit"
 mark=$(printf '%s' "${TAUCETI_TARGET_MARKER:-}" | head -1 | tr -cd '[:print:]' | cut -c1-400)
 key=$(printf '%s\n%s\n%s' "$mark" "$top" "$base" | sha1sum | cut -c1-16)
 store="$here/check"; mkdir -p "$store" 2>/dev/null || { store=; go_on "its folder cannot be written"; }
+asked=; left=; mine=
+status_word() { head -c 20 "$store/$key.status" 2>/dev/null | cut -d' ' -f1; }
 if [ -e "$store/$key.status" ]; then
+  sw=$(status_word)
+  if [ "$sw" = waiting ] || [ "$sw" = begun ]; then
+    # the call that asked was ended before the answer (its shell call ended or left it): this call attaches to the
+    # request that is still there and waits for its answer; it starts no second session
+    asked=1
+    if [ -e "$store/req/$key" ] || [ -e "$store/run/$key" ] || [ -e "$store/ans/$key" ]; then left=1
+    else rm -f "$store/$key.status"; asked=; fi   # ended before the request was written: start the check now
+  fi
+fi
+if [ -z "$asked" ] && [ -e "$store/$key.status" ]; then
   if [ -s "$store/$key.out" ]; then
     echo "fresh-check: this target has been checked already; the check runs once. The answer it gave:"; [ ! -s "$store/$key.mach" ] || cat "$store/$key.mach"; cat "$store/$key.out"
     echo "fresh-check: go on: fix what is right, then verify and file the pull request as your prompt says."
@@ -72,10 +88,14 @@ if [ -e "$store/$key.status" ]; then
   fi
   exit 0
 fi
-echo "begun $(date -u +%H:%M:%SZ)" > "$store/$key.status" 2>/dev/null || { store=; go_on "its folder cannot be written"; }
+if [ -z "$left" ]; then
+  echo "begun $(date -u +%H:%M:%SZ)" > "$store/$key.status" 2>/dev/null || { store=; go_on "its folder cannot be written"; }
+  mine=1
+fi
 w=$(mktemp -d "${TMPDIR:-/tmp}/fresh-check.XXXXXX") || go_on "no temporary folder"
-trap 'rm -rf "$w"; go_on "stopped"' HUP INT TERM
+trap 'rm -rf "$w"; left_early' HUP INT TERM
 # the finished change: tracked Lean files against the base (committed or not), and new Lean files in full
+if [ -z "$left" ]; then
 { G diff --no-color --no-renames --no-ext-diff "$base" -- '*.lean'
   G ls-files --others --exclude-standard -z -- '*.lean' | while IFS= read -r -d '' f; do
     case "$f" in .*|*/.*) continue ;; esac
@@ -86,16 +106,21 @@ trap 'rm -rf "$w"; go_on "stopped"' HUP INT TERM
 size=$(wc -c < "$w/change.diff" | tr -d ' ')
 [ "${size:-0}" -gt 0 ] || { rm -rf "$w"; go_on "it found no changed Lean file in this checkout"; }
 [ "$size" -le "$BIG" ] || { rm -rf "$w"; go_on "the change is larger than $((BIG / 1000)) kB"; }
+fi
 # the part without AI: a program that reads the change and the sources (text only); never in the way of the rest
 mach=; m0=$(date +%s)
-if [ -s "$here/machine-check.py" ] && command -v python3 >/dev/null 2>&1; then
+if [ -n "$left" ]; then
+  :   # attached to the request of the earlier call: its machine lines are kept in $store/$key.mach
+elif [ -s "$here/machine-check.py" ] && command -v python3 >/dev/null 2>&1; then
   mach=$( ( ulimit -v 4000000 2>/dev/null; timeout --signal=TERM --kill-after=10 120 python3 -I -X utf8 "$here/machine-check.py" "$w/change.diff" "$top" ) 2>/dev/null \
     | tr -d '\000-\010\013-\037\177' | sed -E 's/sk-ant-[A-Za-z0-9_-]+/***/g' | head -c 30000 ) || mach=
 fi
 # the author gets the sure lines; lines with "?" (places to judge) are not printed by the program unless asked
 sure=$(printf '%s\n' "$mach" | grep -E '^M[0-9]+ \[[a-z]+\] [^?]'); mall=$(printf '%s\n' "$mach" | grep -c '^M[0-9]')
 mlines=$(printf '%s\n' "$sure" | grep -c '^M[0-9]')
-if [ "$mlines" -gt 0 ]; then
+if [ -n "$left" ]; then
+  [ ! -s "$store/$key.mach" ] || cat "$store/$key.mach"
+elif [ "$mlines" -gt 0 ]; then
   { echo "fresh-check: machine part (a program, no AI, $(( $(date +%s) - m0 )) s): $mlines place(s) that reviewers object to:"; printf '%s\n' "$sure"; echo; } | tee "$store/$key.mach" 2>/dev/null
 else echo "fresh-check: machine part (a program, no AI, $(( $(date +%s) - m0 )) s): no lines for the author"; fi
 { cat "$prompt"; echo
@@ -108,13 +133,26 @@ else echo "fresh-check: machine part (a program, no AI, $(( $(date +%s) - m0 )) 
 added=$(grep -c '^+' "$w/change.diff")
 # The second session is started outside this session, by the workflow step (see the header): is its starter there?
 alive() { local n; n=$(head -c 20 "$store/loop/alive" 2>/dev/null | tr -cd '0-9'); [ -n "$n" ] && [ $(( $(date +%s) - n )) -le "$1" ]; }
-alive 90 || { rm -rf "$w"; go_on "the starter of the second session is not running on this machine"; }
+[ -n "$left" ] || alive 90 || { rm -rf "$w"; go_on "the starter of the second session is not running on this machine"; }
 # the request: two files, visible to the loop all at once (a folder that is renamed into place)
 r="$store/req/.$key.$$"
-{ mkdir -p "$store/req" && rm -rf "$r" && mkdir "$r" && cp "$w/prompt.txt" "$r/prompt.txt" && pwd -P > "$r/dir.txt" && mv "$r" "$store/req/$key"; } 2>/dev/null \
-  || { rm -rf "$w" "$r"; go_on "the request could not be written"; }
-rm -rf "$w"; trap 'go_on "stopped"' HUP INT TERM
-echo "fresh-check: a second reader looks at the change ($added added lines; up to $((LIMIT / 60 + 2)) minutes) ..."
+[ -n "$left" ] || { { mkdir -p "$store/req" && rm -rf "$r" && mkdir "$r" && cp "$w/prompt.txt" "$r/prompt.txt" && pwd -P > "$r/dir.txt" && mv "$r" "$store/req/$key"; } 2>/dev/null \
+  || { rm -rf "$w" "$r"; go_on "the request could not be written"; }; }
+rm -rf "$w"
+# Ended while the answer is outstanding (the shell call of the author ended or left this command): the request stays
+# with the starter of the second session, and the status says "waiting", so that the next call for this target
+# attaches to it and waits for the answer. Nothing here tells the author to go on without the answer.
+left_waiting() {
+  echo "waiting $(date -u +%H:%M:%SZ) $(( $(date +%s) - t0 )) s: the call ended before the answer; the request stays, the next call waits for it machine $mlines+$((mall - mlines)) check version $VERSION" > "$store/$key.status" 2>/dev/null
+  echo "fresh-check: this call ended before the answer of the second reader. The request stays. Run this check again: it waits for that answer. Do not file while the answer is outstanding."
+  exit 0
+}
+trap 'left_waiting' HUP INT TERM
+if [ -n "$left" ]; then
+  echo "fresh-check: an earlier call asked the second reader for this target and ended before its answer; waiting for that answer (up to $((LIMIT / 60 + 2)) minutes) ..."
+else
+  echo "fresh-check: a second reader looks at the change ($added added lines; up to $((LIMIT / 60 + 2)) minutes) ..."
+fi
 ans="$store/ans/$key"; end=$(( $(date +%s) + LIMIT + 120 ))
 while [ ! -s "$ans/status" ]; do
   [ "$(date +%s)" -lt "$end" ] || go_on "no answer within $((LIMIT / 60 + 2)) minutes"

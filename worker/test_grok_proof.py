@@ -689,6 +689,97 @@ def check_live(by):
     print("ok: live view shows Grok session start, text and tools; hides thinking and key access")
 
 
+
+def check_waiting():
+    """fresh-check.sh ended after 5 s leaves its request; the next call attaches and reads the answer;
+    the grok filing guard refuses to file while the answer is outstanding."""
+    with tempfile.TemporaryDirectory() as td:
+        t = Path(td)
+        x = Env(t)
+        shutil.copy2(ROOT / "worker/machine-check.py", x.d / "machine-check.py")
+        (x.d / "fresh-check-prompt.txt").write_text("Read the change.\n")
+        repo = x.checkout
+        env = dict(x.env, GIT_AUTHOR_NAME="t", GIT_AUTHOR_EMAIL="t@example.invalid",
+                   GIT_COMMITTER_NAME="t", GIT_COMMITTER_EMAIL="t@example.invalid")
+        shutil.rmtree(repo / ".git")
+        def g(*a):
+            subprocess.run(["git", "-C", str(repo), *a], env=env, check=True, capture_output=True)
+        g("init", "-q")
+        (repo / "A.lean").write_text("def a := 1\n")
+        g("add", "A.lean")
+        g("commit", "-q", "-m", "base")
+        base = subprocess.run(["git", "-C", str(repo), "rev-parse", "HEAD"], env=env, check=True,
+                              capture_output=True, text=True).stdout.strip()
+        g("update-ref", "refs/remotes/origin/main", base)
+        (repo / "A.lean").write_text("def a := 2\n")
+        stop = t / "stop"
+        stub = t / "stub.sh"
+        stub.write_text("""#!/bin/bash
+store="%s/check"; mkdir -p "$store/loop" "$store/ans"
+while [ ! -e "%s" ]; do
+  date +%%s > "$store/loop/alive"
+  for r in "$store"/req/*/; do
+    [ -d "$r" ] || continue
+    k=$(basename "$r"); [ -e "$store/ans/$k" ] && continue
+    [ -e "$store/seen-$k" ] || date +%%s > "$store/seen-$k"
+    if [ $(( $(date +%%s) - $(cat "$store/seen-$k") )) -ge 12 ]; then
+      mkdir -p "$store/ans/$k"; echo "FINDING 1 [naming] test finding" > "$store/ans/$k/out.txt"
+      echo "ok findings 1" > "$store/ans/$k/status"
+    fi
+  done
+  sleep 1
+done
+""" % (x.d, stop))
+        loop = subprocess.Popen(["bash", str(stub)], env=env)
+        try:
+            wait(lambda: (x.d / "check/loop/alive").exists())
+            script = 'bash "%s/fresh-check.sh"' % x.d
+            first = subprocess.Popen(["bash", "--noprofile", "--norc", "-c", script], cwd=repo, env=env,
+                                     stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True, start_new_session=True)
+            time.sleep(5)
+            os.killpg(first.pid, signal.SIGTERM)
+            out1 = first.communicate(timeout=10)[0]
+            statuses = list((x.d / "check").glob("*.status"))
+            assert len(statuses) == 1, (statuses, out1)
+            st = statuses[0].read_text()
+            assert st.startswith("waiting "), (st, out1)
+            key = statuses[0].name[:-7]
+            assert any((x.d / "check" / n / key).is_dir() for n in ("req", "run", "ans")), out1
+            assert "not available" not in out1, out1
+
+            spec = importlib.util.spec_from_file_location("adapter", ROOT / "worker/grok-adapter.py")
+            adapter = importlib.util.module_from_spec(spec)
+            spec.loader.exec_module(adapter)
+            scripts = x.home / ".local/share/uv/tools/tauceti/lib/python3.12/site-packages/tauceti_worker/scripts"
+            scripts.mkdir(parents=True)
+            create = scripts / "gh-safe-pr-create"
+            executable(create, '#!/usr/bin/env bash\necho "created $*"\n')
+            adapter.install_filing_guard()
+            assert "tc-grok filing guard" in create.read_text()
+            adapter.install_filing_guard()
+            assert (scripts / "gh-safe-pr-create.tc-grok-real").exists()
+            for d in (x.d / "check/req" / key, x.d / "check/run" / key):
+                if d.is_dir():
+                    (d / "dir.txt").write_text(str(repo.resolve()) + "\n")
+            blocked = subprocess.run([str(create), "--repo", "x"], cwd=repo, env=env, text=True, capture_output=True, timeout=20)
+            assert blocked.returncode == 1 and "not filed" in blocked.stderr and "created" not in blocked.stdout, (blocked.returncode, blocked.stdout, blocked.stderr)
+
+            second = subprocess.run(["bash", "--noprofile", "--norc", "-c", script], cwd=repo, env=env,
+                                    text=True, capture_output=True, timeout=120)
+            assert "FINDING 1 [naming] test finding" in second.stdout, (second.stdout, second.stderr)
+            assert "not available" not in second.stdout, second.stdout
+            assert statuses[0].read_text().startswith("done "), statuses[0].read_text()
+            assert len(list((x.d / "check").glob("seen-*"))) == 1
+            allowed = subprocess.run([str(create), "--repo", "x"], cwd=repo, env=env, text=True, capture_output=True, timeout=20)
+            assert allowed.returncode == 0 and "created --repo x" in allowed.stdout, (allowed.returncode, allowed.stdout, allowed.stderr)
+            third = subprocess.run(["bash", "--noprofile", "--norc", "-c", script], cwd=repo, env=env,
+                                   text=True, capture_output=True, timeout=60)
+            assert "checked already" in third.stdout and "FINDING 1" in third.stdout, third.stdout
+        finally:
+            stop.touch()
+            loop.wait(timeout=10)
+    print("ok: fresh-check ended early stays waiting, the next call reads the answer, filing blocked while waiting")
+
 if __name__ == "__main__":
     if os.environ.get("GITHUB_ACTIONS") != "true":
         sys.exit("Run this test on GitHub Actions.")
@@ -701,6 +792,7 @@ if __name__ == "__main__":
         ("workflow", check_workflow),
         ("live view", lambda: check_live(by)),
         ("resume", lambda: check_resume(by)),
+        ("waiting check", check_waiting),
     ):
         try:
             test()

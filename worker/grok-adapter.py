@@ -6,6 +6,7 @@ import contextlib
 import json
 import os
 import re
+import shlex
 import shutil
 import signal
 import stat
@@ -578,6 +579,59 @@ class RunConverter(Converter):
             self.tool_ids, self.anonymous_tools = current_ids, current_anon
 
 
+
+GUARD_MARK = "# tc-grok filing guard"
+GUARD_BODY = r"""#!/usr/bin/env bash
+# tc-grok filing guard
+# Engine grok: no pull request is filed while the answer of the check before filing is outstanding.
+real="$TC_GROK_REAL_CREATE"
+store="${RUNNER_TEMP:-}/worker/check"
+if [ -n "${RUNNER_TEMP:-}" ] && [ -d "$store" ]; then
+  for f in "$store"/*.status; do
+    [ -f "$f" ] || continue
+    case "$(head -c 20 "$f" 2>/dev/null)" in
+      waiting*|begun*)
+        key=$(basename "$f" .status); here=$(pwd -P)
+        for d in "$store/req/$key/dir.txt" "$store/run/$key/dir.txt"; do
+          [ -f "$d" ] || continue
+          [ "$(head -c 4100 "$d" | head -1)" = "$here" ] || continue 2
+        done
+        echo "gh-safe-pr-create: not filed: the check before filing has no answer yet (its request is still waiting). Run fresh-check.sh again from the root of the checkout, with block_until_ms 1200000, read all of its answer, fix what is right, and only then file." >&2
+        exit 1 ;;
+    esac
+  done
+fi
+exec "$real" "$@"
+"""
+
+
+def install_filing_guard():
+    """Engine grok only (this adapter): put a guard in front of gh-safe-pr-create, which opens the pull request.
+
+    The guard refuses while a status line of the check before filing says begun or waiting. It never stops a
+    filing otherwise, and any failure to install it leaves the script as it was.
+    """
+    try:
+        home = Path(os.environ.get("HOME", os.path.expanduser("~")))
+        scripts = sorted(home.glob(".local/share/uv/tools/tauceti/lib/python*/site-packages/tauceti_worker/scripts"))
+        for d in scripts:
+            target = d / "gh-safe-pr-create"
+            real = d / "gh-safe-pr-create.tc-grok-real"
+            if not target.is_file() or target.is_symlink():
+                continue
+            head = target.read_text(encoding="utf-8", errors="replace")[:200]
+            if GUARD_MARK in head:
+                continue
+            if real.exists():
+                continue
+            os.replace(target, real)
+            body = GUARD_BODY.replace('real="$TC_GROK_REAL_CREATE"', "real=" + shlex.quote(str(real)))
+            target.write_text(body, encoding="utf-8")
+            target.chmod(0o755)
+    except (OSError, UnicodeError):
+        print("grok-adapter: the filing guard of the check before filing was not installed", file=sys.stderr)
+
+
 def child_environment():
     env = dict(os.environ)
     remove = {
@@ -631,6 +685,7 @@ def main(argv):
     if proof_notes is not None and proof_notes.strip() and proof_notes.strip() not in prompt:
         prompt += "\n\n" + proof_notes
 
+    install_filing_guard()
     executable = executable or shutil.which("cursor-agent") or "cursor-agent"
     base_cmd = [
         executable, "-p", "--force", "--trust",
