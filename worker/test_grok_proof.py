@@ -333,7 +333,7 @@ def check_workflow():
     changed = set(tracked.stdout.splitlines())
     allowed = {
         ".github/workflows/tc-worker.yml", ".github/workflows/try.yml",
-        "worker/grok-adapter.py", "worker/grok-live-test.py", "worker/grok-recorded.jsonl", "worker/grok-frugal-recorded.jsonl",
+        "worker/grok-adapter.py", "worker/grok-live-test.py", "worker/grok-handover-live-test.py", "worker/grok-recorded.jsonl", "worker/grok-frugal-recorded.jsonl",
         "worker/test_grok_adapter.py", "worker/fresh-check-loop.sh", "worker/grok-check.py",
         "worker/taken.py",
         "worker/fresh-check.sh", "worker/fix-note.md",
