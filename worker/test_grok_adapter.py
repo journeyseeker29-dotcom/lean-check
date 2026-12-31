@@ -655,6 +655,7 @@ def check_handover(t):
 
     code, out, err, calls, events, saved, counts, detail = scenario("normal")
     assert code == 0, detail
+    normal_result = (code, out, err, calls, events, saved, counts, detail)
     assert len(calls) == 5, detail
     assert [c["resume"] for c in calls] == [None, "s1", None, "s3", None], detail
     assert calls[1]["prompt"] == note_prompt and calls[3]["prompt"] == note_prompt, detail
@@ -717,7 +718,7 @@ def check_handover(t):
     print("ok: SIGTERM during work or hand-over preserves files and starts no further session")
 
     # Per-session accounting: sessions ended by SIGTERM have no usage, but every session has an estimate.
-    code, out, err, calls, events, saved, counts, detail = scenario("normal")
+    code, out, err, calls, events, saved, counts, detail = normal_result
     assert code == 0 and len(calls) == 5, detail
     lines = [x for x in err.splitlines() if x.startswith("grok-adapter session ")]
     assert len(lines) == 5, (lines, detail)
