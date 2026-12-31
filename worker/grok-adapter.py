@@ -116,6 +116,9 @@ def read_key(path):
 
 
 CONTEXT_LIMIT = 110_000
+if os.environ.get("GITHUB_ACTIONS") == "true" and os.environ.get("GROK_TEST_HANDOVER_TOKENS", "").isdigit():
+    # Live hand-over test only: a lower limit.
+    CONTEXT_LIMIT = max(1000, int(os.environ["GROK_TEST_HANDOVER_TOKENS"]))
 HANDOVER_PROMPT = ("write a hand-over note: goal, target and claim, what is done, files, "
                    "open errors, next steps, checks already passed; nothing else")
 CONTINUE_PROMPT = "the files in the working copy are yours, go on; do not claim or start again"

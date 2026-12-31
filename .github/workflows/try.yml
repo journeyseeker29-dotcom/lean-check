@@ -13,7 +13,7 @@ permissions:
   contents: read
 jobs:
   try:
-    if: ${{ github.event_name == 'workflow_dispatch' && github.actor == github.repository_owner && github.triggering_actor == github.repository_owner && inputs.test != 'grok-offline' && inputs.test != 'grok-live' }}
+    if: ${{ github.event_name == 'workflow_dispatch' && github.actor == github.repository_owner && github.triggering_actor == github.repository_owner && inputs.test != 'grok-offline' && inputs.test != 'grok-live' && inputs.test != 'grok-handover-live' }}
     runs-on: ubuntu-24.04
     timeout-minutes: 40
     steps:
@@ -68,6 +68,30 @@ jobs:
       - name: Recorded Grok check, workflow and live view tests (no API usage)
         if: ${{ !cancelled() && steps.dependencies.outcome == 'success' && steps.cursor_help.outcome == 'success' }}
         run: TEST_REAL_CURSOR_HELP="$RUNNER_TEMP/cursor-help.txt" timeout 180 "$RUNNER_TEMP/test-venv/bin/python" -I -X utf8 worker/test_grok_proof.py "$RUNNER_TEMP/TauCetiWorker"
+  grok_handover_live:
+    if: ${{ github.event_name == 'workflow_dispatch' && github.actor == github.repository_owner && github.triggering_actor == github.repository_owner && inputs.test == 'grok-handover-live' }}
+    runs-on: ubuntu-24.04
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - name: Cursor agent for the Grok engine
+        timeout-minutes: 10
+        run: |
+          set -euo pipefail
+          curl -fsSL --retry 8 --retry-all-errors --retry-max-time 240 https://cursor.com/install -o "$RUNNER_TEMP/cursor-install.sh"
+          bash "$RUNNER_TEMP/cursor-install.sh" > "$RUNNER_TEMP/cursor-install.log" 2>&1 || { echo "::error::tc-worker: cursor-agent installation failed"; exit 1; }
+          sudo mkdir -p /opt/tc-cursor
+          sudo cp -a "$HOME/.local/share/cursor-agent/versions/." /opt/tc-cursor/
+          resolved="$(readlink -f "$HOME/.local/bin/cursor-agent")"
+          sudo ln -sfn "/opt/tc-cursor/$(basename "$(dirname "$resolved")")/cursor-agent" /usr/local/bin/cursor-agent
+          /usr/local/bin/cursor-agent --version
+      - name: One cheap live hand-over through the adapter
+        timeout-minutes: 14
+        env:
+          GROK_BUILD_KEY: ${{ secrets.GROK_BUILD_KEY }}
+        run: timeout 800 python3 -I -X utf8 worker/grok-handover-live-test.py
   grok_live:
     if: ${{ github.event_name == 'workflow_dispatch' && github.actor == github.repository_owner && github.triggering_actor == github.repository_owner && inputs.test == 'grok-live' }}
     runs-on: ubuntu-24.04
