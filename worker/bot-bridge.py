@@ -26,6 +26,9 @@ LIFE = int(os.environ.get("TC_BRIDGE_LIFE") or 240)   # a sign of life this ofte
 CUT = 4000
 HARD_CUT = 30000
 BUDGET = {"proof": 60, "repair": 25, "reader": 10}
+# owner, 31 Dec: a proof at most 6 million tokens and 60 steps. Counted is the visible text, four characters a token, the whole
+# conversation again at every step; the model's own thinking cannot be seen from here.
+TOKENS = {"proof": 6000000, "repair": 1000000, "reader": 700000}
 SELFTEST = "Reply with the single word READY and nothing else."
 SELF = {"stop": None, "proc": None}
 
@@ -204,6 +207,8 @@ def session(o, role, folder, line, number):
     seq, limit = 0, CLAIM_WAIT
     env = dict(os.environ)
     calls = 0
+    talk = len(o["prompt"])
+    spent = talk
     while True:
         message = wait(line, limit)
         if message is None:
@@ -240,10 +245,12 @@ def session(o, role, folder, line, number):
         except (TypeError, ValueError):
             cut = CUT
         text = shorten(text, cut, path)
+        talk += len(script) + len(text)
+        spent += talk
         emit({**call, "subtype": "completed", "tool_call": {"shellToolCall": {
             "args": {"command": script}, "result": {"success": {"exitCode": rc, "stdout": text}}}}})
         line.say({"kind": "result", "seq": seq, "rc": rc, "seconds": int(time.monotonic() - started),
-                  "output": text, "calls": calls, "budget": BUDGET[role]})
+                  "output": text, "calls": calls, "budget": BUDGET[role], "tokens": spent // 4, "token_limit": TOKENS[role]})
 
 
 def main(argv):

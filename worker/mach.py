@@ -113,9 +113,13 @@ def result(job):
         if m.get("kind") == "result" and m.get("seq") == s["sent"]:
             state(job, {"seq": m["seq"], "sent": m["seq"]})
             print(m.get("output") or "(no output)")
-            left = int(m.get("budget") or 0) - int(m.get("calls") or 0)
-            print("[exit %s, %s s, call %s of %s%s]" % (m.get("rc"), m.get("seconds"), m.get("calls"), m.get("budget"),
-                  "" if left > 0 else "; OVER THE BUDGET: finish and submit what is sound now"))
+            spent, most = int(m.get("tokens") or 0), int(m.get("token_limit") or 0)
+            over = int(m.get("calls") or 0) >= int(m.get("budget") or 0) or (most and spent >= most)
+            print("[exit %s, %s s, call %s of %s%s%s]" % (
+                m.get("rc"), m.get("seconds"), m.get("calls"), m.get("budget"),
+                ", %.1f of %.1f million tokens" % (spent / 1e6, most / 1e6) if most else "",
+                "; OVER THE LIMIT: begin nothing new. If it compiles, check and file it as the task says; if not, end the job"
+                " with a report of what is missing (all files are kept). Never file anything unchecked" if over else ""))
             return 0
         time.sleep(3 if time.monotonic() - started < 60 else 8)
     print("[still running; call again: mach.py %s wait]" % job)
