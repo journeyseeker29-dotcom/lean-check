@@ -47,6 +47,9 @@ mode = (t / "mode").read_text().strip()
 if prompt.startswith("Reply with the single word READY") and mode != "selftest-error":
     mode = "ready"
 if agent == "claude":
+    if mode == "selftest-error":
+        print(json.dumps({"type": "result", "is_error": True, "result": "Claude reader failed"}))
+        sys.exit(3)
     print(json.dumps({"type": "result", "is_error": False, "result": "READY", "num_turns": 1}))
     sys.exit(0)
 recorded = json.loads(Path(os.environ["TEST_RECORDED"]).read_text())
@@ -378,8 +381,6 @@ shutil.copyfile(Path(os.environ["TEST_ROOT"]) / "worker" / src.rsplit("/", 1)[1]
                 executable(x.bin / "claude", FAKE)
                 if mode == "error":
                     x.mode("selftest-error")
-                    if engine == "claude":
-                        executable(x.bin / "claude", "#!/bin/sh\n[ \"$1\" = --help ] && exit 0\nexit 3\n")
                 if mode == "missing-files":
                     (x.d / "fresh-check-loop.sh").unlink()
                 if engine == "grok":
