@@ -1,0 +1,10 @@
+{"type":"system","subtype":"init","apiKeySource":"file","cwd":"/tmp/work","session_id":"session-1","model":"Grok 4.7","permissionMode":"default"}
+{"type":"user","message":{"role":"user","content":[{"type":"text","text":"private prompt must not be emitted"}]},"session_id":"session-1"}
+{"type":"thinking","subtype":"delta","text":"Checking ","session_id":"session-1","timestamp_ms":1}
+{"type":"thinking","subtype":"delta","text":"the file.","session_id":"session-1","timestamp_ms":2}
+{"type":"thinking","subtype":"completed","session_id":"session-1","timestamp_ms":3}
+{"type":"tool_call","subtype":"started","call_id":"c1","tool_call":{"readToolCall":{"args":{"path":"README.md"}}},"session_id":"session-1"}
+{"type":"tool_call","subtype":"completed","call_id":"c1","tool_call":{"readToolCall":{"args":{"path":"README.md"},"result":{"success":{"content":"private tool result"}}}},"session_id":"session-1"}
+{"type":"assistant","message":{"role":"assistant","content":[{"type":"text","text":"Fixed "}]},"session_id":"session-1"}
+{"type":"assistant","message":{"role":"assistant","content":[{"type":"text","text":"the proof.\n"}]},"session_id":"session-1"}
+{"type":"result","subtype":"success","duration_ms":10,"duration_api_ms":10,"is_error":false,"result":"Fixed the proof.\n","session_id":"session-1","usage":{"inputTokens":100,"outputTokens":25,"cacheReadTokens":50,"cacheWriteTokens":3,"reasoningTokens":7}}

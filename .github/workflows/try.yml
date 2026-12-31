@@ -1,6 +1,6 @@
 # Runs one test file of the branch it is started on, klaus-test/<test>. Public or made-up data only.
 #   trigger   workflow_dispatch only, by the repository owner. Never add pull_request(_target), push, schedule or issue events.
-#   rights    no secret; the job's own token can only read.
+#   rights    the job's own token can only read. Only test=grok-live receives GROK_BUILD_KEY, in its live step only.
 name: try
 run-name: "try | ${{ inputs.test }} @ ${{ github.ref_name }}"
 on:
@@ -13,7 +13,7 @@ permissions:
   contents: read
 jobs:
   try:
-    if: ${{ github.event_name == 'workflow_dispatch' && github.actor == github.repository_owner && github.triggering_actor == github.repository_owner }}
+    if: ${{ github.event_name == 'workflow_dispatch' && github.actor == github.repository_owner && github.triggering_actor == github.repository_owner && inputs.test != 'grok-offline' && inputs.test != 'grok-live' }}
     runs-on: ubuntu-24.04
     timeout-minutes: 40
     steps:
@@ -33,3 +33,48 @@ jobs:
         run: |
           [[ $TEST =~ ^test_[a-z_]+\.py$ ]]
           python3 -I -X utf8 "klaus-test/$TEST"
+  grok_offline:
+    if: ${{ github.event_name == 'workflow_dispatch' && github.actor == github.repository_owner && github.triggering_actor == github.repository_owner && inputs.test == 'grok-offline' }}
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - name: Install official worker dependencies
+        run: |
+          set -euo pipefail
+          git clone --quiet https://github.com/TauCetiProject/TauCetiWorker.git "$RUNNER_TEMP/TauCetiWorker"
+          git -C "$RUNNER_TEMP/TauCetiWorker" checkout --quiet 32fc1b9a730a002932b260f0fcdf0665af68df47
+          python3 -m venv "$RUNNER_TEMP/test-venv"
+          "$RUNNER_TEMP/test-venv/bin/pip" install --quiet "$RUNNER_TEMP/TauCetiWorker" pyyaml
+      - name: Recorded adapter tests (no API usage)
+        run: timeout 180 "$RUNNER_TEMP/test-venv/bin/python" -I -X utf8 worker/test_grok_adapter.py "$RUNNER_TEMP/TauCetiWorker"
+      - name: Recorded Grok live view tests (no API usage)
+        run: timeout 120 "$RUNNER_TEMP/test-venv/bin/python" -I -X utf8 worker/test_grok_liveview.py "$RUNNER_TEMP/TauCetiWorker"
+  grok_live:
+    if: ${{ github.event_name == 'workflow_dispatch' && github.actor == github.repository_owner && github.triggering_actor == github.repository_owner && inputs.test == 'grok-live' }}
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - name: Cursor agent for the Grok engine
+        timeout-minutes: 10
+        run: |
+          set -euo pipefail
+          curl -fsSL --retry 8 --retry-all-errors --retry-max-time 240 https://cursor.com/install -o "$RUNNER_TEMP/cursor-install.sh"
+          bash "$RUNNER_TEMP/cursor-install.sh" > "$RUNNER_TEMP/cursor-install.log" 2>&1 || { echo "::error::tc-worker: cursor-agent installation failed"; exit 1; }
+          sudo mkdir -p /opt/tc-cursor
+          sudo cp -a "$HOME/.local/share/cursor-agent/versions/." /opt/tc-cursor/
+          resolved="$(readlink -f "$HOME/.local/bin/cursor-agent")"
+          sudo ln -sfn "/opt/tc-cursor/$(basename "$(dirname "$resolved")")/cursor-agent" /usr/local/bin/cursor-agent
+          curl -fsSL --retry 8 --retry-all-errors --retry-max-time 240 "https://raw.githubusercontent.com/${{ github.repository }}/${{ github.sha }}/worker/grok-adapter.py" -o "$RUNNER_TEMP/grok-adapter.py"
+          sudo install -o root -g root -m 0555 "$RUNNER_TEMP/grok-adapter.py" /usr/local/lib/tc-grok-adapter.py
+          /usr/local/bin/cursor-agent --version
+      - name: One tiny live request through the adapter
+        timeout-minutes: 4
+        env:
+          GROK_BUILD_KEY: ${{ secrets.GROK_BUILD_KEY }}
+        run: timeout 200 python3 -I -X utf8 worker/grok-live-test.py
