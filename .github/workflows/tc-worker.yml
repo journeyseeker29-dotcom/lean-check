@@ -407,13 +407,13 @@ jobs:
           if [ "${ENGINE:-claude}" = grok ]; then
             [ -n "${GROK_BUILD_KEY:-}" ] || { echo "::error::tc-worker: REFUSED: secret GROK_BUILD_KEY is missing"; exit 1; }
             python3 -I - <<'PY' || exit 1
-            import os
-            d = os.path.join(os.environ["RUNNER_TEMP"], "tc-grok-auth")
-            os.mkdir(d, 0o700)
-            fd = os.open(os.path.join(d, "key"), os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
-            os.fchmod(fd, 0o600)
-            with os.fdopen(fd, "w", encoding="utf-8") as f:
-                f.write(os.environ["GROK_BUILD_KEY"].strip() + "\n")
+          import os
+          d = os.path.join(os.environ["RUNNER_TEMP"], "tc-grok-auth")
+          os.mkdir(d, 0o700)
+          fd = os.open(os.path.join(d, "key"), os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
+          os.fchmod(fd, 0o600)
+          with os.fdopen(fd, "w", encoding="utf-8") as f:
+              f.write(os.environ["GROK_BUILD_KEY"].strip() + "\n")
           PY
             unset GROK_BUILD_KEY CLAUDE_CODE_OAUTH_TOKEN
             export XAI_API_KEY=unused-plan-key
