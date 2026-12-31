@@ -141,8 +141,10 @@ def result(job):
             print("[exit %s, %s s, call %s of %s%s%s]" % (
                 m.get("rc"), m.get("seconds"), m.get("calls"), m.get("budget"),
                 ", %.1f of %.1f million tokens" % (spent / 1e6, most / 1e6) if most else "",
-                "; OVER THE LIMIT: begin nothing new. If it compiles, check and file it as the task says; if not, end the job"
-                " with a report of what is missing (all files are kept). Never file anything unchecked" if over else ""))
+                "; OVER THE LIMIT, SO FINISH: no new searches, no polishing; correct only what still stands between you and the"
+                " push or the filing (a build error, a style error, the text), check, push or file. Ending the job with nothing"
+                " pushed wastes all of it: do that only when an error has beaten you three times. Never file anything unchecked"
+                if over else ""))
             return 0
         time.sleep(3 if time.monotonic() - started < 60 else 8)
     print("[still running; call again: mach.py %s wait]" % job)

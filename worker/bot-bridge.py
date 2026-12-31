@@ -134,6 +134,22 @@ class Line:
         except (OSError, subprocess.TimeoutExpired):
             pass
 
+    def keep(self, name, before):
+        """Keep the commands of a job that ended with unpushed changes for the next machine on the same piece."""
+        try:
+            text = ""
+            for path in (before, self.scripts):
+                if path and os.path.exists(path):
+                    with open(path, encoding="utf-8") as f:
+                        text += f.read().strip() + "\n"
+            blob = self.git("hash-object", "-w", "--stdin", data=text.encode())
+            tree = self.git("mktree", data=("100644 blob %s\tscripts.jsonl\n" % blob).encode())
+            commit = self.git("-c", "user.name=bridge", "-c", "user.email=bridge@localhost", "commit-tree", tree, "-m", "lost")
+            self.again(lambda: self.git("push", "-q", "--force", REPO, commit + ":refs/heads/lost/" + name), 4)
+            print("bot-bridge: unpushed changes; the commands are kept as lost/" + name, file=sys.stderr, flush=True)
+        except (OSError, subprocess.TimeoutExpired, ValueError):
+            pass
+
     def close(self):
         try:
             self.git("push", "-q", REPO, "--delete", "refs/heads/job/" + self.job + "/out",
@@ -188,6 +204,15 @@ def piece_of(o, role):
     found = re.search(r"pull request #(\d{1,7})", o["prompt"][:3000])
     area = os.environ.get("AREA", "")
     return "fix" + found.group(1) if role == "repair" and found else area if re.fullmatch(r"(any|fix)\d{1,7}", area) else ""
+
+
+def unpushed():
+    """True if the working copy still has changes in tracked files or new Lean files: a pushed repair leaves none."""
+    try:
+        p = subprocess.run(["git", "status", "--porcelain"], stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, timeout=60)
+    except (OSError, subprocess.TimeoutExpired):
+        return False
+    return any(x[:2] != "??" or x.endswith(".lean") for x in p.stdout.decode("utf-8", "replace").splitlines())
 
 
 def wait(line, seconds):
@@ -299,7 +324,7 @@ def main(argv):
             if attempt == 1 and not number and line.lost(piece, os.path.join(folder, "earlier.jsonl")):
                 earlier = True
                 o["prompt"] = first = first + (
-                    "\n\nAn earlier machine was lost while it worked on this same task; nothing of it was pushed. Its commands "
+                    "\n\nAn earlier machine ended while it worked on this same task; nothing of it was pushed. Its commands "
                     "are in %s/earlier.jsonl (one JSON object per line: number, script, sometimes rc). Read them in ONE call, "
                     "make its edits again with one script, leaving out its dead ends, check that they build, and go on where "
                     "it stopped. Do not investigate again what it had settled." % folder)
@@ -309,6 +334,8 @@ def main(argv):
         if line is not None:
             if earlier and text is not None:
                 line.forget(piece)
+            if role == "repair" and piece and text is not None and unpushed():
+                line.keep(piece, os.path.join(folder, "earlier.jsonl") if earlier else "")
             line.close()
         if SELF["stop"] is not None:
             return 128 + SELF["stop"]

@@ -34,6 +34,8 @@ for c in (["init", "-q"], ["add", "."], ["-c", "user.name=a", "-c", "user.email=
           ["push", "-q", repo, "HEAD:refs/heads/lost/fix1"]):
     subprocess.run(["git", "-C", seed, *c], check=True)
 
+for c in (["init", "-q"], ["-c", "user.name=a", "-c", "user.email=a@b", "commit", "-q", "--allow-empty", "-m", "x"]):
+    subprocess.run(["git", "-C", work, *c], check=True)
 prompt = "Task: fix pull request #1.\n" + "x" * 70000 + "\nEND"
 a = subprocess.Popen([sys.executable, "-I", top + "/worker/grok-adapter.py", "--cursor-agent", exe, "--no-handover", "--api-key-file", key,
                       "-p", prompt, "-m", "grok-4.7", "--output-format", "streaming-json", "--permission-mode",
@@ -46,7 +48,7 @@ assert prompt in told and "earlier.jsonl" in told
 assert "from the lost machine" in bot(job, "run", text="cat /tmp/tc-bridge/" + job + "/earlier.jsonl").stdout
 r = bot(job, "run", text="pwd; echo hello > a.txt; seq 1 5000; exit 3").stdout
 assert work in r and "characters cut" in r and "[exit 3" in r and "of 1.0 million tokens" in r and len(r) < 4450, r
-assert "hello" in bot(job, "run", text="cat a.txt; sleep 30 &\necho 'q\"uote $HOME'").stdout
+assert "hello" in bot(job, "run", text="cat a.txt; echo x > New.lean; sleep 30 &\necho 'q\"uote $HOME'").stdout
 s = subprocess.Popen([*mach, job, "run"], stdin=subprocess.PIPE, stdout=subprocess.PIPE, text=True, env=env)
 s.stdin.write("sleep 12; echo slept"); s.stdin.close()
 time.sleep(8)
@@ -60,7 +62,11 @@ out, err = a.communicate(timeout=120)
 print(out[-1500:], err[-800:])
 kinds = [json.loads(x)["type"] for x in out.splitlines() if x.startswith("{")]
 assert a.returncode == 0 and kinds.count("tool_call") == 4 and kinds[-1] == "end" and "All done, pushed." in out, kinds
-assert not subprocess.run(["git", "--git-dir", repo, "branch"], capture_output=True, text=True).stdout.strip()
+left = subprocess.run(["git", "--git-dir", repo, "branch"], capture_output=True, text=True).stdout.split()
+assert left == ["lost/fix1"], left      # the unpushed New.lean: earlier commands and the new ones are kept
+kept = subprocess.run(["git", "--git-dir", repo, "show", "lost/fix1:scripts.jsonl"], capture_output=True, text=True).stdout
+assert "from the lost machine" in kept and "New.lean" in kept and len(kept.splitlines()) == 5, kept
+os.remove(work + "/New.lean")
 
 b = subprocess.Popen([exe, "-p", "--mode", "ask"], stdin=subprocess.PIPE, stdout=subprocess.PIPE, text=True, env=env, cwd=work)
 b.stdin.write("Read this."); b.stdin.close()
