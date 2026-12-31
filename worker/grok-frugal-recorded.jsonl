@@ -1,0 +1,16 @@
+{"type": "system", "subtype": "init", "apiKeySource": "file", "cwd": "/tmp/work", "session_id": "session-1", "model": "Grok 4.7", "permissionMode": "default"}
+{"type": "user", "message": {"role": "user", "content": [{"type": "text", "text": "private prompt must not be emitted"}]}, "session_id": "session-1"}
+{"type": "thinking", "subtype": "delta", "text": "Checking ", "session_id": "session-1", "timestamp_ms": 1}
+{"type": "thinking", "subtype": "delta", "text": "the file.", "session_id": "session-1", "timestamp_ms": 2}
+{"type": "thinking", "subtype": "completed", "session_id": "session-1", "timestamp_ms": 3}
+{"type": "tool_call", "subtype": "started", "call_id": "c1", "tool_call": {"readToolCall": {"args": {"path": "README.md"}}}, "session_id": "session-1"}
+{"type": "tool_call", "subtype": "completed", "call_id": "c1", "tool_call": {"readToolCall": {"args": {"path": "README.md"}, "result": {"success": {"content": "private tool result"}}}}, "session_id": "session-1"}
+{"type": "assistant", "message": {"role": "assistant", "content": [{"type": "text", "text": "Fixed "}]}, "session_id": "session-1"}
+{"type": "assistant", "message": {"role": "assistant", "content": [{"type": "text", "text": "the proof.\n"}]}, "session_id": "session-1"}
+{"type": "usage", "usage": {"inputTokens": 11, "outputTokens": 5, "cacheReadTokens": 200, "cacheWriteTokens": 7}}
+{"type": "tool_call", "subtype": "started", "call_id": "c2", "tool_call": {"shellToolCall": {"args": {"command": "lake build"}}}}
+{"type": "tool_call", "subtype": "completed", "call_id": "c2", "tool_call": {"shellToolCall": {"args": {"command": "lake build"}, "result": {"success": {}}}}}
+{"type": "tool_call", "subtype": "completed", "call_id": "c3", "tool_call": {"grepToolCall": {"args": {"pattern": "theorem"}, "result": {"success": {}}}}}
+{"type": "usage", "usage": {"inputTokens": 13, "cacheReadTokens": 300, "cacheWriteTokens": 2}}
+{"type": "usage", "usage": {"input_tokens": 17, "output_tokens": 19, "cache_read_input_tokens": 400, "cache_creation_input_tokens": 1, "reasoning_tokens": 4}}
+{"type": "result", "subtype": "success", "is_error": false, "result": "Fixed the proof.\n", "session_id": "session-1", "usage": {"inputTokens": 41, "outputTokens": 24, "cacheReadTokens": 900, "cacheWriteTokens": 10, "reasoningTokens": 4}}

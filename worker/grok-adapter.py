@@ -11,6 +11,7 @@ import stat
 import subprocess
 import sys
 import tempfile
+import time
 import threading
 from pathlib import Path
 
@@ -26,6 +27,7 @@ def parse(argv):
     key_file = None
     executable = None
     notes = False
+    proof_notes = None
     i = 0
 
     def fail():
@@ -40,7 +42,7 @@ def parse(argv):
         return v
 
     def options():
-        nonlocal i, key_file, executable, notes
+        nonlocal i, key_file, executable, notes, proof_notes
         while i < len(argv):
             a = argv[i]
             if a == "--api-key-file" or a.startswith("--api-key-file="):
@@ -56,6 +58,11 @@ def parse(argv):
             elif a == "--worker-notes":
                 i += 1
                 notes = True
+            elif a == "--proof-notes" or a.startswith("--proof-notes="):
+                i += 1
+                if proof_notes is not None:
+                    fail()
+                proof_notes = a.split("=", 1)[1] if "=" in a else value()
             else:
                 return
 
@@ -91,7 +98,7 @@ def parse(argv):
     if kind == "--prompt-file":
         with open(prompt, "r", encoding="utf-8", newline="") as f:
             prompt = f.read()
-    return prompt, os.path.abspath(key_file), executable, notes
+    return prompt, os.path.abspath(key_file), executable, notes, proof_notes
 
 
 def read_key(path):
@@ -161,6 +168,10 @@ class Converter:
         self.stderr = collections.deque(maxlen=40)
         self.saw_text = False
         self.tools = set()
+        self.tool_ids = set()
+        self.anonymous_tools = 0
+        self.stream_usage = []
+        self.result_usage = []
 
     def clean(self, v):
         if isinstance(v, str):
@@ -248,6 +259,11 @@ class Converter:
         elif kind == "tool_call":
             name, args, result = self.tool(e)
             cid = e.get("call_id")
+            if e.get("subtype") in ("started", "completed"):
+                if isinstance(cid, (str, int)):
+                    self.tool_ids.add(str(cid))
+                elif e.get("subtype") == "started":
+                    self.anonymous_tools += 1
             base = {"toolCallId": cid} if isinstance(cid, (str, int)) else {}
             if e.get("subtype") == "started":
                 if cid is not None:
@@ -261,10 +277,14 @@ class Converter:
         elif kind == "usage":
             u = usage(e.get("usage"))
             if u:
+                self.stream_usage.append(u)
+            if u:
                 self.emit({"type": "usage", "usage": u})
         elif kind == "result":
             self.result = e
             u = usage(e.get("usage"))
+            if u:
+                self.result_usage.append(u)
             if u:
                 self.emit({"type": "usage", "usage": u})
             if e.get("is_error") or e.get("subtype") not in (None, "success"):
@@ -273,6 +293,23 @@ class Converter:
         elif kind == "error":
             err = e.get("message") or e.get("error") or "cursor-agent reported an error"
             self.errors.append(err if isinstance(err, str) else json.dumps(err))
+
+    def summary(self, started):
+        # Dedicated usage events are per call; the final result may repeat their total.
+        # Fall back to the final result, where Cursor CLI also reports session usage.
+        entries = self.stream_usage or self.result_usage
+
+        def total(*keys):
+            return sum(max(0, e.get(k, 0)) for e in entries for k in keys)
+
+        # Cursor CLI's inputTokens excludes cache writes; both are newly processed input.
+        new = total("input_tokens", "cache_creation_input_tokens")
+        cached = total("cache_read_input_tokens")
+        out = total("output_tokens")
+        calls = len(self.tool_ids) + self.anonymous_tools
+        minutes = max(0.0, time.monotonic() - started) / 60
+        print(f"grok-adapter summary: tool_calls={calls} new/cached/out={new}/{cached}/{out} minutes={minutes:.2f}",
+              file=sys.stderr, flush=True)
 
     def finish(self, rc):
         success = (
@@ -346,7 +383,7 @@ def child_environment():
 
 def main(argv):
     try:
-        prompt, key_file, executable, notes = parse(argv)
+        prompt, key_file, executable, notes, proof_notes = parse(argv)
     except (ValueError, OSError):
         print("grok-adapter: invalid arguments or unreadable prompt file", file=sys.stderr)
         return 2
@@ -369,6 +406,9 @@ def main(argv):
                     prompt += "\n\n" + note
         except (OSError, UnicodeError):
             print("grok-adapter: could not read worker repair notes", file=sys.stderr)
+
+    if proof_notes is not None and proof_notes.strip() and proof_notes.strip() not in prompt:
+        prompt += "\n\n" + proof_notes
 
     executable = executable or shutil.which("cursor-agent") or "cursor-agent"
     cmd = [
@@ -403,6 +443,7 @@ def main(argv):
         try:
             try:
                 # Stay in the worker's process group so its cleanup reaches all descendants.
+                started = time.monotonic()
                 child = subprocess.Popen(
                     cmd,
                     cwd=os.getcwd(),
@@ -438,6 +479,7 @@ def main(argv):
             except subprocess.TimeoutExpired:
                 child.kill()
                 child.wait(timeout=5)
+            c.summary(started)
             raise
         reader.join(timeout=5)
         child.stdout.close()
@@ -445,6 +487,7 @@ def main(argv):
             child.stderr.close()
 
     code = c.finish(rc)
+    c.summary(started)
     if code < 0:
         sig = -code
         if sig not in (signal.SIGKILL, signal.SIGSTOP):
