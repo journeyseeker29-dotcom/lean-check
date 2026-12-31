@@ -42,7 +42,15 @@ a = subprocess.Popen([sys.executable, "-I", top + "/worker/grok-adapter.py", "--
                       "bypassPermissions", "--sandbox", "off", "--no-memory", "--verbatim"],
                      stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True, env=env, cwd=work)
 assert bot("fix2", "run", text="true").returncode == 2          # another lane has nothing here
-told = bot("fix1", "take").stdout
+for name, text in (("GUIDE.md", "## Money\nguide of LANE\n## A proof, step by step\nPROOFPART\n## A repair, step by step\nREPAIRPART\n"), ("fix1.md", "SHEET")):
+    with open(t + "/bot/" + name, "w") as f:
+        f.write(text)
+short = bot("fix1", "take").stdout
+path = short.split("not with the shell: ")[1].split("]")[0]
+told = open(path, encoding="utf-8").read()
+assert len(short) < 4500 and "guide of fix1" in told and "REPAIRPART" in told and "PROOFPART" not in told and "SHEET" in told, short
+long = bot("fix1", "run", "-n", "12000", text="seq 1 9000").stdout
+assert len(long) < 4500 and len(open(long.split("not with the shell: ")[1].split("]")[0]).read()) > 9000, long
 real = open(t + "/bot/lanes/fix1").read()
 assert "-repair-fix1-" in real
 job = "fix1"
@@ -58,7 +66,7 @@ show = lambda f: subprocess.run(["git", "--git-dir", repo, "show", "solo/" + rea
 assert json.loads(show("msg.json"))["kind"] == "busy", show("msg.json")
 assert "slept" in s.stdout.read() and s.wait() == 0
 kept = [json.loads(x) for x in show("scripts.jsonl").splitlines()]
-assert [k["number"] for k in kept] == [1, 2, 3, 4] and kept[3]["script"].startswith("sleep 12"), kept
+assert [k["number"] for k in kept] == [1, 2, 3, 4, 5] and kept[4]["script"].startswith("sleep 12"), kept
 r = bot(job, "run", text="echo fresh-check.sh").stdout
 assert "before you file" in r and "before you file" not in bot(job, "run", text="true").stdout
 bot(job, "done", text="All done, pushed.")

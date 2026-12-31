@@ -187,7 +187,7 @@ def result(job):
                 return 4
         if m.get("kind") == "result" and m.get("seq") == s["sent"]:
             state(job, {"seq": m["seq"], "sent": m["seq"]})
-            show("%s-%s" % (job, m["seq"]), m.get("output") or "(no output)")
+            show("%s-%s" % (job, m["seq"]), (m.get("output") or "(no output)") + ("\n" + BEFORE_FILING if s.get("reader") else ""))
             spent, most = int(m.get("tokens") or 0), int(m.get("token_limit") or 0)
             over = int(m.get("calls") or 0) >= int(m.get("budget") or 0) or (most and spent >= most)
             print("[exit %s, %s s, call %s of %s%s%s]" % (
@@ -197,8 +197,6 @@ def result(job):
                 " push or the filing (a build error, a style error, the text), check, push or file. Ending the job with nothing"
                 " pushed wastes all of it: do that only when an error has beaten you three times. Never file anything unchecked"
                 if over else ""))
-            if s.get("reader"):
-                print(BEFORE_FILING)
             return 0
         time.sleep(3 if time.monotonic() - started < 60 else 8)
     print("[still running; call again: one.py LANE wait]")
