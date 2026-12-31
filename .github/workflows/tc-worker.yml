@@ -414,7 +414,7 @@ jobs:
             os.fchmod(fd, 0o600)
             with os.fdopen(fd, "w", encoding="utf-8") as f:
                 f.write(os.environ["GROK_BUILD_KEY"].strip() + "\n")
-            PY
+          PY
             unset GROK_BUILD_KEY CLAUDE_CODE_OAUTH_TOKEN
             export XAI_API_KEY=unused-plan-key
             TAUCETI_GROK_CMD="$(python3 -I -c 'import os, shlex; print(shlex.join(["python3", "-I", "/usr/local/lib/tc-grok-adapter.py", "--cursor-agent", "/usr/local/bin/cursor-agent", "--api-key-file", os.path.join(os.environ["RUNNER_TEMP"], "tc-grok-auth", "key")] + (["--worker-notes"] if os.environ.get("KIND") == "fix" else [])))')"
