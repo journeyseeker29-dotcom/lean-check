@@ -438,8 +438,9 @@ def check_workflow(t):
     lines = script.splitlines()
     condition = 'if [ "' + "$" + '{ENGINE:-claude}" = grok ]; then'
     starts = [i for i, l in enumerate(lines) if l.strip() == condition]
-    assert len(starts) == 2
-    start = starts[1]
+    argument_blocks = [i for i in starts if i + 1 < len(lines) and "local keep=() ai=0" in lines[i + 1]]
+    assert len(argument_blocks) == 1
+    start = argument_blocks[0]
     end = next(i for i in range(start, len(lines)) if lines[i].strip() == "fi")
     block = "\n".join(lines[start:end + 1])
     for kind in ("fix", "roadmap"):
