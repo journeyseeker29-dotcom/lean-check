@@ -5,7 +5,7 @@ t = tempfile.mkdtemp()
 repo = t + "/repo.git"
 subprocess.run(["git", "init", "-q", "--bare", repo], check=True)
 work = t + "/work"; os.mkdir(work)
-env = {**os.environ, "TC_BRIDGE_REPO": repo, "TC_BRIDGE_HOME": t + "/bot", "GITHUB_RUN_ID": "77", "KIND": "fix", "TC_BRIDGE_LIFE": "3"}
+env = {**os.environ, "TC_BRIDGE_REPO": repo, "TC_BRIDGE_HOME": t + "/bot", "GITHUB_RUN_ID": "77", "GROK_TEST_HANDOVER_ROUNDS": "2", "KIND": "fix", "TC_BRIDGE_LIFE": "3"}
 mach = [sys.executable, "-I", top + "/worker/mach.py"]
 exe = t + "/cursor-agent"
 with open(top + "/worker/bot-bridge.py") as f, open(exe, "w") as g:
@@ -35,7 +35,7 @@ for c in (["init", "-q"], ["add", "."], ["-c", "user.name=a", "-c", "user.email=
     subprocess.run(["git", "-C", seed, *c], check=True)
 
 prompt = "Task: fix pull request #1.\n" + "x" * 70000 + "\nEND"
-a = subprocess.Popen([sys.executable, "-I", top + "/worker/grok-adapter.py", "--cursor-agent", exe, "--api-key-file", key,
+a = subprocess.Popen([sys.executable, "-I", top + "/worker/grok-adapter.py", "--cursor-agent", exe, "--no-handover", "--api-key-file", key,
                       "-p", prompt, "-m", "grok-4.7", "--output-format", "streaming-json", "--permission-mode",
                       "bypassPermissions", "--sandbox", "off", "--no-memory", "--verbatim"],
                      stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True, env=env, cwd=work)
@@ -45,7 +45,7 @@ told = bot(job, "task").stdout
 assert prompt in told and "earlier.jsonl" in told
 assert "from the lost machine" in bot(job, "run", text="cat /tmp/tc-bridge/" + job + "/earlier.jsonl").stdout
 r = bot(job, "run", text="pwd; echo hello > a.txt; seq 1 5000; exit 3").stdout
-assert work in r and "characters cut" in r and "[exit 3" in r and len(r) < 4400, r
+assert work in r and "characters cut" in r and "[exit 3" in r and "of 1.0 million tokens" in r and len(r) < 4450, r
 assert "hello" in bot(job, "run", text="cat a.txt; sleep 30 &\necho 'q\"uote $HOME'").stdout
 s = subprocess.Popen([*mach, job, "run"], stdin=subprocess.PIPE, stdout=subprocess.PIPE, text=True, env=env)
 s.stdin.write("sleep 12; echo slept"); s.stdin.close()

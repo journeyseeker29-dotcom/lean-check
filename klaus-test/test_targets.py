@@ -26,6 +26,10 @@ for name, core, record in (("Aa", True, '[{"id":"Layer 1","state":"done"},{"id":
     open(os.path.join(root, name, "STATUS.md"), "w").write('<!--tauceti-coverage:v1 {"layers":%s}-->\n' % record)
 check("only the open, unblocked layer of a core roadmap", [(x[1], x[2]) for x in G.layers(root)] == [("Aa", "Layer 2")])
 text = "# T\n## Layer 1: a\nx\n### 1.1 b\ny\n## Layer 12: c\nz\n## Layer 2\nw"
+os.mkdir(os.path.join(root, "Ee"))
+open(os.path.join(root, "Ee", "metadata.toml"), "w").write("core = true\n")
+open(os.path.join(root, "Ee", "STATUS.md"), "w").write('<!--tauceti-coverage:v1 {"layers":[{"id":"1","state":"untouched"},{"id":"2","state":"done"},{"id":"3","state":"untouched"}]}-->')
+check("an untouched layer only after groundwork", [x[2] for x in G.layers(root) if x[1] == "Ee"] == ["3"])
 check("place of Layer 1 with its parts", G.place(text, "Layer 1") == (2, 5))
 check("Layer 2 is not Layer 12", G.place(text, "Layer 2") == (8, 9))
 items = [("d", "R%d" % i, "Layer %d" % j, "partial", "") for i in range(50) for j in range(1 + i % 3)]
@@ -44,7 +48,7 @@ base = os.path.join(folder, "TauCetiRoadmap")
 every = G.layers(base)
 found = sum(1 for x in every if G.place(G.read(os.path.join(x[0], "README.md")), x[2])[0])
 print(f"{len(every)} open layers in {len({x[1] for x in every})} roadmaps, heading found for {found}", flush=True)
-check("many open layers", len(every) > 3000)
+check("many open layers", len(every) > 2500)
 check("nearly every heading found", found > 0.9 * len(every))
 sizes = []
 for seed in ("a", "b", "c"):

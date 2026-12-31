@@ -4,8 +4,9 @@
   targets.py <roadmap folder> [--count N] [--seed S]
 
 <roadmap folder> is the folder TauCetiRoadmap/ with one folder per roadmap. Drawn are layers which the project's own status record
-(STATUS.md, `tauceti-coverage`) calls partial or untouched, of roadmaps with `core = true`, each roadmap at most once, every one
-equally likely, whatever its difficulty. Left out: roadmaps with a valid claim, with an intention assigned to somebody, those
+(STATUS.md, `tauceti-coverage`) calls partial, or untouched after a layer that is done or partial (so that groundwork is there), of
+roadmaps with `core = true`, each roadmap at most once, every one equally likely. The worker takes the hardest result of the
+list that it can prove (owner, 31 Dec: hard proofs). Left out: roadmaps with a valid claim, with an intention assigned to somebody, those
 in SKIP (other workers have parts of them), and layers whose record itself says that they are blocked. For each one it prints
 what remains, the open pull requests of that roadmap on both servers and where the layer stands in the README; for the first
 three also the text. A source that cannot be read is named: then the worker checks that by hand. The list replaces the
@@ -46,7 +47,11 @@ def layers(root):
             record = json.loads(m.group(1))["layers"] if m else []
         except (ValueError, KeyError):
             record = []
+        ground = False
         for x in record:
+            before, ground = ground, ground or x.get("state") in ("partial", "done")
+            if x.get("state") == "untouched" and not before:
+                continue
             rest = T.clean(x.get("remaining"), 600)
             if x.get("state") in ("partial", "untouched") and not BLOCKED.search(rest):
                 out.append((d, name, T.clean(x.get("id"), 60), x["state"], rest))
@@ -145,7 +150,7 @@ def main(argv):
     status = T.refresh(quiet=True)
     refs, wanted = claimed(), intentions()
     picked = draw(items, count, refs, wanted, rng)
-    print(f"targets: {len(picked)} of {len(items)} open layers, drawn at random. Take the FIRST that meets all conditions.")
+    print(f"targets: {len(picked)} of {len(items)} open layers, drawn at random. Take the HARDEST result among them whose needs are all on main.")
     for bad, what in ((refs is None, "the claims"), (wanted is None, "the assigned intentions")):
         if bad:
             print(f"NOT CHECKED: {what} could not be read; check your target by hand")

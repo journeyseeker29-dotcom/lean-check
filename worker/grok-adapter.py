@@ -60,6 +60,12 @@ def parse(argv):
             elif a == "--worker-notes":
                 i += 1
                 notes = True
+            elif a == "--no-handover":
+                # The bot bridge: a resumed session there is a NEW helper that knows nothing of the old one, so a
+                # hand-over would cost two fresh starts. One helper does the whole task (60 steps, bot-bridge.py).
+                i += 1
+                global MAX_HANDOVERS
+                MAX_HANDOVERS = 0
             elif a == "--proof-notes" or a.startswith("--proof-notes="):
                 i += 1
                 if proof_notes is not None:
