@@ -349,6 +349,19 @@ def ask(roadmap, terms, me=""):
     return hits
 
 
+def own_claim(j):
+    """True when this valid lease belongs to this worker (TAUCETI_WORKER_ID) and was made within 6 hours."""
+    me = os.environ.get("TAUCETI_WORKER_ID", "")
+    if not me or str(j.get("owner") or "") != me:
+        return False
+    try:
+        made = float(j.get("acquired_at"))
+    except (TypeError, ValueError):
+        return False
+    age = time.time() - made
+    return -300 <= age <= 6 * 3600
+
+
 def claims(roadmap, terms, tok=""):
     """valid claims of the claim store on this roadmap, read now -> (lines, number of claim refs not read).
     A claim is refs/tauceti-claims/author/<roadmap>/<id>; its commit message is the lease (owner, host, expires_at).
@@ -389,7 +402,12 @@ def claims(roadmap, terms, tok=""):
         for kind, key, j in ex.map(lease, take):
             left = (float(j.get("expires_at") or 0) - time.time()) / 60
             if left > 0:
-                out.append(f"{kind:6} {clean(key, 120)} by {clean(j.get('owner'), 20)} on {clean(j.get('host'), 20)}, valid for {left:.0f} more minutes")
+                line = f"{kind:6} {clean(key, 120)} by {clean(j.get('owner'), 20)} on {clean(j.get('host'), 20)}, valid for {left:.0f} more minutes"
+                # A resumed worker asks before it claims again. Its own earlier claim (same worker id, made within 6 hours)
+                # is still its own: it is shown as OWN and does not count as a CLAIM of another worker.
+                if kind == "CLAIM" and own_claim(j):
+                    line = "own   " + line[6:] + "; this worker's own earlier claim, still yours"
+                out.append(line)
     return out, skipped
 
 

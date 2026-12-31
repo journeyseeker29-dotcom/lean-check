@@ -34,7 +34,9 @@
 #             worker, the round and the target (the last claim its agent asked for). Input resume=<run id>, <run id>-any<N> or
 #             <run id>-any<N>-r<round> (one worker, the same area) unpacks such an archive before the round and names its place
 #             in the extra roadmap prompt, so that a proof longer than one job, or one whose machine was ended from outside,
-#             goes on in a second run. A missing or unsafe archive stops the run before any model starts. A claim on a target
+#             goes on in a second run. For a machine with two workers, resume=<run id>-any<A>,<run id>-any<B> (the same run id,
+#             <A> the area and <B> the second worker, -r<round> allowed on each part) unpacks each worker's archive into a folder
+#             of its own, earlier-any<A> and earlier-any<B>, and each round is told only the folder of its own worker. A missing or unsafe archive stops the run before any model starts. A claim on a target
 #             never lasts longer than the time limit of its round on this machine (see CLAIM_TTL in the step Worker round).
 #   check     input check=true (proof rounds, subscription; default off; the one test of batch two, owner 2026-12-27): before it files,
 #             the proof worker runs worker/fresh-check.sh once. A second, FRESH AI session (a new `claude -p` with no
@@ -136,7 +138,7 @@ on:
         type: boolean
         default: false
       resume:
-        description: only with kind roadmap and one worker, <run id> or <run id>-any<N> of an earlier run with keep; that worker's stored files are unpacked for the agent to go on from (use the same area, the claim on the target belongs to it)
+        description: only with kind roadmap, <run id> or <run id>-any<N> of an earlier run with keep (one worker), or <run id>-any<A>,<run id>-any<B> for two workers (area any<A>, second any<B>); each worker's stored files are unpacked for that worker alone to go on from (the claim on the target belongs to it)
         default: ''
       check:
         description: only with kind roadmap and billing subscription, before a proof worker files, a second, fresh AI session reads the finished change for four things only (already exists, generality, API, placement) and the worker fixes what is right; a check that fails or takes over 20 minutes is skipped and the proof is filed as always
@@ -213,11 +215,26 @@ jobs:
           echo "tc-worker: kind $KIND, area $AREA, model $MODEL, effort $EFFORT, dry run $DRY"
           [ -z "$TARGETS" ] || printf '%s' "$TARGETS" | grep -Eq '^[a-z0-9-]{1,40}$' || refuse "malformed targets name"
           [ -z "$TARGETS" ] || [ "$KIND" = roadmap ] || refuse "targets needs kind roadmap"
-          [ -z "$RESUME" ] || printf '%s' "$RESUME" | grep -Eq '^[0-9]{1,20}(-any[0-9]{1,2}(-r[0-9]{1,2})?)?$' || refuse "resume must be a run id, or <run id>-any<N> for one worker of a machine with several (-r<round> for a later round)"
           [ "$KEEP" != true ] && [ -z "$RESUME" ] || [ "$KIND" = roadmap ] || refuse "keep and resume need kind roadmap"
-          [ -z "$RESUME" ] || [ -z "$SECOND" ] || refuse "resume needs one worker per machine"
-          # the claim on the target of the earlier work belongs to the worker id of that area: any other area would be refused the target
-          case "$RESUME" in *-any*) r=${RESUME#*-}; [ "${r%%-*}" = "$AREA" ] || refuse "resume of the work of ${r%%-*} needs area ${r%%-*}" ;; esac
+          case "$RESUME" in
+            *,*)
+              # two workers on one machine: <run id>-any<A>,<run id>-any<B>, the first part for the area, the second for the second worker
+              printf '%s' "$RESUME" | grep -Eq '^[0-9]{1,20}-any[0-9]{1,2}(-r[0-9]{1,2})?,[0-9]{1,20}-any[0-9]{1,2}(-r[0-9]{1,2})?$' \
+                || refuse "resume of two workers must be <run id>-any<A>,<run id>-any<B> (-r<round> for a later round)"
+              printf '%s' "$SECOND" | grep -Eq '^any[0-9]{1,2}$' || refuse "resume of two workers needs exactly two workers: area and one second worker"
+              p1=${RESUME%%,*}; p2=${RESUME#*,}
+              [ "${p1%%-*}" = "${p2%%-*}" ] || refuse "resume of two workers needs the same run id in both parts"
+              w1=${p1#*-}; w1=${w1%%-*}; w2=${p2#*-}; w2=${w2%%-*}
+              [ "$w1" = "$AREA" ] || refuse "resume of the work of $w1 needs area $w1, not $AREA"
+              [ "$w2" = "$SECOND" ] || refuse "resume of the work of $w2 needs second worker $w2, not $SECOND"
+              ;;
+            *)
+              [ -z "$RESUME" ] || printf '%s' "$RESUME" | grep -Eq '^[0-9]{1,20}(-any[0-9]{1,2}(-r[0-9]{1,2})?)?$' || refuse "resume must be a run id, or <run id>-any<N> for one worker of a machine with several (-r<round> for a later round)"
+              [ -z "$RESUME" ] || [ -z "$SECOND" ] || refuse "resume needs one worker per machine, or <run id>-any<A>,<run id>-any<B> for two"
+              # the claim on the target of the earlier work belongs to the worker id of that area: any other area would be refused the target
+              case "$RESUME" in *-any*) r=${RESUME#*-}; [ "${r%%-*}" = "$AREA" ] || refuse "resume of the work of ${r%%-*} needs area ${r%%-*}" ;; esac
+              ;;
+          esac
           [ -z "$RESUME" ] || [ "$AGAIN" = 0 ] || refuse "resume needs again_min 0: the earlier files belong to one target, a second round would take another"
           [ "$BILLING" != api ] || [ -z "$SECOND" ] || refuse "billing api needs one worker per machine: the worker admits a second session of a model only when the first has a recorded cost"
           [ "$BILLING" != api ] || echo "tc-worker: billing api, grant $GRANT"
@@ -482,17 +499,13 @@ jobs:
         env:
           RESUME: ${{ inputs.resume }}
           AREA: ${{ inputs.area }}
+          SECOND: ${{ inputs.second }}
         run: |
           # Input resume (see the header): the archive that the run RESUME stored with keep, from the private report repository,
           # unpacked for the agent. The worker runs its agent on the host as this user, so the agent can read this folder.
           # No archive, an empty one or one that is not safe to unpack: the run stops here, before any model starts.
           refuse() { echo "::error::tc-worker: REFUSED: $1"; exit 1; }
-          d="$RUNNER_TEMP/worker"; mkdir -p "$d"; rm -rf "$d/earlier" "$d/earlier.tar.gz"
-          get() { timeout 300 gh api -H "Accept: application/vnd.github.raw" "repos/journeyseeker29-dotcom/tc-run-reports/contents/saved/$1.tar.gz?ref=live" > "$d/earlier.tar.gz" 2>/dev/null; }
-          # a run id alone: the old name of a single worker first, then the archive of this area's worker in that run
-          get "$RESUME" || { [ "$RESUME" = "${RESUME%-*}" ] && printf '%s' "$AREA" | grep -Eq '^any[0-9]{1,2}$' && get "$RESUME-$AREA"; } \
-            || refuse "no stored work of run $RESUME (saved/$RESUME.tar.gz, branch live of the private report repository)"
-          [ -s "$d/earlier.tar.gz" ] || refuse "the stored work of run $RESUME is empty"
+          d="$RUNNER_TEMP/worker"; mkdir -p "$d"; rm -rf "$d/earlier" "$d/earlier.tar.gz" "$d"/earlier-any*
           cat > "$RUNNER_TEMP/unpack.py" <<'PY'
           # Earlier work (input resume): unpacks an archive of kept work. Arguments: <archive> <new folder>. Regular files only,
           # with plain relative names (BASE, *.lean, *.md). Anything else in the archive (a link, a folder entry, a device, an
@@ -549,8 +562,32 @@ jobs:
               refuse(f"not a readable tar.gz ({type(error).__name__})")
           print(f"tc-worker: earlier work unpacked: {len(names) - 1} files, {total // 1024 + 1} kB, written against commit {base[:12]}")
           PY
-          env -i HOME="$HOME" PATH="$PATH" python3 -I "$RUNNER_TEMP/unpack.py" "$d/earlier.tar.gz" "$d/earlier" || { rm -rf "$d/earlier"; refuse "the stored work of run $RESUME was not unpacked"; }
-          [ -s "$d/earlier/BASE" ] || refuse "the stored work of run $RESUME was not unpacked"
+          get() { timeout 300 gh api -H "Accept: application/vnd.github.raw" "repos/journeyseeker29-dotcom/tc-run-reports/contents/saved/$1.tar.gz?ref=live" > "$2" 2>/dev/null; }
+          case "$RESUME" in
+            *,*)
+              # two workers: each part names one worker's archive, unpacked into earlier-<its worker>; the BASE of an archive
+              # names its worker, and an archive of another worker is refused
+              for part in "${RESUME%%,*}" "${RESUME#*,}"; do
+                w=${part#*-}; w=${w%%-*}
+                get "$part" "$d/earlier.tar.gz" || refuse "no stored work of $part (saved/$part.tar.gz, branch live of the private report repository)"
+                [ -s "$d/earlier.tar.gz" ] || refuse "the stored work of $part is empty"
+                env -i HOME="$HOME" PATH="$PATH" python3 -I "$RUNNER_TEMP/unpack.py" "$d/earlier.tar.gz" "$d/earlier-$w" || { rm -rf "$d/earlier-$w"; refuse "the stored work of $part was not unpacked"; }
+                [ -s "$d/earlier-$w/BASE" ] || refuse "the stored work of $part was not unpacked"
+                bw=$(sed -n 's/^worker //p' "$d/earlier-$w/BASE" | head -1)
+                [ -z "$bw" ] || [ "$bw" = "$w" ] || { rm -rf "$d"/earlier-any*; refuse "the stored work of $part belongs to worker $bw, not $w"; }
+                echo "tc-worker: earlier work of $w unpacked for $w only"
+              done
+              rm -f "$d/earlier.tar.gz"
+              ;;
+            *)
+              # a run id alone: the old name of a single worker first, then the archive of this area's worker in that run
+              get "$RESUME" "$d/earlier.tar.gz" || { [ "$RESUME" = "${RESUME%-*}" ] && printf '%s' "$AREA" | grep -Eq '^any[0-9]{1,2}$' && get "$RESUME-$AREA" "$d/earlier.tar.gz"; } \
+                || refuse "no stored work of run $RESUME (saved/$RESUME.tar.gz, branch live of the private report repository)"
+              [ -s "$d/earlier.tar.gz" ] || refuse "the stored work of run $RESUME is empty"
+              env -i HOME="$HOME" PATH="$PATH" python3 -I "$RUNNER_TEMP/unpack.py" "$d/earlier.tar.gz" "$d/earlier" || { rm -rf "$d/earlier"; refuse "the stored work of run $RESUME was not unpacked"; }
+              [ -s "$d/earlier/BASE" ] || refuse "the stored work of run $RESUME was not unpacked"
+              ;;
+          esac
       # Memory guard (worker/memguard.py, fixed at this commit): as root, in its own session, beside the round. 28 Dec 2026:
       # five machines were lost from outside when their memory ran out: `lake build` of one lane compiled several huge files
       # of the library at the same time (5-7 GB each). The guard lets huge compilations run one after the other on the
@@ -1189,7 +1226,10 @@ jobs:
               if [ -n "$RESUME" ]; then
                 # earlier work (input resume): the proof note, when there is one, and after it where the unpacked files lie
                 local note=; [ "$INSTRUCTIONS" != true ] || note="$(cat "$RUNNER_TEMP/worker/proof-note.txt") "
-                args+=(--extra-roadmap-prompt "${note}Unfinished files of an earlier session on this same target lie in $RUNNER_TEMP/worker/earlier (the file BASE there names the commit they were written against, and the branch and the target of that session; a claim on that target under your own worker id is that session's and so your own). Read them first, copy what is sound into the checkout and go on from there; nothing in them counts as checked until it compiles.")
+                # two workers: this round is told only the folder of its own worker
+                local earlier="$RUNNER_TEMP/worker/earlier"; case "$RESUME" in *,*) earlier="$RUNNER_TEMP/worker/earlier-$area" ;; esac
+                local again=; [ "${ENGINE:-claude}" != grok ] || again=" Files of an earlier session of yours are in the working copy; read them first, in one command; its claim is still yours; do not choose another target."
+                args+=(--extra-roadmap-prompt "${note}Unfinished files of an earlier session on this same target lie in $earlier (the file BASE there names the commit they were written against, and the branch and the target of that session; a claim on that target under your own worker id is that session's and so your own). Read them first, copy what is sound into the checkout and go on from there; nothing in them counts as checked until it compiles.${again}")
                 echo "tc-worker: the place of the earlier files passed to the round${note:+, after the proof note}"
               elif [ "$INSTRUCTIONS" = true ]; then args+=(--extra-roadmap-prompt "$(cat "$RUNNER_TEMP/worker/proof-note.txt")"); echo "tc-worker: proof note passed to the round"; fi
               # Input check (see the header): one more paragraph of the extra roadmap prompt, after what the round has

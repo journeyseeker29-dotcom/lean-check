@@ -335,6 +335,7 @@ def check_workflow():
         ".github/workflows/tc-worker.yml", ".github/workflows/try.yml",
         "worker/grok-adapter.py", "worker/grok-live-test.py", "worker/grok-recorded.jsonl", "worker/grok-frugal-recorded.jsonl",
         "worker/test_grok_adapter.py", "worker/fresh-check-loop.sh", "worker/grok-check.py",
+        "worker/taken.py",
         "worker/grok-check-recorded.json", "worker/test_grok_proof.py",
     }
     assert changed <= allowed, changed - allowed
@@ -414,6 +415,184 @@ shutil.copyfile(Path(os.environ["TEST_ROOT"]) / "worker" / src.rsplit("/", 1)[1]
     assert start in script and 'bash "$RUNNER_TEMP/worker/fresh-check-loop.sh" "$RUNNER_TEMP/worker" $$' in script
     print(f"ok: branch workflow, preflight key cleanup, credentials selection; bash -n on {count} steps")
     return by
+
+
+
+SENTENCE = "Files of an earlier session of yours are in the working copy; read them first, in one command; its claim is still yours; do not choose another target."
+
+
+def make_archive(path, worker, files):
+    import io, tarfile
+    note = ("0" * 40 + "\nhead " + "1" * 40 + "\nbranch roadmap/x\nrun 123\nfiles %d\nworker %s\nround 1\n" % (len(files), worker)).encode()
+    buf = io.BytesIO()
+    with tarfile.open(fileobj=buf, mode="w:gz") as tar:
+        for name, data in [("BASE", note), *sorted(files.items())]:
+            info = tarfile.TarInfo(name)
+            info.size = len(data)
+            tar.addfile(info, io.BytesIO(data))
+    path.write_bytes(buf.getvalue())
+
+
+def l_is_fi(lines, i):
+    return lines[i].strip() == "fi" and lines[i].startswith("              fi")
+
+
+def check_resume(by):
+    check = by["Input check"]["run"]
+
+    def inputs(**kw):
+        e = dict(os.environ, ENGINE="grok", AREA="any41", EFFORT="high", MODEL="grok-4.7",
+                 BILLING="subscription", GRANT="10", TARGETS="", RESUME="", KEEP="false", CHECK="false",
+                 HAVE_CLAUDE="false", HAVE_GH="true", HAVE_FORGE="true",
+                 DRY="true", KIND="roadmap", SKIP="", SECOND="", AGAIN="0")
+        e.update(kw)
+        return subprocess.run(["bash", "-e", "-c", check], env=e, text=True, capture_output=True, timeout=10)
+
+    for resume in ("123", "123-any41", "123-any41-r2"):
+        p = inputs(RESUME=resume)
+        assert p.returncode == 0, (resume, p.stdout, p.stderr)
+    p = inputs(RESUME="123-any41", SECOND="any42")
+    assert p.returncode != 0 and "resume needs one worker" in p.stdout, p.stdout
+    p = inputs(RESUME="123-any42")
+    assert p.returncode != 0 and "needs area any42" in p.stdout, p.stdout
+    p = inputs(RESUME="123-any41,123-any42", SECOND="any42")
+    assert p.returncode == 0, (p.stdout, p.stderr)
+    p = inputs(RESUME="123-any41-r2,123-any42-r3", SECOND="any42")
+    assert p.returncode == 0, (p.stdout, p.stderr)
+    bad = [
+        (dict(RESUME="123-any41,123-any42", AREA="any42", SECOND="any41"), "needs area any41"),
+        (dict(RESUME="123-any41,123-any42", SECOND="any43"), "needs second worker any42"),
+        (dict(RESUME="123-any41,123-any42"), "exactly two workers"),
+        (dict(RESUME="123-any41,124-any42", SECOND="any42"), "same run id"),
+        (dict(RESUME="123-any41,123-any42,123-any43", SECOND="any42"), "must be"),
+        (dict(RESUME="123-any41,123-any42", SECOND="any42,any43"), "exactly two workers"),
+    ]
+    for kw, needle in bad:
+        p = inputs(**kw)
+        assert p.returncode != 0 and needle in p.stdout and "REFUSED" in p.stdout, (kw, p.stdout, p.stderr)
+    print("ok: one-worker resume unchanged; two-worker resume accepted only for matching area and second worker")
+
+    earlier = by["Earlier work"]["run"]
+    with tempfile.TemporaryDirectory() as td:
+        t = Path(td)
+        store = t / "store"
+        store.mkdir()
+        make_archive(store / "123-any41.tar.gz", "any41", {"TauCeti/A.lean": b"-- any41 own\n", "notes-a.md": b"a\n"})
+        make_archive(store / "123-any42.tar.gz", "any42", {"TauCeti/B.lean": b"-- any42 own\n"})
+        binf = t / "bin"
+        binf.mkdir()
+        executable(binf / "gh", """#!/usr/bin/env python3
+import os, sys
+from pathlib import Path
+url = sys.argv[-1]
+name = url.split("/saved/", 1)[1].split(".tar.gz", 1)[0]
+src = Path(os.environ["STORE"]) / (name + ".tar.gz")
+if not src.exists():
+    sys.exit(1)
+sys.stdout.buffer.write(src.read_bytes())
+""")
+
+        def restore(resume, area, second=""):
+            temp = t / ("run-" + resume.replace(",", "_"))
+            if temp.exists():
+                shutil.rmtree(temp)
+            temp.mkdir()
+            e = dict(os.environ, PATH=str(binf) + ":" + os.environ["PATH"], RUNNER_TEMP=str(temp),
+                     RESUME=resume, AREA=area, SECOND=second, STORE=str(store), HOME=str(t))
+            q = subprocess.run(["bash", "-e", "-c", earlier], env=e, text=True, capture_output=True, timeout=30)
+            return q, temp / "worker"
+
+        q, w = restore("123-any41", "any41")
+        assert q.returncode == 0, (q.stdout, q.stderr)
+        assert (w / "earlier" / "TauCeti" / "A.lean").read_text() == "-- any41 own\n"
+        assert not list(w.glob("earlier-any*"))
+
+        q, w = restore("123-any41,123-any42", "any41", "any42")
+        assert q.returncode == 0, (q.stdout, q.stderr)
+        a = sorted(x.relative_to(w / "earlier-any41").as_posix() for x in (w / "earlier-any41").rglob("*") if x.is_file())
+        b = sorted(x.relative_to(w / "earlier-any42").as_posix() for x in (w / "earlier-any42").rglob("*") if x.is_file())
+        assert a == ["BASE", "TauCeti/A.lean", "notes-a.md"], a
+        assert b == ["BASE", "TauCeti/B.lean"], b
+        assert not (w / "earlier").exists()
+
+        make_archive(store / "124-any42.tar.gz", "any41", {"TauCeti/A.lean": b"-- any41 own\n"})
+        make_archive(store / "124-any41.tar.gz", "any41", {"TauCeti/A.lean": b"-- any41 own\n"})
+        q, w = restore("124-any41,124-any42", "any41", "any42")
+        assert q.returncode != 0 and "belongs to worker any41, not any42" in q.stdout, (q.stdout, q.stderr)
+        q, w = restore("125-any41,125-any42", "any41", "any42")
+        assert q.returncode != 0 and "no stored work of 125-any41" in q.stdout, (q.stdout, q.stderr)
+    print("ok: one-worker restore unchanged; two-worker restore gives each worker only its own files")
+
+    script = by["Worker round"]["run"]
+    lines = script.splitlines()
+    start = next(i for i, l in enumerate(lines) if l.strip() == 'if [ -n "$RESUME" ]; then')
+    end = next(i for i in range(start, len(lines)) if lines[i].strip().startswith('elif [ "$INSTRUCTIONS" = true ]'))
+    block = "\n".join(lines[start:end] + ["              fi"])
+
+    def prompt(engine, resume, area, instructions="false"):
+        body = ("round() {\nlocal area=$1 args=()\n" + block + "\nprintf '%s\\n' \"${args[@]}\"\n}\n"
+                "round " + area + "\n")
+        with tempfile.TemporaryDirectory() as td:
+            temp = Path(td)
+            (temp / "worker").mkdir()
+            (temp / "worker" / "proof-note.txt").write_text("PROOF NOTE.")
+            e = dict(os.environ, ENGINE=engine, RESUME=resume, INSTRUCTIONS=instructions, RUNNER_TEMP=str(temp), KIND="roadmap")
+            q = subprocess.run(["bash", "-e", "-c", body], env=e, text=True, capture_output=True, timeout=10)
+            assert q.returncode == 0, (q.stdout, q.stderr)
+            args = q.stdout.splitlines()
+            return args[args.index("--extra-roadmap-prompt") + 1], str(temp)
+
+    text, temp = prompt("grok", "123-any41", "any41")
+    assert SENTENCE in text and (temp + "/worker/earlier ") in text, text
+    text, temp = prompt("claude", "123-any41", "any41")
+    assert SENTENCE not in text and (temp + "/worker/earlier ") in text, text
+    text, temp = prompt("grok", "123-any41,123-any42", "any41")
+    assert SENTENCE in text and (temp + "/worker/earlier-any41 ") in text and "earlier-any42" not in text, text
+    text, temp = prompt("grok", "123-any41,123-any42", "any42")
+    assert SENTENCE in text and (temp + "/worker/earlier-any42 ") in text and "earlier-any41" not in text, text
+    text, _ = prompt("grok", "123-any41,123-any42", "any42", "true")
+    assert text.startswith("PROOF NOTE.") and SENTENCE in text, text
+    print("ok: resumed Grok prompt contains the sentence; each of two workers is told only its own folder")
+
+    spec = importlib.util.spec_from_file_location("taken", ROOT / "worker" / "taken.py")
+    taken = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(taken)
+    now = time.time()
+    leases = {
+        "own": {"owner": "worker41", "host": "h1", "acquired_at": now - 3600, "expires_at": now + 3600},
+        "foreign": {"owner": "worker7", "host": "h2", "acquired_at": now - 600, "expires_at": now + 3600},
+        "old": {"owner": "worker41", "host": "h1", "acquired_at": now - 7 * 3600, "expires_at": now + 600},
+        "expired": {"owner": "worker41", "host": "h1", "acquired_at": now - 600, "expires_at": now - 10},
+    }
+    refs = [{"ref": "refs/tauceti-claims/author/Roadmap/" + k, "object": {"sha": k}} for k in leases]
+
+    def fake_get(url, tok=""):
+        if "matching-refs" in url:
+            return refs, {}
+        sha = url.rsplit("/", 1)[1]
+        return {"message": json.dumps(leases[sha])}, {}
+
+    taken.get = fake_get
+    old_wid = os.environ.get("TAUCETI_WORKER_ID")
+    try:
+        os.environ["TAUCETI_WORKER_ID"] = "worker41"
+        out, _ = taken.claims("Roadmap", ["1.2"])
+        by_key = {l.split()[1]: l for l in out}
+        assert by_key["author/Roadmap/own"].startswith("own"), out
+        assert "still yours" in by_key["author/Roadmap/own"], out
+        assert by_key["author/Roadmap/foreign"].startswith("CLAIM"), out
+        assert by_key["author/Roadmap/old"].startswith("CLAIM"), out
+        assert "author/Roadmap/expired" not in by_key, out
+        assert sum(1 for l in out if l.startswith("CLAIM")) == 2, out
+        os.environ.pop("TAUCETI_WORKER_ID")
+        out, _ = taken.claims("Roadmap", ["1.2"])
+        assert all(l.startswith("CLAIM") for l in out) and len(out) == 3, out
+    finally:
+        if old_wid is None:
+            os.environ.pop("TAUCETI_WORKER_ID", None)
+        else:
+            os.environ["TAUCETI_WORKER_ID"] = old_wid
+    print("ok: own earlier claim within 6 hours is ours; foreign, older and unknown-worker claims stay CLAIM")
 
 
 def follower(script, home, engine):
@@ -521,6 +700,7 @@ if __name__ == "__main__":
         ("reader", check_reader),
         ("workflow", check_workflow),
         ("live view", lambda: check_live(by)),
+        ("resume", lambda: check_resume(by)),
     ):
         try:
             test()
