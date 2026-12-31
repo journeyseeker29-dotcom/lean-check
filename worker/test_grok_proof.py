@@ -419,7 +419,7 @@ shutil.copyfile(Path(os.environ["TEST_ROOT"]) / "worker" / src.rsplit("/", 1)[1]
 
 
 
-SENTENCE = "Files of an earlier session of yours are in the working copy; read them first, in one command; its claim is still yours; do not choose another target."
+SENTENCE = "Copy the files of your earlier session from the folder named above into the checkout first in one command; its claim is still yours; do not choose another target."
 
 
 def make_archive(path, worker, files):
