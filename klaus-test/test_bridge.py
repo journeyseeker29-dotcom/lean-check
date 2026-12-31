@@ -74,7 +74,7 @@ bot(job, "done", text="All done, pushed.")
 out, err = a.communicate(timeout=120)
 print(out[-1500:], err[-800:])
 kinds = [json.loads(x)["type"] for x in out.splitlines() if x.startswith("{")]
-assert a.returncode == 0 and kinds.count("tool_call") == 6 and kinds[-1] == "end" and "All done, pushed." in out, kinds
+assert a.returncode == 0 and kinds.count("tool_call") == 7 and kinds[-1] == "end" and "All done, pushed." in out, kinds
 left = subprocess.run(["git", "--git-dir", repo, "branch"], capture_output=True, text=True).stdout.split()
 assert left == ["lost/fix1"], left      # the unpushed New.lean: earlier commands and the new ones are kept
 kept = subprocess.run(["git", "--git-dir", repo, "show", "lost/fix1:scripts.jsonl"], capture_output=True, text=True).stdout
