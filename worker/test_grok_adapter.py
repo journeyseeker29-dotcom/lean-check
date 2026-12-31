@@ -729,8 +729,9 @@ def check_handover(t):
         assert m and int(m.group(1)) == i, (line, detail)
         parsed.append(m.groups())
     assert [g[1] for g in parsed] == ["work", "note", "work", "note", "work"], (lines, detail)
-    # Calls 1 and 3 were ended by the adapter (SIGTERM) for the hand-over: no final result, usage unknown.
-    assert [g[5] for g in parsed] == ["unknown", "22/200/2", "unknown", "42/400/4", "52/500/5"], (lines, detail)
+    # This fake reports usage events during the session, so even the sessions ended by SIGTERM
+    # (calls 1 and 3) have known usage here; a session without any usage report prints "unknown".
+    assert [g[5] for g in parsed] == ["12/100/1", "22/200/2", "32/300/3", "42/400/4", "52/500/5"], (lines, detail)
     for g in parsed:
         assert int(g[3]) >= 1 and int(g[6]) >= 12000 * int(g[3]), (lines, detail)
     summary = [x for x in err.splitlines() if x.startswith("grok-adapter summary:")][0]
