@@ -112,6 +112,32 @@ def mine(lane, ids):
     return sorted(j for j in ids if want.fullmatch(j))[-1:]
 
 
+def show(name, text):
+    """The bot's shell shows about 5000 characters; a longer text goes into a file that its Read tool shows in one piece."""
+    if len(text) <= 4500:
+        print(text)
+        return
+    os.makedirs(os.path.join(HOME, "out"), exist_ok=True)
+    path = os.path.join(HOME, "out", name + ".txt")
+    with open(path, "w", encoding="utf-8") as f:
+        f.write(text)
+    print("%s\n[...]\n[%d characters. Read the file ONCE, whole, with your Read tool, not with the shell: %s]" % (text[:300], len(text), path))
+
+
+def whole(lane, text):
+    """One text for one job: the operator's guide without the part for the other kind of job, the job sheet, the official task."""
+    def read(name):
+        try:
+            with open(os.path.join(HOME, name), encoding="utf-8") as f:
+                return f.read()
+        except OSError:
+            return ""
+    guide = read("GUIDE.md").replace("LANE", lane)
+    other = "## A repair, step by step" if lane.startswith("any") else "## A proof, step by step"
+    guide = "".join(p for p in re.split(r"(?m)^(?=## )", guide) if not p.startswith(other))
+    return "\n\n".join([guide, "======== JOB SHEET ========\n" + read(lane + ".md"), "======== OFFICIAL TASK ========\n" + text])
+
+
 def take(lane):
     end = time.monotonic() + BLOCK
     while True:
@@ -123,8 +149,9 @@ def take(lane):
             os.makedirs(os.path.join(HOME, "lanes"), exist_ok=True)
             with open(os.path.join(HOME, "lanes", lane), "w", encoding="utf-8") as f:
                 f.write(job)
-            print(fixed_target(text) if "-proof-" in job else text)
-            print("\n[you have the job %s; every further call: one.py %s run, one.py %s done]" % (job, lane, lane))
+            text = fixed_target(text) if "-proof-" in job else text
+            show(lane, text if lane.endswith("-reader") else whole(lane, text))
+            print("[you have the job; every further call: one.py %s run, one.py %s done]" % (lane, lane))
             return 0
         if time.monotonic() > end:
             print("not there yet: call the same command once more")
@@ -160,7 +187,7 @@ def result(job):
                 return 4
         if m.get("kind") == "result" and m.get("seq") == s["sent"]:
             state(job, {"seq": m["seq"], "sent": m["seq"]})
-            print(m.get("output") or "(no output)")
+            show("%s-%s" % (job, m["seq"]), m.get("output") or "(no output)")
             spent, most = int(m.get("tokens") or 0), int(m.get("token_limit") or 0)
             over = int(m.get("calls") or 0) >= int(m.get("budget") or 0) or (most and spent >= most)
             print("[exit %s, %s s, call %s of %s%s%s]" % (
