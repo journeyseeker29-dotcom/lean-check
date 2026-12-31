@@ -130,7 +130,7 @@ def main():
         assert p.returncode == 0, (p.returncode, p.stdout, p.stderr)
         events = [json.loads(x) for x in p.stdout.splitlines()]
         assert [e["type"] for e in events] == [
-            "available_commands", "thought", "thought", "tool_call",
+            "available_commands", "session_started", "thought", "thought", "tool_call",
             "tool_call_update", "text", "text", "usage", "end"], events
         r, rendered = render(p.stdout)
         rendered += r.finish(p.returncode)

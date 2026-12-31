@@ -50,6 +50,8 @@ jobs:
           "$RUNNER_TEMP/test-venv/bin/pip" install --quiet "$RUNNER_TEMP/TauCetiWorker" pyyaml
       - name: Recorded adapter tests (no API usage)
         run: timeout 180 "$RUNNER_TEMP/test-venv/bin/python" -I -X utf8 worker/test_grok_adapter.py "$RUNNER_TEMP/TauCetiWorker"
+      - name: Recorded Grok live view tests (no API usage)
+        run: timeout 120 "$RUNNER_TEMP/test-venv/bin/python" -I -X utf8 worker/test_grok_liveview.py "$RUNNER_TEMP/TauCetiWorker"
   grok_live:
     if: ${{ github.event_name == 'workflow_dispatch' && github.actor == github.repository_owner && github.triggering_actor == github.repository_owner && inputs.test == 'grok-live' }}
     runs-on: ubuntu-24.04
