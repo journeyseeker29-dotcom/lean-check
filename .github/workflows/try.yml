@@ -52,6 +52,7 @@ jobs:
       - name: Recorded adapter tests (no API usage)
         run: timeout 180 "$RUNNER_TEMP/test-venv/bin/python" -I -X utf8 worker/test_grok_adapter.py "$RUNNER_TEMP/TauCetiWorker"
       - name: Read cursor-agent help without a key
+        id: cursor_help
         if: ${{ !cancelled() && steps.dependencies.outcome == 'success' }}
         timeout-minutes: 5
         run: |
@@ -64,6 +65,7 @@ jobs:
           grep -q -- '--api-key-file' "$RUNNER_TEMP/cursor-help.txt"
           git fetch --quiet --depth=1 origin be7502fc04417a26326a3e232a9a20cc64009c2e
       - name: Recorded Grok check, workflow and live view tests (no API usage)
+        if: ${{ !cancelled() && steps.dependencies.outcome == 'success' && steps.cursor_help.outcome == 'success' }}
         run: TEST_REAL_CURSOR_HELP="$RUNNER_TEMP/cursor-help.txt" timeout 180 "$RUNNER_TEMP/test-venv/bin/python" -I -X utf8 worker/test_grok_proof.py "$RUNNER_TEMP/TauCetiWorker"
   grok_live:
     if: ${{ github.event_name == 'workflow_dispatch' && github.actor == github.repository_owner && github.triggering_actor == github.repository_owner && inputs.test == 'grok-live' }}

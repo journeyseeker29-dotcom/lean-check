@@ -328,9 +328,9 @@ def check_workflow(t):
                         if l.strip().startswith("args=(--only ") and
                         (("--only fix," in l) if kind == "fix" else ("--only roadmap" in l)))
         for eng in ("claude", "grok"):
-            body = "f() {\n" + original + "\n" + block + "\nprintf '%s\\n' \"" + "$" + "{args[@]}\"\n}; f"
+            body = "f() {\n" + next(l.strip() for l in lines if l.strip().startswith("local pay=")) + "\n" + original + "\n" + block + "\nprintf '%s\\n' \"" + "$" + "{args[@]}\"\n}; f"
             q = subprocess.run(["bash", "-e", "-c", body],
-                               env=dict(os.environ, ENGINE=eng, MODEL="claude-opus-5-6", EFFORT="high", only=""),
+                               env=dict(os.environ, BILLING="subscription", ENGINE=eng, MODEL="claude-opus-5-6", EFFORT="high", only=""),
                                text=True, capture_output=True, timeout=10)
             assert q.returncode == 0, q.stderr
             args = q.stdout.splitlines()
