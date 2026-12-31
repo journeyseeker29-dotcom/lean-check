@@ -81,7 +81,30 @@ def remote(pattern):
     return {line.split("\t")[1]: line.split("\t")[0] for line in out.splitlines() if "\t" in line}
 
 
+def renew():
+    """The newest HELPER.md, BRIDGE.md and mach.py of our private repository; a failure changes nothing."""
+    if os.environ.get("TC_BRIDGE_REPO"):
+        return          # a test
+    for name in ("HELPER.md", "BRIDGE.md", "mach.py"):
+        try:
+            p = subprocess.run(["gh", "api", "-H", "Accept: application/vnd.github.raw",
+                                "repos/journeyseeker29-dotcom/bot-comms/contents/grok/bridge/" + name],
+                               stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, timeout=40)
+            path = os.path.join(HOME, name)
+            old = open(path, "rb").read() if os.path.exists(path) else b""
+            if p.returncode or len(p.stdout) < 800 or p.stdout == old:
+                continue
+            if name == "mach.py":
+                compile(p.stdout, name, "exec")
+            with open(path + ".new", "wb") as f:
+                f.write(p.stdout)
+            os.replace(path + ".new", path)
+        except (OSError, subprocess.TimeoutExpired, SyntaxError, ValueError):
+            pass
+
+
 def next_jobs():
+    renew()
     end = time.monotonic() + BLOCK
     while True:
         refs = remote("refs/heads/job/*")
