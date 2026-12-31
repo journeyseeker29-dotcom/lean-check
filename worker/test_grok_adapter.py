@@ -291,7 +291,7 @@ def check_workflow(t):
     setup = script[:script.index("# every run, both ways to pay:")]
     temp = t / "runner"
     temp.mkdir()
-    e = dict(os.environ, ENGINE="grok", GROK_BUILD_KEY=KEY, RUNNER_TEMP=str(temp), KIND="fix")
+    e = dict(os.environ, ENGINE="grok", GROK_BUILD_KEY=KEY, RUNNER_TEMP=str(temp), KIND="fix", MODEL="claude-opus-5-6")
     inspect = "import json,os; print(json.dumps({k:os.environ.get(k) for k in ['GROK_BUILD_KEY','XAI_API_KEY','TAUCETI_GROK_CMD','MODEL']}))"
     q = subprocess.run(["bash", "-e", "-c", setup + "\npython3 -I -c " + shlex.quote(inspect)],
                        env=e, text=True, capture_output=True, timeout=10)
