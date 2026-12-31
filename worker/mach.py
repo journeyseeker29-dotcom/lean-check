@@ -21,6 +21,16 @@ AUTH = ["-c", "credential.helper=", "-c", "credential.helper=!gh auth git-creden
         "-c", "http.lowSpeedLimit=1000", "-c", "http.lowSpeedTime=60"]
 
 
+BEFORE_FILING = """
+[before you file: the reviewers' usual findings; put all answers into one script of searches and one of edits]
+1. Every lemma you added: does Mathlib or Tau Ceti have it already, or does `simp`/one `rw` give it? Then use that and delete yours.
+2. Every general helper (it does not mention your main object): not private in your file, but public beside its topic's API, in full generality: any point t and not only 0, the weakest typeclass (RankFinite, not Finite; Semiring, not Field) that compiles.
+3. Q3, hypothesis by hypothesis AND instance by instance, for EACH public theorem: one concrete counterexample to THAT theorem without it, checked by hand, or "needed to state it". One example for several theorems must break every one of them.
+4. Names follow the conclusion, left to right, like the neighbours in the same file; the namespace is the main argument's type.
+5. No theorem with "and" as its conclusion, no `let` that only restates the goal, no argument done twice: make it a lemma or use one that exists.
+Then build and verify once more, and file."""
+
+
 def git(folder, *args, data=None, limit=90):
     p = subprocess.run(["git", *AUTH, "--git-dir", folder, *args], input=data, stdout=subprocess.PIPE,
                        stderr=subprocess.PIPE, timeout=limit, env={**os.environ, "GIT_TERMINAL_PROMPT": "0"})
@@ -145,6 +155,8 @@ def result(job):
                 " push or the filing (a build error, a style error, the text), check, push or file. Ending the job with nothing"
                 " pushed wastes all of it: do that only when an error has beaten you three times. Never file anything unchecked"
                 if over else ""))
+            if s.get("reader"):
+                print(BEFORE_FILING)
             return 0
         time.sleep(3 if time.monotonic() - started < 60 else 8)
     print("[still running; call again: mach.py %s wait]" % job)
@@ -168,8 +180,9 @@ def main(a):
             print("the command before this one still runs; its result first:")
             return result(job)
         cut = int(a[a.index("-n") + 1]) if "-n" in a else 4000
-        send(job, {"kind": "run", "seq": s["seq"] + 1, "script": sys.stdin.read(), "cut": cut})
-        state(job, {"seq": s["seq"], "sent": s["seq"] + 1})
+        script = sys.stdin.read()
+        send(job, {"kind": "run", "seq": s["seq"] + 1, "script": script, "cut": cut})
+        state(job, {"seq": s["seq"], "sent": s["seq"] + 1, "reader": "fresh-check.sh" in script})
         return result(job)
     if what == "wait":
         return result(job)
