@@ -2,7 +2,7 @@
 """Stands where cursor-agent stands: hands the prompt to the Grok bot and runs the bot's commands on this machine.
 
 No AI and no login of an AI is in here. The two sides talk through the private report repository, by git only:
-branch job/<id>/out is written by this machine, branch job/<id>/in by the bot, each is always one commit with the
+branch solo/<id>/out is written by this machine, branch solo/<id>/in by the bot, each is always one commit with the
 file msg.json, and the two sides take turns. Beside it the machine keeps scripts.jsonl, every command so far: if the
 machine is lost, the branch stays and nothing has to be thought out again. The events this program prints are those of cursor-agent.
 """
@@ -97,11 +97,11 @@ class Line:
         tree = self.git("mktree", data=entries.encode())
         commit = self.git("-c", "user.name=bridge", "-c", "user.email=bridge@localhost",
                           "commit-tree", tree, "-m", message["kind"])
-        self.again(lambda: self.git("push", "-q", "--force", REPO, commit + ":refs/heads/job/" + self.job + "/out"), tries)
+        self.again(lambda: self.git("push", "-q", "--force", REPO, commit + ":refs/heads/solo/" + self.job + "/out"), tries)
 
     def heard(self):
         """The bot's next message, or None."""
-        ref = "refs/heads/job/" + self.job + "/in"
+        ref = "refs/heads/solo/" + self.job + "/in"
         try:
             now = self.git("ls-remote", REPO, ref, limit=40).split("\t")[0]
             if not now or now == self.seen:
@@ -152,8 +152,8 @@ class Line:
 
     def close(self):
         try:
-            self.git("push", "-q", REPO, "--delete", "refs/heads/job/" + self.job + "/out",
-                     "refs/heads/job/" + self.job + "/in", limit=60)
+            self.git("push", "-q", REPO, "--delete", "refs/heads/solo/" + self.job + "/out",
+                     "refs/heads/solo/" + self.job + "/in", limit=60)
         except (OSError, subprocess.TimeoutExpired):
             pass
 
@@ -204,6 +204,17 @@ def piece_of(o, role):
     found = re.search(r"pull request #(\d{1,7})", o["prompt"][:3000])
     area = os.environ.get("AREA", "")
     return "fix" + found.group(1) if role == "repair" and found else area if re.fullmatch(r"(any|fix)\d{1,7}", area) else ""
+
+
+def lane_of(o, role):
+    """The name in the job's id by which one bot takes only its own job: fixNNNNN or anyN, also for the second worker of a machine."""
+    if role == "reader":       # it runs in the author's checkout, whose folder names the worker
+        found = re.search(r"worker(\d{1,7})\b", os.getcwd())
+        return "any" + found.group(1) if found else "check"
+    mine = re.search(r"-worker(\d{1,7})\b", o["prompt"])
+    if role == "proof" and mine and os.environ.get("AREA", "").startswith("any"):
+        return "any" + mine.group(1)
+    return piece_of(o, role) or "other"
 
 
 def unpushed():
@@ -289,7 +300,7 @@ def main(argv):
     for sig in (signal.SIGTERM, signal.SIGINT, signal.SIGHUP, signal.SIGQUIT):
         signal.signal(sig, stopped)
     role = role_of(o)
-    job = "%s-%s-%s" % (re.sub(r"\D", "", os.environ.get("GITHUB_RUN_ID", "")) or "0", role, secrets.token_hex(3))
+    job = "%s-%s-%s-%s" % (re.sub(r"\D", "", os.environ.get("GITHUB_RUN_ID", "")) or "0", role, lane_of(o, role), secrets.token_hex(3))
     o["session"] = o["resume"] or job
     folder = os.path.join("/tmp/tc-bridge", o["session"] if re.fullmatch(r"[\w-]{3,80}", o["session"]) else job)
     os.makedirs(folder, mode=0o700, exist_ok=True)
@@ -310,7 +321,7 @@ def main(argv):
         try:
             line = Line(job.replace("-reader-", "-selftest-"), folder)
             line.say({"kind": "selftest", "seq": 0})
-            line.git("ls-remote", "--exit-code", REPO, "refs/heads/job/" + line.job + "/out")
+            line.git("ls-remote", "--exit-code", REPO, "refs/heads/solo/" + line.job + "/out")
             line.close()
         except (OSError, subprocess.TimeoutExpired):
             return result("the line to the bot does not work", True)

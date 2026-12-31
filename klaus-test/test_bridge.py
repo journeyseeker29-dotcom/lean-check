@@ -6,7 +6,7 @@ repo = t + "/repo.git"
 subprocess.run(["git", "init", "-q", "--bare", repo], check=True)
 work = t + "/work"; os.mkdir(work)
 env = {**os.environ, "TC_BRIDGE_REPO": repo, "TC_BRIDGE_HOME": t + "/bot", "GITHUB_RUN_ID": "77", "GROK_TEST_HANDOVER_ROUNDS": "2", "KIND": "fix", "TC_BRIDGE_LIFE": "3"}
-mach = [sys.executable, "-I", top + "/worker/mach.py"]
+mach = [sys.executable, "-I", top + "/worker/one.py"]
 exe = t + "/cursor-agent"
 with open(top + "/worker/bot-bridge.py") as f, open(exe, "w") as g:
     g.write(f.read())
@@ -41,18 +41,20 @@ a = subprocess.Popen([sys.executable, "-I", top + "/worker/grok-adapter.py", "--
                       "-p", prompt, "-m", "grok-4.7", "--output-format", "streaming-json", "--permission-mode",
                       "bypassPermissions", "--sandbox", "off", "--no-memory", "--verbatim"],
                      stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True, env=env, cwd=work)
-job = bot("next").stdout.split()[0]
-assert "-repair-" in job
-told = bot(job, "task").stdout
+assert bot("fix2", "run", text="true").returncode == 2          # another lane has nothing here
+told = bot("fix1", "take").stdout
+real = open(t + "/bot/lanes/fix1").read()
+assert "-repair-fix1-" in real
+job = "fix1"
 assert prompt in told and "earlier.jsonl" in told
-assert "from the lost machine" in bot(job, "run", text="cat /tmp/tc-bridge/" + job + "/earlier.jsonl").stdout
+assert "from the lost machine" in bot(job, "run", text="cat /tmp/tc-bridge/" + real + "/earlier.jsonl").stdout
 r = bot(job, "run", text="pwd; echo hello > a.txt; seq 1 5000; exit 3").stdout
 assert work in r and "characters cut" in r and "[exit 3" in r and "of 1.0 million tokens" in r and len(r) < 4450, r
 assert "hello" in bot(job, "run", text="cat a.txt; echo x > New.lean; sleep 30 &\necho 'q\"uote $HOME'").stdout
 s = subprocess.Popen([*mach, job, "run"], stdin=subprocess.PIPE, stdout=subprocess.PIPE, text=True, env=env)
 s.stdin.write("sleep 12; echo slept"); s.stdin.close()
 time.sleep(8)
-show = lambda f: subprocess.run(["git", "--git-dir", repo, "show", "job/" + job + "/out:" + f], capture_output=True, text=True).stdout
+show = lambda f: subprocess.run(["git", "--git-dir", repo, "show", "solo/" + real + "/out:" + f], capture_output=True, text=True).stdout
 assert json.loads(show("msg.json"))["kind"] == "busy", show("msg.json")
 assert "slept" in s.stdout.read() and s.wait() == 0
 kept = [json.loads(x) for x in show("scripts.jsonl").splitlines()]
@@ -70,10 +72,15 @@ kept = subprocess.run(["git", "--git-dir", repo, "show", "lost/fix1:scripts.json
 assert "from the lost machine" in kept and "New.lean" in kept and len(kept.splitlines()) == 7, kept
 os.remove(work + "/New.lean")
 
-b = subprocess.Popen([exe, "-p", "--mode", "ask"], stdin=subprocess.PIPE, stdout=subprocess.PIPE, text=True, env=env, cwd=work)
+home = t + "/state/worker54/repo"; os.makedirs(home)
+sys.path.insert(0, top + "/worker"); import one
+ids = ["5-proof-any54-aa", "5-proof-any5-ab", "5-reader-any54-ac", "6-reader-any54-ad", "5-reader-check-ae", "5-repair-fix54-af"]
+assert one.mine("any54", ids) == ["5-proof-any54-aa"] and one.mine("any5", ids) == ["5-proof-any5-ab"]
+assert one.fixed_target("a\nChoose the target like this and in no other way: x\nb").count("fixed by the operator") == 1
+b = subprocess.Popen([exe, "-p", "--mode", "ask"], stdin=subprocess.PIPE, stdout=subprocess.PIPE, text=True, env=env, cwd=home)
 b.stdin.write("Read this."); b.stdin.close()
-job = bot("next").stdout.split()[0]
-assert "-reader-" in job
+job = "any54-reader"
+assert "Read this." in bot(job, "take").stdout and "-reader-any54-" in open(t + "/bot/lanes/" + job).read()
 assert "call 1 of 10" in bot(job, "run", text="true").stdout
 bot(job, "run", text="true")
 w = subprocess.Popen([*mach, job, "run"], stdin=subprocess.PIPE, stdout=subprocess.PIPE, text=True, env=env)
