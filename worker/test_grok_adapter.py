@@ -289,7 +289,7 @@ def check_workflow(t):
     assert inputs("grok", "grok-4.7-fast") != 0
     api = subprocess.run(["bash", "-e", "-c", check],
                          env=dict(os.environ, ENGINE="grok", AREA="any1", EFFORT="high", MODEL="grok-4.7",
-                                  BILLING="api", GRANT="10", TARGETS="", RESUME="", HAVE_API="true"),
+                                  BILLING="api", GRANT="10", TARGETS="", RESUME="", HAVE_API="true", SKIP="", SECOND="", AGAIN="0"),
                          text=True, capture_output=True, timeout=10)
     assert api.returncode != 0 and "engine grok uses billing subscription only" in api.stdout
 

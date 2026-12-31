@@ -42,6 +42,7 @@ jobs:
         with:
           persist-credentials: false
       - name: Install official worker dependencies
+        id: dependencies
         run: |
           set -euo pipefail
           git clone --quiet https://github.com/TauCetiProject/TauCetiWorker.git "$RUNNER_TEMP/TauCetiWorker"
@@ -51,6 +52,7 @@ jobs:
       - name: Recorded adapter tests (no API usage)
         run: timeout 180 "$RUNNER_TEMP/test-venv/bin/python" -I -X utf8 worker/test_grok_adapter.py "$RUNNER_TEMP/TauCetiWorker"
       - name: Read cursor-agent help without a key
+        if: ${{ !cancelled() && steps.dependencies.outcome == 'success' }}
         timeout-minutes: 5
         run: |
           set -euo pipefail
