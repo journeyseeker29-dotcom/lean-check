@@ -203,6 +203,7 @@ jobs:
                 *) refuse "malformed model: engine grok uses grok-4.7" ;;
               esac
               [ "$EFFORT" = high ] || refuse "engine grok uses high effort"
+              [ "$BILLING" = subscription ] || refuse "engine grok uses billing subscription only"
               ;;
             *) refuse "engine must be claude or grok" ;;
           esac
@@ -409,6 +410,7 @@ jobs:
       - name: Check before filing
         if: ${{ inputs.check && inputs.kind == 'roadmap' }}
         env:
+          ENGINE: ${{ inputs.engine }}
           MODEL: ${{ inputs.model }}
           EFFORT: ${{ inputs.effort }}
           SRC: https://raw.githubusercontent.com/${{ github.repository }}/${{ github.sha }}/worker
@@ -420,6 +422,10 @@ jobs:
           for f in fresh-check.sh fresh-check-loop.sh fresh-check-prompt.txt check-note.txt; do
             curl -sSfL --retry 8 --retry-all-errors --retry-max-time 240 --max-time 60 "$SRC/$f" -o "$d/$f" && [ -s "$d/$f" ] || ok=
           done
+          if [ "${ENGINE:-claude}" = grok ]; then
+            MODEL=grok-4.7-high
+            curl -sSfL --retry 8 --retry-all-errors --retry-max-time 240 --max-time 60 "$SRC/grok-check.py" -o "$d/grok-check.py" && [ -s "$d/grok-check.py" ] || ok=
+          fi
           # the part of the check that needs no AI (a program that reads the change); without it the check runs as before
           curl -sSfL --retry 8 --retry-all-errors --retry-max-time 240 --max-time 60 "$SRC/machine-check.py" -o "$d/machine-check.py" && [ -s "$d/machine-check.py" ] || rm -f "$d/machine-check.py"
           [ -z "$ok" ] || bash -n "$d/fresh-check.sh" || ok=
@@ -437,13 +443,39 @@ jobs:
         if: ${{ inputs.check && inputs.kind == 'roadmap' }}
         env:
           # the login as the step Worker round gets it: a variable of this step, never printed, written or put on a command line
-          CLAUDE_CODE_OAUTH_TOKEN: ${{ inputs.billing != 'api' && secrets.CLAUDE_CODE_OAUTH_TOKEN || '' }}
+          CLAUDE_CODE_OAUTH_TOKEN: ${{ inputs.engine != 'grok' && inputs.billing != 'api' && secrets.CLAUDE_CODE_OAUTH_TOKEN || '' }}
+          ENGINE: ${{ inputs.engine }}
+          GROK_BUILD_KEY: ${{ inputs.engine == 'grok' && secrets.GROK_BUILD_KEY || '' }}
         run: |
           # Input check (see the header): one tiny request to the second session, with the model, the flags and the login of
           # the real one, before any round. No answer after two tries, or no files: the job fails here, with the reason.
+          if [ "${ENGINE:-claude}" = grok ]; then
+            trap 'rm -rf -- "$RUNNER_TEMP/tc-grok-check-auth"' EXIT
+            trap 'exit 129' HUP
+            trap 'exit 130' INT
+            trap 'exit 143' TERM
+            [ -n "${GROK_BUILD_KEY:-}" ] || { echo "::error::tc-worker: REFUSED: secret GROK_BUILD_KEY is missing"; exit 1; }
+            python3 -I - <<'PY' || exit 1
+          import os
+          d = os.path.join(os.environ["RUNNER_TEMP"], "tc-grok-check-auth")
+          os.mkdir(d, 0o700)
+          fd = os.open(os.path.join(d, "key"), os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
+          os.fchmod(fd, 0o600)
+          with os.fdopen(fd, "w", encoding="utf-8") as f:
+              f.write(os.environ["GROK_BUILD_KEY"].strip() + "\n")
+          PY
+            unset GROK_BUILD_KEY CLAUDE_CODE_OAUTH_TOKEN
+            export TC_GROK_CHECK_KEY_FILE="$RUNNER_TEMP/tc-grok-check-auth/key"
+          fi
           d="$RUNNER_TEMP/worker"
           [ -s "$d/fresh-check-loop.sh" ] && [ -s "$d/fresh-check.sh" ] || { echo "::error::tc-worker: THE CHECK BEFORE FILING DOES NOT WORK on this machine; the job ends here, before any proof work: its files are not available"; exit 1; }
           export CLAUDE_CODE_PROMPT_CACHE_TTL=1h
+          if [ "${ENGINE:-claude}" = grok ]; then
+            rc=0
+            bash "$d/fresh-check-loop.sh" --test "$d" || rc=$?
+            rm -rf -- "$RUNNER_TEMP/tc-grok-check-auth"
+            exit "$rc"
+          fi
           bash "$d/fresh-check-loop.sh" --test "$d"
       - name: Earlier work
         if: ${{ inputs.resume != '' && inputs.kind == 'roadmap' }}
@@ -648,11 +680,14 @@ jobs:
           import json, os, re, signal, sys, time
 
           PARENT, API = sys.argv[1], sys.argv[2:3] == ["api"]
+          GROK = sys.argv[3:4] == ["grok"]
           HOME = os.path.expanduser("~")
           LOGS = os.path.join(HOME, ".local/share/tauceti/logs")
           USAGE = os.path.join(HOME, ".local/state/tauceti/budget/usage")
           HEAD = re.compile(r"^\[(subagent \S+ )?(assistant|tool result [^\]]+ \((?:completed|failed)\)|tool [^\]\s]+|session|result|usage|error|retry"
                             r"|rate limit|compaction|warning|plugin install|claude (?:event [^\]]*|malformed event))\]( .*)?$")
+          if GROK:
+              HEAD = re.compile(HEAD.pattern.replace(r"|rate limit|", r"|thinking|grok event [^\]]*|grok malformed event|rate limit|", 1))
           # anything that looks like a key, a token or an e-mail address becomes ***
           SECRET = [
               (re.compile(r"sk-ant-[A-Za-z0-9_\-]+"), "***"),
@@ -670,6 +705,8 @@ jobs:
           HIDE = re.compile(r"(?i:forgejo-token|worker-token|tauceti-forgejo|\bgh\s+auth\b|printenv|/environ\b|export\s+-p|declare\s+-[a-z]*[px]|git-credentials"
                             r"|\.netrc|hosts\.yml|credential|\.config/gh\b|api_key|oauth_token|gh_token|github_token|tc_\w*token|id_rsa|id_ed25519|\.ssh/)"
                             r"|(?<![\w.\-])env(?![\w.\-])|(?<![\w.\-])set\s*(?:$|[|;>&])", re.M)
+          if GROK:
+              HIDE = re.compile(HIDE.pattern + r"|(?i:tc-grok-(?:check-)?auth|api-key-file|cursor_api_key)", re.M)
           BODIES = {"content", "old_string", "new_string", "new_source", "patch", "edits", "Content", "Target", "Replacement"}
           FIRST = ("command", "file_path", "path", "notebook_path", "pattern", "query", "url", "description", "prompt")
 
@@ -745,6 +782,19 @@ jobs:
               def event(self, e):
                   """One raw JSON event of the agent."""
                   kind, sub = e.get("type"), "sub " if e.get("parent_tool_use_id") else ""
+                  if GROK:
+                      if kind == "text" and isinstance(e.get("data"), str):
+                          self.say(cut(e["data"].strip(), 1500))
+                          return
+                      if kind == "tool_call" and "toolName" in e:
+                          self.say(tool_line(str(e.get("toolName") or "?"), e.get("rawInput", {})))
+                          return
+                      if kind == "end":
+                          self.say(f"result: {e.get('stopReason', '?')}")
+                          return
+                      if kind == "error" and isinstance(e.get("message"), str):
+                          self.say("error: " + cut(e["message"], 300))
+                          return
                   if kind == "system" and e.get("subtype") == "init":
                       self.say(f"session started model={e.get('model', '?')}")
                   elif kind == "assistant" and isinstance(e.get("message"), dict):
@@ -758,8 +808,25 @@ jobs:
                       cost = e.get("total_cost_usd")
                       self.say(f"result: {e.get('subtype', '?')}; turns={e.get('num_turns', '?')}" + (f"; cost=${cost:.2f}" if isinstance(cost, (int, float)) else ""))
 
+              def grok_start(self):
+                  if GROK and not getattr(self, "grok_announced", False):
+                      self.grok_announced = True
+                      self.say("session started model=grok-4.7-high")
+
               def line(self, text):
                   m = HEAD.match(text)
+                  if GROK and m and (m.group(2) == "session" or m.group(2).startswith("grok event session_started")):
+                      self.flush(True)
+                      self.rendered, self.sub = True, ""
+                      self.grok_start()
+                      return
+                  if GROK and (m or (not self.rendered and text.startswith("{"))):
+                      self.grok_start()
+                  if GROK and m and m.group(2) in ("thinking",) or GROK and m and (
+                          m.group(2).startswith("grok event ") or m.group(2) == "grok malformed event"):
+                      self.flush(True)
+                      self.rendered = True
+                      return          # hidden sections end the previous section; their contents stay private
                   if m:
                       self.flush(True)
                       self.rendered, self.sub, label, detail = True, "sub " if m.group(1) else "", m.group(2), (m.group(3) or "").strip()
@@ -864,7 +931,11 @@ jobs:
                       pass
           os._exit(0)
           PY
-          nice -n 5 env -i HOME="$HOME" PATH="$PATH" python3 -I "$RUNNER_TEMP/follow.py" $$ "${BILLING:-}" 2>/dev/null &
+          if [ "${ENGINE:-claude}" = grok ]; then
+            nice -n 5 env -i HOME="$HOME" PATH="$PATH" python3 -I "$RUNNER_TEMP/follow.py" $$ "${BILLING:-}" grok 2>/dev/null &
+          else
+            nice -n 5 env -i HOME="$HOME" PATH="$PATH" python3 -I "$RUNNER_TEMP/follow.py" $$ "${BILLING:-}" 2>/dev/null &
+          fi
           # Every 15 s: lowest free memory, highest load, lowest free disk. Every 5 min: a short status file in the private
           # report repository (branch live, no log text), so that a machine that hangs or runs full is seen from outside.
           ( m=99999999; l=0; d=99999999; n=0; sha=; f="$RUNNER_TEMP/live.txt"; u="repos/journeyseeker29-dotcom/tc-run-reports/contents/live/$GITHUB_RUN_ID.txt"
@@ -1371,7 +1442,7 @@ jobs:
           exit $bad
       - name: Remove Grok engine key file
         if: ${{ always() && inputs.engine == 'grok' }}
-        run: rm -f "$RUNNER_TEMP/tc-grok-auth/key"; rmdir "$RUNNER_TEMP/tc-grok-auth" 2>/dev/null || true
+        run: rm -f "$RUNNER_TEMP/tc-grok-auth/key"; rmdir "$RUNNER_TEMP/tc-grok-auth" 2>/dev/null || true; rm -rf "$RUNNER_TEMP/tc-grok-check-auth"
       - name: Summary (status lines only)
         if: always()
         env:

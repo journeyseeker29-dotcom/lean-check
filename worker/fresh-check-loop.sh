@@ -68,12 +68,28 @@ main() {
   [ "$mode" != test ] || rm -f "$own/selftest" "$own/early"
   # model, effort and time limit of the run: written by the workflow step, read once here; a request cannot change them
   local MODEL=claude-opus-5-6 EFFORT=high LIMIT=720 MAXP=800000 MAXREQ=24 m
+  local CHECK_ENGINE=claude grok_key=
   if [ -r "$d/check.conf" ]; then
     m=$(sed -n 's/^MODEL=\(claude-[a-z0-9-]\{3,40\}\)$/\1/p' "$d/check.conf" | head -1); [ -z "$m" ] || MODEL=$m
     m=$(sed -n 's/^EFFORT=\(low\|medium\|high\)$/\1/p' "$d/check.conf" | head -1); [ -z "$m" ] || EFFORT=$m
     m=$(sed -n 's/^LIMIT=\([0-9]\{1,4\}\)$/\1/p' "$d/check.conf" | head -1); [ -z "$m" ] || LIMIT=$m
   fi
+  # The workflow selects Grok; a configuration naming its model also selects it unless the workflow says claude.
+  if [ "${ENGINE:-}" = grok ]; then CHECK_ENGINE=grok
+  elif [ -z "${ENGINE:-}" ] && [ -r "$d/check.conf" ] && grep -Eq '^MODEL=grok-4\.7-high$' "$d/check.conf"; then CHECK_ENGINE=grok
+  fi
+  if [ "$CHECK_ENGINE" = grok ]; then
+    MODEL=grok-4.7-high
+    if [ -r "$d/check.conf" ]; then
+      m=$(sed -n 's/^MODEL=\(grok-4\.7-high\)$/\1/p' "$d/check.conf" | head -1); [ -z "$m" ] || MODEL=$m
+    fi
+    grok_key=${TC_GROK_CHECK_KEY_FILE:-${RUNNER_TEMP:-}/tc-grok-auth/key}
+  fi
+  if [ "$CHECK_ENGINE" = grok ]; then
+    command -v cursor-agent >/dev/null 2>&1 || { say "THE CHECK DOES NOT WORK on this machine: no cursor-agent command"; echo "FAILED: no cursor-agent command" > "$own/selftest"; return 0; }
+  else
   command -v claude >/dev/null 2>&1 || { say "THE CHECK DOES NOT WORK on this machine: no claude command"; echo "FAILED: no claude command" > "$own/selftest"; return 0; }
+  fi
   command -v python3 >/dev/null 2>&1 || { say "THE CHECK DOES NOT WORK on this machine: no python3"; echo "FAILED: no python3" > "$own/selftest"; return 0; }
   priv=$(mktemp -d "${RUNNER_TEMP:-${TMPDIR:-/tmp}}/fresh-check-loop.XXXXXX") || { say "the starter of the second sessions has no temporary folder"; echo "FAILED: no temporary folder" > "$own/selftest"; return 0; }
   chmod 700 "$priv"
@@ -81,10 +97,26 @@ main() {
   # the tools of the second session: the three that read and search and no other, where this claude has the option for it;
   # the tools that run, write or fetch are refused by name as well
   local only=(--tools "Read,Grep,Glob") tools="Read, Grep and Glob only"
+  local grok_reader= grok_trust=no grok_help=
+  if [ "$CHECK_ENGINE" != grok ]; then
   claude --help 2>/dev/null | grep -Eq -- '(^|[ ,])--tools([ ,<=]|$)' || { only=(); tools="all but those that run, write or fetch"; }
+  fi
   # a hard limit on turns, far above what a check needs (its text aims at 8): it only stops a session that runs away
   local turns=(--max-turns 60)
+  if [ "$CHECK_ENGINE" != grok ]; then
   claude --help 2>/dev/null | grep -Eq -- '(^|[ ,])--max-turns([ ,<=]|$)' || turns=()
+  else
+    tools="cursor-agent ask mode, read only"
+    grok_reader="$(cd "$(dirname "$0")" && pwd)/grok-check.py"
+    [ -s "$grok_reader" ] || grok_reader="$d/grok-check.py"
+    grok_help=$(cursor-agent --help 2>/dev/null </dev/null)
+    if ! printf '%s\n' "$grok_help" | grep -q -- '--mode' || ! printf '%s\n' "$grok_help" | grep -Eq '(^|[^[:alnum:]_-])ask([^[:alnum:]_-]|$)' || ! printf '%s\n' "$grok_help" | grep -q -- '--api-key-file'; then
+      say "THE CHECK DOES NOT WORK on this machine: cursor-agent does not offer read-only ask mode with a key file"
+      echo "FAILED: cursor-agent does not offer read-only ask mode with a key file" > "$own/selftest"
+      rm -rf "$priv"; priv=; return 0
+    fi
+    ! printf '%s\n' "$grok_help" | grep -q -- '--trust' || grok_trust=yes
+  fi
   second() {  # <folder> <seconds> <effort> <prompt file> <answer file> <error file>: one fresh session, read and search only
     ( cd "$1" && env -u CLAUDECODE -u CLAUDE_CODE_ENTRYPOINT -u CLAUDE_CODE_SSE_PORT -u CLAUDE_ENV_FILE \
         timeout --signal=TERM --kill-after=30 "$2" \
@@ -92,6 +124,28 @@ main() {
           "${only[@]}" "${turns[@]}" --disallowedTools "Bash,Edit,Write,NotebookEdit,Agent,Task,WebFetch,WebSearch" \
         < "$4" > "$5" 2> "$6" )
   }
+  if [ "$CHECK_ENGINE" = grok ]; then
+    second() {  # a fresh, read-only Grok session; the whole prompt goes through standard input
+      (
+        local rc raw
+        raw=$(mktemp "$priv/grok-raw.XXXXXX") || return 1
+        trap 'rm -f -- "$raw"' EXIT
+        trap 'exit 143' TERM
+        if ! python3 -I "$grok_reader" key "$grok_key" > /dev/null 2> "$6"; then
+          rc=1
+        else
+          ( cd "$1" && env -u GROK_BUILD_KEY -u XAI_API_KEY -u CURSOR_API_KEY -u CLAUDE_CODE_OAUTH_TOKEN \
+              timeout --signal=TERM --kill-after=30 "$2" \
+              python3 -I "$grok_reader" run "$grok_key" "$grok_trust" \
+              < "$4" > "$raw" 2> "$6" )
+          rc=$?
+        fi
+        python3 -I "$grok_reader" convert "$rc" "$grok_key" "$raw" "$5" "$6" || return 1
+        return "$rc"
+      )
+    }
+  fi
+
   judge() {  # <exit code> <answer file> <error file> <out file>: prints "ok <numbers>" or "fail <masked reason>"
     python3 -I - "$@" <<'PY'
 import json, os, re, sys
@@ -216,7 +270,11 @@ PY
   [ "$(ps -o pgid= -p $$ 2>/dev/null | tr -d ' ')" != "$$" ] || lead=1
   trap 'trap "" TERM; rm -f "$own/alive"; if [ -n "$lead" ]; then kill -TERM 0 2>/dev/null; else kill $(jobs -rp) 2>/dev/null; fi; [ -z "$priv" ] || rm -rf "$priv"' EXIT
   trap 'exit 0' HUP INT TERM
+  if [ "$CHECK_ENGINE" = grok ]; then
+    say "the starter of the second sessions runs ($MODEL, effort $EFFORT, at most $LIMIT s a check; tools: $tools; key file of this step present: $([ -r "$grok_key" ] && echo yes || echo no))"
+  else
   say "the starter of the second sessions runs ($MODEL, effort $EFFORT, at most $LIMIT s a check; tools: $tools; login variable of this step set: $([ -n "${CLAUDE_CODE_OAUTH_TOKEN:-}" ] && echo yes || echo no))"
+  fi
   local taken=0 key r
   date +%s > "$own/alive"
   selftest &

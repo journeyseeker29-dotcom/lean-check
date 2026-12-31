@@ -130,7 +130,7 @@ def main():
         assert p.returncode == 0, (p.returncode, p.stdout, p.stderr)
         events = [json.loads(x) for x in p.stdout.splitlines()]
         assert [e["type"] for e in events] == [
-            "available_commands", "thought", "thought", "tool_call",
+            "available_commands", "session_started", "thought", "thought", "tool_call",
             "tool_call_update", "text", "text", "usage", "end"], events
         r, rendered = render(p.stdout)
         rendered += r.finish(p.returncode)
@@ -269,12 +269,13 @@ def check_workflow(t):
             q = subprocess.run(["bash", "-n"], input=script, text=True, capture_output=True, timeout=10)
             assert q.returncode == 0, (s.get("name"), q.stderr)
         if "secrets.GROK_BUILD_KEY" in json.dumps(s):
-            assert s["name"] == "Worker round", s.get("name")
+            assert s["name"] in ("Worker round", "Check before filing works"), s.get("name")
 
     check = by["Input check"]["run"]
 
     def inputs(engine, model, claude=False):
         e = dict(os.environ, ENGINE=engine, AREA="any1", EFFORT="high", MODEL=model,
+                 BILLING="subscription", GRANT="10", TARGETS="", RESUME="", KEEP="false", CHECK="false",
                  HAVE_CLAUDE=str(claude).lower(), HAVE_GH="true", HAVE_FORGE="true",
                  DRY="true", KIND="roadmap", SKIP="", SECOND="", AGAIN="0")
         return subprocess.run(["bash", "-e", "-c", check], env=e,
@@ -286,12 +287,17 @@ def check_workflow(t):
     assert inputs("grok", "grok-4.7") == 0
     assert inputs("grok", "claude-opus-5-6") == 0
     assert inputs("grok", "grok-4.7-fast") != 0
+    api = subprocess.run(["bash", "-e", "-c", check],
+                         env=dict(os.environ, ENGINE="grok", AREA="any1", EFFORT="high", MODEL="grok-4.7",
+                                  BILLING="api", GRANT="10", TARGETS="", RESUME="", HAVE_API="true"),
+                         text=True, capture_output=True, timeout=10)
+    assert api.returncode != 0 and "engine grok uses billing subscription only" in api.stdout
 
     script = by["Worker round"]["run"]
     setup = script[:script.index("# every run, both ways to pay:")]
     temp = t / "runner"
     temp.mkdir()
-    e = dict(os.environ, ENGINE="grok", GROK_BUILD_KEY=KEY, RUNNER_TEMP=str(temp), KIND="fix", MODEL="claude-opus-5-6")
+    e = dict(os.environ, BILLING="subscription", ENGINE="grok", GROK_BUILD_KEY=KEY, RUNNER_TEMP=str(temp), KIND="fix", MODEL="claude-opus-5-6")
     inspect = "import json,os; print(json.dumps({k:os.environ.get(k) for k in ['GROK_BUILD_KEY','XAI_API_KEY','TAUCETI_GROK_CMD','MODEL']}))"
     q = subprocess.run(["bash", "-e", "-c", setup + "\npython3 -I -c " + shlex.quote(inspect)],
                        env=e, text=True, capture_output=True, timeout=10)
@@ -311,8 +317,10 @@ def check_workflow(t):
     lines = script.splitlines()
     condition = 'if [ "' + "$" + '{ENGINE:-claude}" = grok ]; then'
     starts = [i for i, l in enumerate(lines) if l.strip() == condition]
-    assert len(starts) == 2
-    start = starts[1]
+    assert len(starts) == 3
+    argument_blocks = [i for i in starts if i + 1 < len(lines) and "local keep=() ai=0" in lines[i + 1]]
+    assert len(argument_blocks) == 1
+    start = argument_blocks[0]
     end = next(i for i in range(start, len(lines)) if lines[i].strip() == "fi")
     block = "\n".join(lines[start:end + 1])
     for kind in ("fix", "roadmap"):

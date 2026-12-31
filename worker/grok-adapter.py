@@ -221,6 +221,9 @@ class Converter:
         kind = e.get("type")
         if kind == "system" and e.get("subtype") == "init":
             self.emit({"type": "available_commands", "tools": []})
+            # The official renderer writes this as a Grok session marker immediately,
+            # before any text or tool call is flushed by the agent.
+            self.emit({"type": "session_started", "model": "grok-4.7-high"})
         elif kind == "assistant":
             message = e.get("message")
             content = message.get("content", []) if isinstance(message, dict) else []
