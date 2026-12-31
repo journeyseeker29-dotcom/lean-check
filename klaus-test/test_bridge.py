@@ -42,6 +42,7 @@ a = subprocess.Popen([sys.executable, "-I", top + "/worker/grok-adapter.py", "--
                       "bypassPermissions", "--sandbox", "off", "--no-memory", "--verbatim"],
                      stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True, env=env, cwd=work)
 assert bot("fix2", "run", text="true").returncode == 2          # another lane has nothing here
+os.makedirs(t + "/bot", exist_ok=True)
 for name, text in (("GUIDE.md", "## Money\nguide of LANE\n## A proof, step by step\nPROOFPART\n## A repair, step by step\nREPAIRPART\n"), ("fix1.md", "SHEET")):
     with open(t + "/bot/" + name, "w") as f:
         f.write(text)
