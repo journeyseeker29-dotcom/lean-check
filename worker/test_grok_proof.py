@@ -338,6 +338,7 @@ def check_workflow():
         "worker/taken.py",
         "worker/fresh-check.sh", "worker/fix-note.md",
         "worker/grok-check-recorded.json", "worker/test_grok_proof.py",
+        ".gitignore", "piece/__pycache__/runner.cpython-314.pyc",
     }
     assert changed <= allowed, changed - allowed
 

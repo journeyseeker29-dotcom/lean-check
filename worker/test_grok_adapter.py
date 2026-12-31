@@ -266,7 +266,7 @@ def check_frugal(t, setup, base_env, script):
         "5. If the same error survives three corrections, stop editing: print the goal once, think, choose another route. "
         "6. No call only to look at the state, to wait briefly or to re-read what you have just written. "
         "Quality, checks and the rules above stay exactly as they are."
-        " Long commands: in the shell call set block_until_ms to 1200000 for fresh-check.sh and to 900000 for lake build, so that the call waits for the command to finish; never poll a running command, and never end it early. For the final verification of the worker (the long command that starts with set -o pipefail and runs tauceti-local-checks verify from tauceti_worker, or tauceti-verify, taking 10-30 min), set block_until_ms to 2400000; if it returned early, wait for the running one, never start a second. If a call of fresh-check.sh ends before its answer, run it again: it waits for the answer of the same request. Do not file the pull request while the answer of the check is outstanding."
+        " Long commands: in the shell call set block_until_ms (or timeout, whichever your shell tool has) to 1200000 for fresh-check.sh and to 900000 for lake build, so that the call waits for the command to finish; never poll a running command, and never end it early. For the final verification of the worker (the long command that starts with set -o pipefail and runs tauceti-local-checks verify from tauceti_worker, or tauceti-verify, taking 10-30 min), set block_until_ms (or timeout, whichever your shell tool has) to 2400000; if it returned early, wait for the running one, never start a second. If a call of fresh-check.sh ends before its answer, run it again: it waits for the answer of the same request. Do not file the pull request while the answer of the check is outstanding."
     )
     d = t / "frugal"
     d.mkdir()
@@ -363,6 +363,18 @@ def check_frugal(t, setup, base_env, script):
     path.write_text(rendered)
     shown = "\n".join(ns["Log"](str(path)).poll())
     assert shown.count(summary) == 1, shown
+
+    # The per-session lines are on stderr too; the live view must show them, and only in their numeric form.
+    sessions = [x for x in p.stderr.splitlines() if x.startswith("grok-adapter session ")]
+    assert sessions, p.stderr
+    bad = ["grok-adapter session 1: kind=other calls=1 rounds=1 size_end=1 usage=unknown estimate=1",
+           "grok-adapter session 1: kind=work calls=1 rounds=1 size_end=1 usage=unknown estimate=1 extra text"]
+    path.write_text(rendered.rstrip("\n") + "\n" + "\n".join(sessions + bad) + "\n")
+    shown = "\n".join(ns["Log"](str(path)).poll())
+    for line in sessions:
+        assert shown.count(line) == 1, (line, shown)
+    for line in bad:
+        assert line not in shown, (line, shown)
 
     # Recorded Cursor CLI streams may carry usage only in the final result.
     original = (ROOT / "worker/grok-recorded.jsonl").read_text()
