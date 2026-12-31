@@ -288,7 +288,7 @@ def expression_value(expression, inputs):
     secrets = {"CLAUDE_CODE_OAUTH_TOKEN": "fake-claude", "GROK_BUILD_KEY": KEY,
                "ANTHROPIC_API_KEY": "fake-api"}
     body = expression.strip()
-    m = re.fullmatch(r"$\{\{(.*)\}\}", body, re.S)
+    m = re.fullmatch(r"\$\{\{(.*)\}\}", body, re.S)
     assert m, body
     expr = m.group(1).strip()
     expr = re.sub(r"inputs\.(\w+)", lambda q: repr(inputs.get(q.group(1), "")), expr)
@@ -312,7 +312,7 @@ def check_workflow():
         for job in w["jobs"].values():
             for step in job.get("steps", []):
                 if "run" in step:
-                    script = re.sub(r"$\{\{.*?\}\}", "placeholder", step["run"])
+                    script = re.sub(r"\$\{\{.*?\}\}", "placeholder", step["run"])
                     q = subprocess.run(["bash", "-n"], input=script, text=True, capture_output=True, timeout=10)
                     assert q.returncode == 0, (name, step.get("name"), q.stderr)
                     count += 1
@@ -511,7 +511,20 @@ def check_live(by):
 if __name__ == "__main__":
     if os.environ.get("GITHUB_ACTIONS") != "true":
         sys.exit("Run this test on GitHub Actions.")
-    check_reader()
-    by = check_workflow()
-    check_live(by)
+    import traceback
+    failures = []
+    workflow = yaml.safe_load((ROOT / ".github/workflows/tc-worker.yml").read_text())
+    by = {step.get("name"): step for step in workflow["jobs"]["work"]["steps"]}
+    for name, test in (
+        ("reader", check_reader),
+        ("workflow", check_workflow),
+        ("live view", lambda: check_live(by)),
+    ):
+        try:
+            test()
+        except Exception:
+            traceback.print_exc()
+            failures.append(name)
+    if failures:
+        sys.exit("failed: " + ", ".join(failures))
     print("all Grok proof tests passed")
