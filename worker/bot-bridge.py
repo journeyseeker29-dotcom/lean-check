@@ -24,7 +24,7 @@ COMMAND_LIMIT = 90 * 60
 ATTEMPTS = 3
 LIFE = int(os.environ.get("TC_BRIDGE_LIFE") or 240)   # a sign of life this often while a command runs
 CUT = 4000
-HARD_CUT = 30000
+HARD_CUT = 120000   # a repair reads the whole pull request once before its push
 BUDGET = {"proof": 60, "repair": 25, "reader": 10}
 # owner, 31 Dec: a proof at most 6 million tokens and 60 steps. Counted is the visible text, four characters a token, the whole
 # conversation again at every step; the model's own thinking cannot be seen from here.
