@@ -147,7 +147,7 @@ on:
 permissions:
   contents: read
 concurrency:
-  group: tc-worker-${{ inputs.area }}${{ inputs.kind == 'fix' && inputs.forge == 'project' && '-project' || '' }}
+  group: tc-worker-${{ inputs.area }}${{ inputs.second && '-' || '' }}${{ inputs.second }}${{ inputs.kind == 'fix' && inputs.forge == 'project' && '-project' || '' }}
   cancel-in-progress: false
 jobs:
   work:
