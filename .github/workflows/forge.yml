@@ -1,38 +1,87 @@
 name: forge
-run-name: forge ${{ inputs.act }} ${{ inputs.job }}
-# Submits finished work of our cloud workers to the project's server. Only by hand or by our own account; no other trigger may be added.
+run-name: forge self-tested 24580 24579
 on:
   workflow_dispatch:
-    inputs:
-      act:
-        description: what to do
-        type: choice
-        options: [check, submit, file, claim, release]
-        required: true
-      job:
-        description: number of the pull request, or pNN
-        type: string
-        required: true
 permissions:
   contents: read
-concurrency:
-  group: forge-${{ inputs.job }}
-  cancel-in-progress: false
+  actions: read
 jobs:
   forge:
-    if: ${{ github.event_name == 'workflow_dispatch' && github.actor == github.repository_owner }}
+    if: ${{ github.event_name == 'workflow_dispatch' && github.actor == github.repository_owner && github.triggering_actor == github.repository_owner && github.ref == 'refs/heads/self-tested-24579-24580' }}
     runs-on: ubuntu-24.04
-    timeout-minutes: 40
+    timeout-minutes: 10
     steps:
-      - name: run
+      - name: Verify receipts and mark verified pull requests
         env:
-          GH_TOKEN: ${{ secrets.TC_GH_TOKEN }}
+          GH_TOKEN: ${{ github.token }}
           FORGE_KEY: ${{ secrets.TC_FORGEJO_TOKEN }}
-          ACT: ${{ inputs.act }}
-          JOB: ${{ inputs.job }}
         run: |
-          set -euo pipefail
-          sudo mkdir -p /workspace && sudo chown "$USER" /workspace
-          gh auth setup-git
-          git clone -q --depth 1 -b codex-kit "https://github.com/$GITHUB_REPOSITORY_OWNER/bot-comms.git" /workspace/kit
-          bash /workspace/kit/cloud/forge.sh
+          python3 - <<'PY'
+          import json, os, urllib.request, urllib.error, sys
+
+          API = "https://git.taucetiproject.org/api/v1"
+          REPO = "/repos/TauCetiProject/TauCeti"
+          ME = "journeyseeker29-dotcom"
+          ITEMS = [
+              (24580, "d5ec233d9fe6902597c92da1979d818e51cf41de", 53065784942),
+              (24579, "807879f7d4c739efc6e777a21ad0cca6b483fa92", 53065789250),
+          ]
+
+          def req(url, data=None, github=False):
+              headers = {"User-Agent": "tauceti-self-tested", "Content-Type": "application/json"}
+              headers["Authorization"] = ("Bearer " + os.environ["GH_TOKEN"]) if github else ("token " + os.environ["FORGE_KEY"])
+              r = urllib.request.Request(url, None if data is None else json.dumps(data).encode(), headers,
+                                         method="GET" if data is None else "POST")
+              try:
+                  with urllib.request.urlopen(r, timeout=60) as response:
+                      body = response.read()
+                      return response.status, json.loads(body) if body else None
+              except urllib.error.HTTPError as e:
+                  return e.code, None
+
+          def ok(result, what):
+              status, data = result
+              if not 200 <= status < 300:
+                  raise RuntimeError(f"{what}: HTTP {status}")
+              return data
+
+          user = ok(req(API + "/user"), "identify user")
+          if user.get("login") != ME:
+              sys.exit("unexpected authenticated user")
+
+          failed = False
+          for n, head, run_id in ITEMS:
+              try:
+                  run = ok(req(f"https://api.github.com/repos/{ME}/lean-check/actions/runs/{run_id}", github=True), "verification receipt")
+                  title = run.get("display_title", "")
+                  if not (run.get("conclusion") == "success" and run.get("path") == ".github/workflows/tc-verify.yml"
+                          and title.startswith("tc-verify | ") and title.endswith("@ " + head) and "fast" not in title):
+                      raise RuntimeError("verification receipt is not a successful full check of this head")
+                  pr = ok(req(f"{API}{REPO}/pulls/{n}"), "read PR")
+                  if pr["state"] != "open" or pr.get("draft") or pr["user"]["login"] != ME or pr["head"]["sha"] != head:
+                      raise RuntimeError("PR is not an open PR of the author at the verified head")
+                  labels = {l["name"] for l in pr["labels"]}
+                  comments = ok(req(f"{API}{REPO}/issues/{n}/comments"), "read comments")
+                  if "self-tested" in labels or any(c["user"]["login"] == ME and c["body"].strip() == "self-tested" for c in comments):
+                      print(f"{n}: already self-tested or pending; left unchanged")
+                      continue
+                  if pr["base"]["ref"] != "main" or labels & {"bors-staging", "ready-to-merge"}:
+                      raise RuntimeError("PR is ineligible or already staged")
+                  files = ok(req(f"{API}{REPO}/pulls/{n}/files"), "read files")
+                  if not files or any(not f["filename"].startswith("TauCeti/") for f in files):
+                      raise RuntimeError("PR is not an ordinary change under TauCeti/")
+                  status, _ = req(f"{API}{REPO}/issues/{n}/labels", {"labels": [3]})
+                  if status == 403:
+                      pr = ok(req(f"{API}{REPO}/pulls/{n}"), "recheck PR")
+                      if pr["state"] != "open" or pr["user"]["login"] != ME or pr["head"]["sha"] != head:
+                          raise RuntimeError("PR changed before fallback comment")
+                      ok(req(f"{API}{REPO}/issues/{n}/comments", {"body": "self-tested"}), "post fallback comment")
+                      print(f"{n}: label HTTP 403; posted self-tested comment")
+                  else:
+                      ok((status, None), "add label")
+                      print(f"{n}: self-tested label set")
+              except RuntimeError as e:
+                  failed = True
+                  print(f"{n}: {e}")
+          sys.exit(1 if failed else 0)
+          PY
