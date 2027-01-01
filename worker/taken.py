@@ -17,8 +17,8 @@ minutes; each server is fetched at most once in ten minutes on one machine, whoe
 Complete or said so: every page is fetched (in parallel, three tries each) and the number of pull requests is compared with the
 number the server itself reports. A server whose list is short or unreadable is named in every answer, `ask` then ends with 2
 ("cannot say"): never a silently shorter list. GitHub: the token of $GH_TOKEN, $GITHUB_TOKEN or `gh auth token` when there is
-one (never printed or written), else without login. Titles and descriptions are untrusted text: they are only compared and
-printed in one cut line, never run. Standard library only.
+one (never printed or written). Public inventory reads retry without it if GitHub rejects it. Titles and descriptions are
+untrusted text: they are only compared and printed in one cut line, never run. Standard library only.
 """
 import concurrent.futures as cf, gzip, json, os, re, subprocess, sys, time, urllib.error, urllib.parse, urllib.request
 
@@ -129,6 +129,11 @@ def token():
 
 def get(url, tok="", tries=3):
     "-> (json, headers); raises RuntimeError with a short reason that never holds the token"
+    address = urllib.parse.urlsplit(url)
+    public_inventory = (address.scheme, address.netloc) == ("https", "api.github.com") and (
+        address.path in ("/search/issues", f"/repos/{REPO}/pulls")
+        or address.path.startswith(f"/repos/{CLAIMS}/git/")
+    )
     h = {"User-Agent": "curl/8", "Accept-Encoding": "gzip", "Accept": "application/json"}
     if tok:
         h["Authorization"] = "Bearer " + tok
@@ -141,13 +146,17 @@ def get(url, tok="", tries=3):
                     data = gzip.decompress(data)
                 return json.loads(data.decode("utf8", "replace")), r.headers
         except urllib.error.HTTPError as e:
+            if e.code == 401 and tok and public_inventory:
+                # The inventory is public. Recheck it without the rejected credential.
+                # Calling without a token also makes this a one-time fallback.
+                return get(url, tries=tries)
             err = f"HTTP {e.code}"
             if e.code in (401, 404, 422):
                 break
         except Exception as e:
             err = f"{type(e).__name__}: {clean(e, 60)}"
         time.sleep(2 + 3 * i)
-    raise RuntimeError(f"{urllib.parse.urlsplit(url).netloc} {clean(urllib.parse.urlsplit(url).query, 50)}: {err}")
+    raise RuntimeError(f"{address.netloc} {clean(address.query, 50)}: {err}")
 
 
 def pages(url_of, n, tok, par):
